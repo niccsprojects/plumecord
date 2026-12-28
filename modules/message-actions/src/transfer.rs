@@ -184,7 +184,7 @@ pub async fn copy_text_file(message: &Message) {
     match text {
         Ok(text) => {
             copy(&text);
-            toast("Copied to clipboard!");
+            toast("Copied");
             say_once(Level::Info, "copy file: copied a file, told once");
             let done = id.and_then(|id| {
                 take(&format!(
@@ -227,9 +227,7 @@ pub async fn copy_friends() {
     }
     copy(&contact_list(&contacts));
     match listed.count() - contacts.len() {
-        0 => toast("Friends list copied"),
-        unknown => toast(&format!(
-            "Friends list copied, {unknown} without a known name left out"
-        )),
+        0 => toast("Copied"),
+        unknown => toast(&format!("Copied, {unknown} without a known name left out")),
     }
 }

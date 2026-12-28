@@ -126,7 +126,7 @@ async fn pick(links: &[String]) -> Option<&String> {
             danger: false,
         })
         .collect();
-    let picked = choose(Some("Show Embed".to_owned()), None, rows).await?;
+    let picked = choose(Some("Show the preview of".to_owned()), None, rows).await?;
     links.get(usize::try_from(picked).ok()?)
 }
 

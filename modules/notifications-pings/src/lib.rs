@@ -252,7 +252,12 @@ module! {
         async fn ui_event(tag: Hook, event: UiEvent, _place: Place) {
             match tag {
                 Hook::OpenEditor => editor::open().await,
-                Hook::Editor | Hook::AddKeyword | Hook::Keyword(..) => {
+                Hook::Editor
+                | Hook::AddKeyword
+                | Hook::Back
+                | Hook::PlaceSearch
+                | Hook::Place(..)
+                | Hook::Keyword(..) => {
                     editor::event(tag, event).await;
                 }
                 Hook::Devices

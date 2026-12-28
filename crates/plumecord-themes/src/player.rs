@@ -4,7 +4,11 @@ use std::time::{Duration, Instant};
 use crate::video::VideoError;
 
 pub const PLAYER_ARG: &str = "--video-player";
+pub const SCENE_ARG: &str = "--scene-player";
+pub const SCENE_STILL_ARG: &str = "--scene-still";
+pub const SCENE_CLOSE_ARG: &str = "--scene-close";
 pub const MAX_LINES: u32 = 1440;
+pub const MOST_BLUR: u32 = 50_000;
 const LEAST: u32 = 16;
 const MOST: u32 = 16_384;
 const MOST_PARTS: usize = 512;
@@ -15,6 +19,7 @@ pub enum Command {
     Pause,
     Release,
     Size((u32, u32)),
+    Blur(u32),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -43,6 +48,7 @@ impl fmt::Display for Late {
 pub enum Report {
     Ready((u32, u32)),
     Late(Late),
+    Sharp,
 }
 
 fn sides(width: &str, height: &str) -> Option<(u32, u32)> {
@@ -62,6 +68,11 @@ impl Command {
             ["pause"] => Some(Self::Pause),
             ["release"] => Some(Self::Release),
             ["size", width, height] => sides(width, height).map(Self::Size),
+            ["blur", soft] => soft
+                .parse()
+                .ok()
+                .filter(|soft| *soft <= MOST_BLUR)
+                .map(Self::Blur),
             _ => None,
         }
     }
@@ -74,6 +85,7 @@ impl fmt::Display for Command {
             Self::Pause => f.write_str("pause"),
             Self::Release => f.write_str("release"),
             Self::Size((width, height)) => write!(f, "size {width} {height}"),
+            Self::Blur(soft) => write!(f, "blur {soft}"),
         }
     }
 }
@@ -83,6 +95,7 @@ impl Report {
     pub fn parse(line: &str) -> Option<Self> {
         match line.split_ascii_whitespace().collect::<Vec<_>>()[..] {
             ["ready", width, height] => sides(width, height).map(Self::Ready),
+            ["sharp"] => Some(Self::Sharp),
             ["late", late, frames, worst] => {
                 let (late, frames) = (late.parse().ok()?, frames.parse().ok()?);
                 (1..=frames).contains(&late).then_some(Self::Late(Late {
@@ -100,6 +113,7 @@ impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Ready((width, height)) => write!(f, "ready {width} {height}"),
+            Self::Sharp => f.write_str("sharp"),
             Self::Late(Late {
                 late,
                 frames,
@@ -147,6 +161,7 @@ impl Tally {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Intake {
     ready: bool,
+    sharp: bool,
     late: Option<Instant>,
 }
 
@@ -154,6 +169,7 @@ impl Intake {
     pub fn lets(&mut self, now: Instant, report: Report) -> bool {
         match report {
             Report::Ready(_) => !std::mem::replace(&mut self.ready, true),
+            Report::Sharp => !std::mem::replace(&mut self.sharp, true),
             Report::Late(_) => {
                 let due = self
                     .late
@@ -164,6 +180,19 @@ impl Intake {
                 due
             }
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Pace(Duration);
+
+impl Pace {
+    pub fn takes(&mut self, at: Duration) -> bool {
+        if at + PACE_SLACK < self.0 {
+            return false;
+        }
+        self.0 = (self.0 + PACE).max(at);
+        true
     }
 }
 
@@ -184,6 +213,7 @@ pub fn target(source: (u32, u32), shown: (u32, u32)) -> (u32, u32) {
 pub const RELEASE_AFTER: Duration = Duration::from_secs(30);
 pub const REST_AFTER: Duration = Duration::from_secs(300);
 pub const START_WITHIN: Duration = Duration::from_secs(8);
+pub const SCENE_WITHIN: Duration = Duration::from_secs(25);
 pub const STEADY_AFTER: Duration = Duration::from_secs(60);
 pub const RESTARTS: u32 = 3;
 pub const AGAIN_AFTER: Duration = Duration::from_secs(300);
@@ -192,6 +222,8 @@ pub const CLEAR_FOR: Duration = Duration::from_secs(3);
 const RESTART_AFTER: Duration = Duration::from_secs(2);
 const BUSY_FOR: Duration = Duration::from_secs(10);
 const BUSY_SHARE: f64 = 0.25;
+const PACE: Duration = Duration::from_micros(15_625);
+const PACE_SLACK: Duration = Duration::from_millis(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pause {
@@ -324,9 +356,18 @@ pub struct Show {
     failures: u32,
     proven: bool,
     measured: Option<(Instant, Duration)>,
+    scene: bool,
 }
 
 impl Show {
+    #[must_use]
+    pub fn new(scene: bool) -> Self {
+        Self {
+            scene,
+            ..Self::default()
+        }
+    }
+
     #[must_use]
     pub const fn shown(&self) -> bool {
         matches!(
@@ -342,10 +383,15 @@ impl Show {
 
     pub fn tick(&mut self, now: Instant, pause: Option<Pause>) -> Option<Step> {
         let startable = pause.is_none_or(|why| why == Pause::Settings);
+        let within = if self.scene {
+            SCENE_WITHIN
+        } else {
+            START_WITHIN
+        };
         match self.phase {
             Phase::Idle if startable => Some(self.start(now)),
             Phase::Waiting(until) if startable && now >= until => Some(self.start(now)),
-            Phase::Starting(since) if now.duration_since(since) >= START_WITHIN => {
+            Phase::Starting(since) if now.duration_since(since) >= within => {
                 Some(self.failed(now, VideoError::Timeout))
             }
             Phase::Playing(since) => {
@@ -367,7 +413,10 @@ impl Show {
                 Some(Step::Tell(Command::Release))
             }
             Phase::Released(since)
-                if now.duration_since(since) >= REST_AFTER && pause.is_some_and(Pause::unseen) =>
+                if now.duration_since(since) >= REST_AFTER
+                    && pause.is_some_and(|why| {
+                        why.unseen() || self.scene && why != Pause::Settings
+                    }) =>
             {
                 self.phase = Phase::Idle;
                 Some(Step::Rest)
@@ -397,21 +446,32 @@ impl Show {
             | VideoError::TooLarge
             | VideoError::TooWide
             | VideoError::NoMedia
+            | VideoError::Program
             | VideoError::Heavy => true,
             VideoError::Codec | VideoError::Hevc | VideoError::Av1 => !self.proven,
             VideoError::Missing
             | VideoError::InCloud
+            | VideoError::Asleep
+            | VideoError::Absent
             | VideoError::Timeout
             | VideoError::Failed => false,
         };
-        self.failures = self.failures.saturating_add(1);
+        let absent = matches!(
+            error,
+            VideoError::Missing | VideoError::InCloud | VideoError::Asleep | VideoError::Absent
+        );
+        self.failures = if self.scene && absent {
+            0
+        } else {
+            self.failures.saturating_add(1)
+        };
         self.measured = None;
-        if hopeless {
+        let given_up = self.failures.saturating_sub(RESTARTS);
+        if hopeless || self.scene && given_up > 0 {
             self.phase = Phase::Over;
             return Step::GiveUp(error);
         }
-        let given_up = self.failures.saturating_sub(RESTARTS);
-        if given_up > 0 || matches!(error, VideoError::Missing | VideoError::InCloud) {
+        if given_up > 0 || absent {
             self.phase = Phase::Waiting(now + AGAIN_AFTER * given_up.clamp(1, LONGEST_WAIT));
             return Step::GiveUp(error);
         }

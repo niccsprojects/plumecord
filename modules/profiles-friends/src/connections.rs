@@ -263,6 +263,6 @@ pub fn press(pressed: &str) {
     };
     if page(&account).is_none_or(|address| open_url(&address).is_err()) {
         copy(&account.name);
-        toast("Copied to clipboard");
+        toast("Copied");
     }
 }

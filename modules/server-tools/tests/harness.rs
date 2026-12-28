@@ -118,25 +118,25 @@ scenario!(server_info_lists_the_facts, |app| {
     assert_eq!(app.page().title(), "Server Info");
     let texts = shown(app);
     for pair in [
-        ["Server Owner", "Olive (olive)"],
-        ["Joined At", "Jan 1, 2026"],
-        ["Vanity Link", "-"],
-        ["Preferred Locale", "en-US"],
-        ["Verification Level", "Medium"],
-        ["Server Boosts", "7 (Level 2)"],
+        ["Owner", "Olive (olive)"],
+        ["You joined", "Jan 1, 2026"],
+        ["Boosts", "7, level 2"],
         ["Roles", "1"],
+        ["Verification", "Medium"],
+        ["Language", "en-US"],
     ] {
         assert!(
             texts.windows(2).any(|two| two == pair),
             "{pair:?} in {texts:?}"
         );
     }
+    assert!(!texts.contains(&"Invite link".to_owned()));
     let cdn = "https://cdn.discordapp.com";
     assert_eq!(
         app.page().images(),
         [
-            format!("{cdn}/icons/{server}/abc.webp?size=160"),
             format!("{cdn}/banners/{server}/def.webp?size=1024"),
+            format!("{cdn}/icons/{server}/abc.webp?size=160"),
             format!("{cdn}/embed/avatars/{}.png", (STRANGER >> 22) % 6),
         ]
     );
@@ -196,7 +196,7 @@ scenario!(tabs_list_people_in_the_server, |app| {
         );
     }
     app.page().pick("server");
-    assert!(shown(app).contains(&"Server Owner".to_owned()));
+    assert!(shown(app).contains(&"Owner".to_owned()));
     let both = json!({ "id": FRIEND.to_string(), "type": 1, "user_ignored": true });
     person(app, server, FRIEND, "Finn", &both);
     app.menu_row(MenuTarget::Guild, "Server Info").press(server);

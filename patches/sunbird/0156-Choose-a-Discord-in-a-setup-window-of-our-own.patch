@@ -1,0 +1,5655 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 00:00:00 +0100
+Subject: [PATCH 156/167] Choose a Discord in a setup window of our own
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/inject/src/behind.rs       |  277 ++++
+ crates/inject/src/choice.rs       |  190 +++
+ crates/inject/src/main.rs         |  470 +++++--
+ crates/inject/src/setup/layout.rs |  649 ++++++++++
+ crates/inject/src/setup/mod.rs    |  108 ++
+ crates/inject/src/setup/pages.rs  |  926 +++++++++++++
+ crates/inject/src/setup/paint.rs  |  557 ++++++++
+ crates/inject/src/setup/window.rs | 2009 +++++++++++++++++++++++++++++
+ crates/inject/src/setup_window.rs |    4 +-
+ 9 files changed, 5073 insertions(+), 117 deletions(-)
+ create mode 100644 crates/inject/src/behind.rs
+ create mode 100644 crates/inject/src/choice.rs
+ create mode 100644 crates/inject/src/setup/layout.rs
+ create mode 100644 crates/inject/src/setup/mod.rs
+ create mode 100644 crates/inject/src/setup/pages.rs
+ create mode 100644 crates/inject/src/setup/paint.rs
+ create mode 100644 crates/inject/src/setup/window.rs
+
+diff --git a/crates/inject/src/behind.rs b/crates/inject/src/behind.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..22441efffd4ef54db68981d4cbf713d9eefcbee5
+--- /dev/null
++++ b/crates/inject/src/behind.rs
+@@ -0,0 +1,277 @@
++use std::{
++   env,
++   fs,
++   path::{
++      Path,
++      PathBuf,
++   },
++   sync::{
++      Mutex,
++      OnceLock,
++      PoisonError,
++   },
++   time::{
++      Duration,
++      Instant,
++      SystemTime,
++   },
++};
++
++use plumecord_discovery::{
++   boot::{
++      LastStart,
++      Stage,
++   },
++   compat::{
++      LaunchKind,
++      Status,
++   },
++};
++
++use crate::{
++   choice,
++   setup::{
++      Behind,
++      End,
++      Order,
++      Release,
++      Seen,
++      Step,
++   },
++   setup_window::let_discord_forward,
++   update::{
++      LAUNCHER,
++      STATE,
++      load_state,
++   },
++   windows::{
++      self,
++      DISCORD_VAR,
++      FROM_SETUP,
++      RESTART_AGREED,
++      Setup,
++      describe,
++      discord_base,
++      first_command,
++      install_with,
++      log,
++      removal,
++      remove,
++      spawn,
++   },
++};
++
++const GIVE_UP: Duration = Duration::from_secs(90);
++const HANDS_ON: Duration = Duration::from_secs(20);
++
++pub struct Real {
++   local:  PathBuf,
++   home:   PathBuf,
++   aside:  Option<PathBuf>,
++   brings: OnceLock<Option<Release>>,
++   seen:   Mutex<Seen>,
++}
++
++impl Real {
++   pub fn new(local: PathBuf, home: PathBuf, aside: Option<PathBuf>) -> Self {
++      Self {
++         local,
++         home,
++         aside,
++         brings: OnceLock::new(),
++         seen: Mutex::new(Seen::default()),
++      }
++   }
++
++   fn brings(&self) -> Option<Release> {
++      self
++         .brings
++         .get_or_init(|| {
++            let file = fs::read(env::current_exe().ok()?).ok()?;
++            let name = crate::update::MANIFEST;
++            let manifest = plumecord_update::setup::unpack_one(&file, name)?;
++            let (serial, version) =
++               windows::setup_release(&std::iter::once((name.to_owned(), manifest)).collect())?;
++            Some(Release { serial, version })
++         })
++         .clone()
++   }
++
++   fn start(&self, order: &Order, step: &dyn Fn(Step)) -> misstep::Result<End> {
++      let launcher = self.home.join(LAUNCHER);
++      let (mark, setup) = install_with(&self.home, &launcher, step)?;
++      if let Setup::Kept(text) = setup {
++         return Ok(sorted(text, End::InUse));
++      }
++      if let Order::Install(root) | Order::Switch(root) = order {
++         choice::choose(&self.local, &self.home, root)?;
++      }
++      step(Step::Opening);
++      let told = {
++         let seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
++         let chosen = match order {
++            Order::Install(root) | Order::Switch(root) => {
++               seen.discords.iter().find(|found| found.root == *root)
++            },
++            _ => {
++               seen
++                  .discords
++                  .iter()
++                  .find(|found| seen.looked_after == Some(found.channel))
++            },
++         };
++         chosen.is_some_and(|found| found.open)
++      };
++      let before = LastStart::load(&self.home).map(|start| (start.pid, start.created));
++      let began = SystemTime::now();
++      let_discord_forward();
++      let mut command = first_command(&launcher, mark, None);
++      command.env_remove(DISCORD_VAR).env(FROM_SETUP, "1");
++      if told {
++         command.env(RESTART_AGREED, "1");
++      }
++      let child = spawn(&mut command, &launcher)?;
++      Ok(self.follow(child, before, began))
++   }
++
++   fn follow(
++      &self,
++      mut child: std::process::Child,
++      before: Option<(u32, u64)>,
++      began: SystemTime,
++   ) -> End {
++      let (since, mut gone) = (Instant::now(), None);
++      while since.elapsed() < GIVE_UP {
++         std::thread::sleep(Duration::from_millis(100));
++         let start =
++            LastStart::load(&self.home).filter(|start| Some((start.pid, start.created)) != before);
++         if let Some(start) = start {
++            match start.stage {
++               Stage::Starting => continue,
++               Stage::Hooked | Stage::Steady | Stage::Quit => return End::In,
++               Stage::KeptOut => return End::KeptOut,
++               Stage::EndedEarly | Stage::Dropped => return End::EndedEarly,
++               Stage::Failed => return End::Slow,
++            }
++         }
++         match written(&self.home, began) {
++            Some(LaunchKind::Unsupported) => return End::Waits,
++            Some(LaunchKind::BootGuard | LaunchKind::Quarantined) => {
++               return End::Failed(
++                  "Plumecord is installed, but it is switched off for this version of Discord \
++                   after failed starts. It comes back with the next update."
++                     .to_owned(),
++               );
++            },
++            Some(LaunchKind::Inject | LaunchKind::Asked) | None => {},
++         }
++         if gone.is_none()
++            && let Ok(Some(code)) = child.try_wait()
++         {
++            if !code.success() {
++               return End::Failed(
++                  "Plumecord is installed, but it couldn't open Discord. Open Discord like you \
++                   always do."
++                     .to_owned(),
++               );
++            }
++            gone = Some(Instant::now());
++         }
++         if gone.is_some_and(|gone| gone.elapsed() > HANDS_ON) {
++            break;
++         }
++      }
++      End::Slow
++   }
++
++   fn wipe(&self, keep: bool) -> End {
++      let local = discord_base(&self.local, &self.home, None);
++      let removal = removal(&local, &self.home);
++      let removed = remove(
++         &local,
++         &self.home,
++         &removal,
++         true,
++         keep,
++         self.aside.as_deref(),
++      );
++      End::Removed {
++         kept:   keep && removal.data,
++         pinned: removed.pinned,
++         left:   removed.left,
++      }
++   }
++}
++
++fn written(home: &Path, began: SystemTime) -> Option<LaunchKind> {
++   let path = home.join(windows::STATUS);
++   let fresh = fs::metadata(&path)
++      .and_then(|meta| meta.modified())
++      .is_ok_and(|at| at >= began);
++   let bytes = fresh.then(|| fs::read(&path).ok()).flatten()?;
++   serde_json::from_slice::<Status>(&bytes)
++      .ok()
++      .map(|status| status.launch)
++}
++
++fn sorted(text: String, otherwise: fn(String) -> End) -> End {
++   let said = |code: &str| text.contains(&format!("os error {code})"));
++   if said("112") || said("39") {
++      End::Full(text)
++   } else if said("32") || said("33") {
++      End::InUse(text)
++   } else {
++      otherwise(text)
++   }
++}
++
++impl Behind for Real {
++   fn look(&self) -> Seen {
++      let (discords, looked_after) = choice::look(&self.local, &self.home);
++      let here = self.home.join(LAUNCHER).is_file();
++      let removal = here.then(|| {
++         let local = discord_base(&self.local, &self.home, None);
++         removal(&local, &self.home)
++      });
++      let installed = load_state(&self.home.join(STATE))
++         .ok()
++         .filter(|state| here && state.serial > 0)
++         .map(|state| {
++            Release {
++               serial:  state.serial,
++               version: state.version.to_string(),
++            }
++         });
++      let seen = Seen {
++         discords,
++         looked_after,
++         here,
++         installed,
++         brings: self.brings(),
++         settings: removal.as_ref().is_some_and(|removal| removal.data),
++         runs: removal.as_ref().is_some_and(|removal| removal.open),
++      };
++      self
++         .seen
++         .lock()
++         .unwrap_or_else(PoisonError::into_inner)
++         .clone_from(&seen);
++      seen
++   }
++
++   fn carry_out(&self, order: &Order, step: &dyn Fn(Step)) -> End {
++      if let Order::Remove { keep } = order {
++         return self.wipe(*keep);
++      }
++      let was_here = self.home.join(LAUNCHER).is_file();
++      let end = self.start(order, step).unwrap_or_else(|err| {
++         let text = describe(&err);
++         log(&self.home, &format!("the setup stopped, {text}"));
++         sorted(text, End::Failed)
++      });
++      if was_here && matches!(end, End::InUse(_) | End::Full(_) | End::Failed(_)) {
++         crate::helper::ensure(&self.home, false, false);
++      }
++      end
++   }
++}
+diff --git a/crates/inject/src/choice.rs b/crates/inject/src/choice.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..361661040b2a506dd1771bcfd0b395f17edb14c2
+--- /dev/null
++++ b/crates/inject/src/choice.rs
+@@ -0,0 +1,190 @@
++use std::{
++   fs,
++   path::{
++      Path,
++      PathBuf,
++   },
++   process::Command,
++   time::Duration,
++};
++
++use misstep::ResultExt as _;
++use plumecord_discovery::{
++   CHANNELS,
++   DiscordChannel,
++   boot::LAST_START,
++   compat,
++   hold,
++   old_app,
++   startup::{
++      self,
++      STARTUP_RECORD,
++   },
++};
++use semver::Version;
++
++use crate::{
++   discord::saved_path,
++   hkcu::Hkcu,
++   setup::{
++      Found,
++      State,
++   },
++   start::in_hooks,
++   update::{
++      DISCORD_FILE,
++      LAUNCHER,
++   },
++   windows::{
++      DISCORD_VAR,
++      STATUS,
++      Turn,
++      close,
++      conf_path,
++      discord_base,
++      discord_open,
++      end_all,
++      injected,
++      log,
++      out_of_reach,
++      pick,
++      places,
++      running,
++      same_file,
++      saved_root,
++      trusted,
++      uncount,
++      used,
++      wait_for_turn,
++   },
++};
++
++const NOT_NOTED: &str = "Plumecord couldn't note which Discord you chose.";
++const WAITS: Duration = Duration::from_secs(20);
++const STARTS_WITHIN: Duration = Duration::from_secs(1);
++
++pub fn look(local: &Path, home: &Path) -> (Vec<Found>, Option<DiscordChannel>) {
++   let places = places(local);
++   let found = CHANNELS
++      .iter()
++      .filter_map(|&(channel, folder, _)| {
++         places
++            .iter()
++            .filter_map(|place| found_in(place, channel, folder))
++            .min_by_key(|found| (found.state != State::Fine, !found.open))
++      })
++      .collect::<Vec<_>>();
++   let ours = discord_base(local, home, None);
++   let after = home
++      .join(LAUNCHER)
++      .is_file()
++      .then(|| pick(&ours, home, saved_root(home).as_deref()))
++      .flatten()
++      .map(|install| install.channel);
++   (found, after)
++}
++
++fn found_in(place: &Path, channel: DiscordChannel, folder: &str) -> Option<Found> {
++   let root = place.join(folder);
++   let made = |version, state, open| {
++      Some(Found {
++         channel,
++         root: root.clone(),
++         version,
++         state,
++         open,
++      })
++   };
++   let phoenix = plumecord_discovery::find_installs(place)
++      .into_iter()
++      .find(|install| install.channel == channel && trusted(&install.exe));
++   if let Some(install) = phoenix {
++      let raised = out_of_reach(&install.exe);
++      let state = if raised { State::Raised } else { State::Fine };
++      return made(Some(install.version), state, discord_open(&install.exe));
++   }
++   if !root.join("Update.exe").is_file() {
++      return None;
++   }
++   if plumecord_discovery::is_phoenix_distribution(&root) {
++      return made(None, State::Loading, false);
++   }
++   let version = old_app::newest_app(&root)
++      .and_then(|app| Version::parse(app.file_name()?.to_str()?.strip_prefix("app-")?).ok());
++   let state =
++      old_app::blocker(&root).map_or(State::OldApp, |blocker| State::Blocked(blocker.name()));
++   made(version, state, false)
++}
++
++pub fn choose(local: &Path, home: &Path, root: &Path) -> misstep::Result<()> {
++   fs::create_dir_all(home).context(NOT_NOTED)?;
++   let Turn::Ours(_turn) = wait_for_turn(home, WAITS)? else {
++      misstep::bail!("Another Plumecord is still busy. Try it again in a moment.");
++   };
++   let before = looked_after(&discord_base(local, home, None), home);
++   fs::write(home.join(DISCORD_FILE), root.as_os_str().as_encoded_bytes()).context(NOT_NOTED)?;
++   if let Some((_, exe)) = before.filter(|(before, _)| !same_file(before, root)) {
++      leave(local, home, &exe);
++   }
++   Ok(())
++}
++
++fn looked_after(local: &Path, home: &Path) -> Option<(PathBuf, PathBuf)> {
++   let saved = saved_root(home);
++   pick(local, home, saved.as_deref())
++      .map(|install| (saved_path(&install.dir).to_path_buf(), install.exe))
++      .or_else(|| used(local, home, saved.as_deref()).map(|used| (used.root.clone(), used.exe())))
++}
++
++fn leave(local: &Path, home: &Path, exe: &Path) {
++   let launcher = home.join(LAUNCHER);
++   let mut ours = end_with_plumecord(local, home, exe);
++   crate::helper::stop();
++   let failed = |what: &str, err: &std::io::Error| {
++      log(home, &format!("leaving the Discord before, {what}: {err}"));
++   };
++   let starting = running(&launcher);
++   if !starting.is_empty() {
++      std::thread::sleep(STARTS_WITHIN);
++   }
++   close(starting, false);
++   ours |= end_with_plumecord(local, home, exe);
++   if let Err(err) = startup::release_links(&Hkcu, &launcher, Some(exe)) {
++      failed("its links still open Plumecord", &err);
++   }
++   match startup::restore_discord_startup(&Hkcu, home) {
++      Ok(()) => _ = fs::remove_file(home.join(STARTUP_RECORD)),
++      Err(err) => failed("it doesn't start at sign-in like before", &err),
++   }
++   for file in [hold::STATE, STATUS, LAST_START, compat::RESTART] {
++      let _ = fs::remove_file(home.join(file));
++   }
++   if ours {
++      open_again(home, exe);
++   }
++   log(home, "looks after another Discord now");
++}
++
++fn end_with_plumecord(local: &Path, home: &Path, exe: &Path) -> bool {
++   let open = running(exe);
++   let ours = injected(&open) || open.iter().any(|&(_, pid)| in_hooks(pid));
++   if ours {
++      end_all(open);
++      uncount(&conf_path(local, exe.parent().unwrap_or(home)));
++   } else {
++      close(open, false);
++   }
++   ours
++}
++
++pub fn open_again(home: &Path, exe: &Path) {
++   let plain = startup::root_launcher(exe).unwrap_or_else(|| exe.to_path_buf());
++   let mut command = Command::new(&plain);
++   command.current_dir(plain.parent().unwrap_or(home));
++   for name in [hold::SWITCH_VAR, DISCORD_VAR, "SUNBIRD_RESTART_EXE", "SUNBIRD_RESTART_ARGS"] {
++      command.env_remove(name);
++   }
++   if let Err(err) = command.spawn() {
++      log(home, &format!("the Discord before could not be opened again: {err}"));
++   }
++}
+diff --git a/crates/inject/src/main.rs b/crates/inject/src/main.rs
+index 25f3cbe61dc9d0e711ae24a7d679eba9cdcbd44a..9b2563e04017a8921cffbfc010db3e5d7bba5486 100644
+--- a/crates/inject/src/main.rs
++++ b/crates/inject/src/main.rs
+@@ -25,11 +25,17 @@
+ #![cfg_attr(windows, windows_subsystem = "windows")]
+ 
+ #[cfg(windows)] mod appid;
++#[cfg(windows)] mod behind;
+ #[cfg(windows)] mod channel;
++#[cfg(windows)] mod choice;
+ #[cfg(windows)] mod discord;
+ #[cfg(windows)] mod helper;
+ #[cfg(windows)] mod hkcu;
+ #[cfg(windows)] mod http;
++#[cfg(windows)]
++#[path = "../../loader/mark.rs"]
++mod mark;
++#[cfg(windows)] mod setup;
+ #[cfg(windows)] mod setup_window;
+ #[cfg(windows)] mod shortcuts;
+ #[cfg(windows)] mod signal;
+@@ -145,7 +151,16 @@ mod windows {
+    };
+ 
+    use crate::{
++      behind::Real,
+       hkcu::Hkcu,
++      setup::{
++         self,
++         At,
++         CANARY,
++         CANARY_TITLE,
++         End,
++         Shown,
++      },
+       setup_window::{
+          self,
+          Answer,
+@@ -288,14 +303,15 @@ mod windows {
+    pub const UPDATE_CHECK_ARG: &str = "--update-check";
+    const TAKE_UPDATE_ARG: &str = "--take-update";
+ 
+-   const FIRST_INSTALL: &str = "Client mods like Plumecord are against Discord's Terms of Service. \
++   pub const FIRST_INSTALL: &str = "Client mods like Plumecord are against Discord's Terms of Service. \
+                                 Discord can see that your app is modified, and that can cost you \
+                                 your account. The same goes for Vencord, BetterDiscord and every \
+                                 other mod.";
+    const OK_OR_CANCEL: &str = "OK installs Plumecord. Cancel changes nothing on this PC.";
+    const RESTARTS: &str = "Discord is open and restarts at the end. A call you are in will end.";
+-   const DISCORDS_PAGE: &str = "https://support.discord.com/hc/en-us/articles/45653406599575-How-to-Try-Discord-Phoenix-with-Nitro-Early-Access";
+-   const RESTART_AGREED: &str = "PLUMECORD_RESTART_AGREED";
++   pub const DISCORDS_PAGE: &str = "https://support.discord.com/hc/en-us/articles/45653406599575-How-to-Try-Discord-Phoenix-with-Nitro-Early-Access";
++   pub const RESTART_AGREED: &str = "PLUMECORD_RESTART_AGREED";
++   pub const FROM_SETUP: &str = "PLUMECORD_FROM_SETUP";
+ 
+    const TEST_BUILD: &str = "This is a test build of Plumecord. It isn't finished and can break.\n\n\
+                              Your normal Plumecord and its settings stay as they are, this one \
+@@ -303,15 +319,59 @@ mod windows {
+                              and open it as always.\n\nClient mods are against Discord's Terms of \
+                              Service and can cost you your account.\n\nStart the test build?";
+ 
++   fn window(local: &Path, home: &Path, at: At, aside: Option<PathBuf>) -> bool {
++      let real = Real::new(local.to_path_buf(), home.to_path_buf(), aside);
++      match setup::open(std::sync::Arc::new(real), at, false) {
++         Shown::Closed(0) => true,
++         Shown::Closed(code) => std::process::exit(code),
++         Shown::Unshown(why) => {
++            log(home, &format!("the window of the setup could not be shown, {why}"));
++            false
++         },
++         Shown::Broke(end) => {
++            log(home, "the window of the setup went away in the middle");
++            tell(end)
++         },
++         Shown::Left(end) => tell(end),
++      }
++   }
++
++   fn tell(end: End) -> bool {
++      match end {
++         End::Failed(text) | End::InUse(text) | End::Full(text) => {
++            alert(&text);
++            std::process::exit(1);
++         },
++         End::Removed { kept, pinned, .. } => {
++            message(&format!("{DONE}\n\n{}", uninstalled_text(kept, pinned)), NOTICE);
++         },
++         End::KeptOut => _ = message(KEPT_OUT, BESIDE),
++         End::Waits => _ = message(WAITS, BESIDE),
++         End::Slow => _ = message(SLOW, BESIDE),
++         End::In | End::EndedEarly => {},
++      }
++      true
++   }
++
++   const SLOW: &str = "Plumecord is installed, but Discord hasn't opened with it yet.\n\nLook \
++                       whether Discord is open. If not, open it like you always do.";
++   const WAITS: &str = "Plumecord is installed, but Discord is open without it.\n\nThis Discord is \
++                        newer than what Plumecord knows. You don't have to do anything. Plumecord \
++                        looks for an update by itself and comes back once there is one.";
++
+    fn first_install(home: &Path) -> bool {
+       !home.join(LAUNCHER).is_file()
+    }
+ 
+    fn first_install_text(phoenix: &PhoenixInstall) -> String {
+-      phoenix.dir.parent().and_then(old_app::blocker).map_or_else(
+-         || FIRST_INSTALL.to_owned(),
+-         |blocker| format!("{FIRST_INSTALL}\n\n{}", blocker.note()),
+-      )
++      let canary = (phoenix.channel == DiscordChannel::Canary)
++         .then(|| format!("This installs it into Discord Canary. {CANARY_TITLE}. {CANARY}"));
++      let blocker = phoenix.dir.parent().and_then(old_app::blocker).map(old_app::Blocker::note);
++      [Some(FIRST_INSTALL.to_owned()), canary, blocker]
++         .into_iter()
++         .flatten()
++         .collect::<Vec<_>>()
++         .join("\n\n")
+    }
+ 
+    fn first_setup(
+@@ -437,13 +497,13 @@ mod windows {
+       env::var_os("ProgramData").filter(|dir| !dir.is_empty()).map(PathBuf::from)
+    }
+ 
+-   fn trusted(exe: &Path) -> bool {
++   pub fn trusted(exe: &Path) -> bool {
+       let lower = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
+       let shared = program_data().is_some_and(|dir| lower(exe).starts_with(lower(&dir)));
+       !shared || crate::start::owned(exe)
+    }
+ 
+-   fn places(local: &Path) -> Vec<PathBuf> {
++   pub fn places(local: &Path) -> Vec<PathBuf> {
+       let shared = program_data()
+          .zip(env::var_os("USERNAME").filter(|user| !user.is_empty()))
+          .map(|(dir, user)| dir.join(user));
+@@ -654,7 +714,7 @@ mod windows {
+    const ROLLED_BACK: &str = "rolled-back";
+    /// Picks the Discord install like `--discord`. Discord inherits it, so
+    /// every restart through the launcher starts the same install.
+-   const DISCORD_VAR: &str = "SUNBIRD_DISCORD";
++   pub const DISCORD_VAR: &str = "SUNBIRD_DISCORD";
+ 
+    /// `--discord <dir>`, which comes after `--wait-pid`.
+    fn discord_arg(
+@@ -818,7 +878,7 @@ mod windows {
+       end
+    }
+ 
+-   fn uncount(conf: &Path) {
++   pub fn uncount(conf: &Path) {
+       let path = conf.with_file_name(UNCLEAN_STARTS);
+       let count = fs::read_to_string(&path)
+          .ok()
+@@ -852,7 +912,7 @@ mod windows {
+       }
+    }
+ 
+-   fn end_all(open: Vec<(Handle, u32)>) {
++   pub fn end_all(open: Vec<(Handle, u32)>) {
+       for &(process, _) in &open {
+          // SAFETY: opened with TERMINATE by `running`.
+          unsafe { TerminateProcess(process, 0) };
+@@ -934,11 +994,6 @@ mod windows {
+       Some(PathBuf::from(saved.trim())).filter(|dir| !dir.as_os_str().is_empty())
+    }
+ 
+-   fn save_root(home: &Path, root: &Path) {
+-      let _ = fs::create_dir_all(home)
+-         .and_then(|()| fs::write(home.join(DISCORD_FILE), root.as_os_str().as_encoded_bytes()));
+-   }
+-
+    fn names(install: &PhoenixInstall, dir: &Path) -> bool {
+       let same = |path: &Path| path.as_os_str().eq_ignore_ascii_case(dir.as_os_str());
+       same(&install.dir) || install.dir.parent().is_some_and(same)
+@@ -950,15 +1005,21 @@ mod windows {
+       installs.into_iter().nth(named.unwrap_or(0))
+    }
+ 
+-   fn used(local: &Path, home: &Path, chosen: Option<&Path>) -> Option<handover::Home> {
++   pub fn used(local: &Path, home: &Path, chosen: Option<&Path>) -> Option<handover::Home> {
+       handover::used(local, chosen, &CompatCache::load(&home.join(COMPAT)))
+    }
+ 
+    pub fn pick(local: &Path, home: &Path, chosen: Option<&Path>) -> Option<PhoenixInstall> {
+       select(local, chosen).filter(|install| {
+-         install.channel == DiscordChannel::Stable
+-            || chosen.is_some_and(|dir| names(install, dir))
+-            || used(local, home, chosen).is_none_or(|used| used.channel != DiscordChannel::Stable)
++         let named = |root: &Path| {
++            chosen.is_some_and(|dir| same_file(dir, root) || dir.parent() == Some(root))
++         };
++         chosen.is_some_and(|dir| names(install, dir))
++            || used(local, home, chosen).is_none_or(|used| {
++               !named(&used.root)
++                  && (install.channel == DiscordChannel::Stable
++                     || used.channel != DiscordChannel::Stable)
++            })
+       })
+    }
+ 
+@@ -1096,7 +1157,11 @@ mod windows {
+             misstep::bail!("Discord Phoenix is not installed in {}.", dir.display());
+          }
+          if installing {
+-            save_root(home, crate::discord::saved_path(&install.dir));
++            crate::choice::choose(
++               home.parent().unwrap_or(local),
++               home,
++               crate::discord::saved_path(&install.dir),
++            )?;
+          }
+       }
+       // The channel install rather than its build, so a restart after
+@@ -1192,6 +1257,9 @@ mod windows {
+       let agreed = env::var_os(RESTART_AGREED).is_some();
+       // SAFETY: the launcher is single-threaded. Discord must not inherit it.
+       unsafe { env::remove_var(RESTART_AGREED) };
++      let from_setup = env::var_os(FROM_SETUP).is_some();
++      // SAFETY: as above.
++      unsafe { env::remove_var(FROM_SETUP) };
+       let first = env::var_os(FIRST_START_VAR).is_some();
+       first_env(false);
+       let mut args = env::args_os().skip(1).peekable();
+@@ -1209,8 +1277,10 @@ mod windows {
+          let folder = PathBuf::from(args.next().context("--take-update needs a folder")?);
+          std::process::exit(take_update(&folder, &home));
+       }
++      let bare = env::args_os().len() == 1;
+       if let Some(refusal) = refusal(crate::start::raised(), env::args_os().skip(1)) {
+-         if refusal == Refusal::Told {
++         let setup = bare && !same_file(&env::current_exe()?, &home.join(LAUNCHER));
++         if refusal == Refusal::Told && !(setup && window(&local, &home, At::Raised, None)) {
+             alert(RAISED);
+          }
+          return Ok(());
+@@ -1231,10 +1301,11 @@ mod windows {
+       let login = args.next_if(|arg| arg == LOGIN_ARG).is_some();
+       let check = args.next_if(|arg| arg == hold::SUPPORT_CHECK_ARG).is_some();
+       let asked_app = discord_arg(&mut args)?;
++      let own = local.clone();
+       let local = discord_base(&local, &home, asked_app.as_deref());
+       let asked = no_inject(&mut args);
+       if args.peek().is_some_and(|arg| arg == UNINSTALL_ARG) {
+-         return uninstall(&local, &home);
++         return uninstall(&own, &local, &home);
+       }
+       let mut args: Vec<OsString> = args.collect();
+       let test = test_build::loader_beside(&env::current_exe()?);
+@@ -1251,6 +1322,10 @@ mod windows {
+       }
+       let installed = home.join(LAUNCHER);
+       let installing = !dev_run(&args) && !same_file(&env::current_exe()?, &installed);
++      if installing && bare && window(&own, &home, At::Start, None) {
++         return Ok(());
++      }
++      let choice = saved_root(&home);
+       let mut phoenix = discord_install(
+          &local,
+          &home,
+@@ -1278,8 +1353,12 @@ mod windows {
+          return Ok(());
+       }
+       let updated = matches!(relaunched, Some((UpdateOutcome::Updated, _)));
+-      let restarted = |phoenix: &PhoenixInstall| {
+-         let restarted = compat::take_restart(&home, &phoenix.version, SystemTime::now());
++      let restarted = |phoenix: &PhoenixInstall, or: &[PhoenixInstall]| {
++         let versions = std::iter::once(phoenix)
++            .chain(or)
++            .map(|build| build.version.clone())
++            .collect::<Vec<_>>();
++         let restarted = compat::take_restart(&home, &versions, SystemTime::now());
+          if restarted.is_some() {
+             log(&home, &format!("discord {}: restarted by Plumecord", phoenix.version));
+          }
+@@ -1287,7 +1366,7 @@ mod windows {
+       };
+       if out_of_reach(&phoenix.exe) {
+          log(&home, "discord runs as administrator, so it is left alone");
+-         if !login && !check {
++         if !login && !check && !from_setup {
+             message(DISCORD_RAISED, NOTICE);
+          }
+          if test.is_none() {
+@@ -1305,14 +1384,14 @@ mod windows {
+          return Ok(());
+       }
+       let explicit = args.next_if(|arg| is_dll(arg));
+-      if explicit.is_none() && !past_an_unfinished_start(&home, &phoenix.exe, login || check) {
++      if explicit.is_none() && !past_an_unfinished_start(&home, &phoenix.exe, login || check || from_setup) {
+          crate::helper::ensure(&home, updated, login);
+          return Ok(());
+       }
+       let mut back = false;
+       let mut reminds = false;
+       let (launcher, dll, decided, checked) = if let Some(path) = &explicit {
+-         restarted(&phoenix);
++         restarted(&phoenix, &[]);
+          hold_env(
+             test.is_some()
+                && HoldState::load_for(&home, phoenix.channel).is_some_and(|saved| saved.held),
+@@ -1329,6 +1408,13 @@ mod windows {
+          } else {
+             take_turn(&home)?
+          };
++         if saved_root(&home) != choice {
++            log(&home, "another Discord was chosen meanwhile, so this start ends here");
++            if by_helper {
++               crate::choice::open_again(&home, &phoenix.exe);
++            }
++            return Ok(());
++         }
+          let Turn::Ours(turn) = turn else {
+             if by_helper {
+                log(&home, "another Plumecord is still busy, the helper opens Discord without it");
+@@ -1414,10 +1500,11 @@ mod windows {
+             plan = hold::Plan {
+                start:   phoenix.version.clone(),
+                verdict: Verdict::MovedOff,
++               door:    None,
+             };
+          }
+          if plan.start != phoenix.version
+-            && let Some(older) = builds.into_iter().find(|build| build.version == plan.start)
++            && let Some(older) = builds.iter().find(|build| build.version == plan.start).cloned()
+          {
+             log(
+                &home,
+@@ -1428,21 +1515,41 @@ mod windows {
+             );
+             phoenix = older;
+          }
+-         let intended = restarted(&phoenix);
++         let intended = restarted(&phoenix, if plan.door.is_some() { &builds } else { &[] });
++         let last = LastStart::load(&home);
++         let (meant, asked_for) =
++            (intended.is_some() || updated, intended == Some(Restarted::Asked));
+          let moved = (plan.verdict == Verdict::MovedOff).then_some(Launch::Clean {
+             reason: Reason::Asked,
+             notify: false,
+          });
+-         let decided = asked
++         let mut decided = asked
+             .or(moved)
+             .unwrap_or_else(|| {
+-               decide_launch(
+-                  &home,
+-                  &phoenix,
+-                  intended.is_some() || updated,
+-                  intended == Some(Restarted::Asked),
+-               )
++               decide_launch(&home, &phoenix, meant, asked_for)
+             });
++         if matches!(decided, Launch::Clean { reason: Reason::Unsupported, .. })
++            && matches!(plan.verdict, Verdict::Open | Verdict::Holding)
++            && let Some(door) = &mut plan.door
++         {
++            door.unfit = Some(phoenix.version.clone());
++            let decide = |older: &PhoenixInstall| {
++               if let Some(last) = last.filter(|last| last.stamp.version == older.version) {
++                  let _ = last.save(&home);
++               }
++               decide_launch(&home, older, meant, asked_for)
++            };
++            if let Some(older) = fitting(door, &phoenix.version, &builds, decide) {
++               log(
++                  &home,
++                  &format!(
++                     "discord updates: Plumecord does not work with {} yet, so {} starts",
++                     phoenix.version, older.version
++                  ),
++               );
++               (phoenix, decided) = (older, Launch::Inject);
++            }
++         }
+          if prepared.late && update_first(decided) && !slow {
+             log(&home, "this Discord is not supported, waiting longer for an update");
+             let checked = check_for_update(&home, &channel()?, CHECK_TIMEOUT);
+@@ -1472,6 +1579,15 @@ mod windows {
+             moved_off: moved_off.filter(|_| plan.verdict == Verdict::MovedOff),
+             told,
+             listed:    supported_builds(&home, phoenix.channel).contains(&phoenix.version),
++            door:      plan.door.map(|mut door| {
++               match decided {
++                  _ if plan.verdict == Verdict::MovedOff => door.fits = None,
++                  Launch::Inject => door.works(&phoenix.version),
++                  refused if for_good(refused) => door.refuse(&phoenix.version),
++                  Launch::Clean { .. } => {},
++               }
++               door
++            }),
+          };
+          hold_env(state.held);
+          if let Err(err) = state.save(&home) {
+@@ -1511,9 +1627,9 @@ mod windows {
+       if let Step::Clean { notify } = plan(decided, &phoenix.version, &supported) {
+          launch_clean(exe, app, &args, &home)?;
+          record(kind(decided), false);
+-         if let Some(text) = notify {
++         if let Some(text) = notify.filter(|_| !from_setup) {
+             message(&text, BESIDE);
+-         } else if reminds {
++         } else if reminds && !from_setup {
+             message(hold::MOVED_OFF_NOTICE, BESIDE);
+          }
+          return Ok(());
+@@ -1553,7 +1669,7 @@ mod windows {
+             );
+          let step = running_step(with_sunbird, stale);
+          let restart = match step {
+-            Running::BringForward => false,
++            Running::BringForward => agreed,
+             Running::AskInject if back => {
+                (!login || crate::helper::asks_first(&home, exe))
+                   && ask(&format!(
+@@ -1573,7 +1689,7 @@ mod windows {
+                          Plumecord? A call you are in will end."
+                      }))
+             },
+-            Running::AskFinish => ask(&compat::restart_question(&version)),
++            Running::AskFinish => agreed || ask(&compat::restart_question(&version)),
+          };
+          for &(process, _) in &open {
+             if restart {
+@@ -1645,7 +1761,7 @@ mod windows {
+             log(&home, &format!("could not note the start of Discord: {err}"));
+          }
+          let leaves = !login && !check && !conf_off(&conf, startup::ALWAYS_KEY);
+-         let told = (leaves && leave_icons(&home, &launcher, &phoenix.dir))
++         let told = (leaves && leave_icons(&home, &launcher, &phoenix.dir) && !from_setup)
+             .then(|| std::thread::spawn(|| message(ICONS_GONE, BESIDE)));
+          let stage = crate::start::watch(
+             &home,
+@@ -1655,7 +1771,7 @@ mod windows {
+             LIMITS,
+             crate::start::kept_out,
+          );
+-         if stage == Stage::KeptOut && !login {
++         if stage == Stage::KeptOut && !login && !from_setup {
+             message(KEPT_OUT, BESIDE);
+          }
+          if let Some(told) = told {
+@@ -1823,26 +1939,38 @@ mod windows {
+    }
+ 
+    fn install(home: &Path, launcher: &Path) -> misstep::Result<Option<&'static str>> {
++      let (mark, setup) = install_with(home, launcher, &|_| {})?;
++      match setup {
++         Setup::Installed | Setup::Current => {},
++         Setup::Newer(text) => _ = message(&text, NOTICE),
++         Setup::Kept(text) => alert(&text),
++      }
++      Ok(mark)
++   }
++
++   pub fn install_with(
++      home: &Path,
++      launcher: &Path,
++      step: &dyn Fn(setup::Step),
++   ) -> misstep::Result<(Option<&'static str>, Setup)> {
++      step(setup::Step::Checking);
+       let exe = env::current_exe()?;
+       let failed = || format!("Plumecord couldn't install itself into {}.", home.display());
+       fs::create_dir_all(home).with_context(failed)?;
+       let bundled = fs::read(&exe)
+          .ok()
+          .and_then(|bytes| plumecord_update::setup::unpack(&bytes));
+-      let mut mark = None;
++      let mut done = Setup::Current;
+       if let Some(assets) = bundled {
+          crate::helper::stop();
+-         match install_bundled(home, &assets, SETUP_WAIT).with_context(failed)? {
+-            Setup::Installed => mark = Some(UPDATED),
+-            Setup::Current => {},
+-            Setup::Newer(text) => _ = message(&text, NOTICE),
+-            Setup::Kept(text) => alert(&text),
+-         }
++         step(setup::Step::Copying);
++         done = install_bundled(home, &assets, SETUP_WAIT).with_context(failed)?;
+       } else if !launcher.is_file() {
++         step(setup::Step::Copying);
+          fs::copy(&exe, launcher).with_context(failed)?;
+       }
+       forgive(home);
+-      Ok(mark)
++      Ok(((done == Setup::Installed).then_some(UPDATED), done))
+    }
+ 
+    fn forgive(home: &Path) {
+@@ -1861,7 +1989,7 @@ mod windows {
+    const SETUP_WAIT: Duration = Duration::from_secs(20);
+ 
+    #[derive(Debug, PartialEq, Eq)]
+-   enum Setup {
++   pub enum Setup {
+       Installed,
+       Current,
+       Newer(String),
+@@ -1870,7 +1998,7 @@ mod windows {
+ 
+    type Assets = std::collections::BTreeMap<String, Vec<u8>>;
+ 
+-   fn setup_release(assets: &Assets) -> Option<(u64, String)> {
++   pub fn setup_release(assets: &Assets) -> Option<(u64, String)> {
+       let manifest = assets.get(crate::update::MANIFEST)?;
+       let manifest: serde_json::Value = serde_json::from_slice(manifest).ok()?;
+       Some((
+@@ -2027,7 +2155,7 @@ mod windows {
+       command
+    }
+ 
+-   fn first_command(launcher: &Path, mark: Option<&str>, after: Option<u32>) -> Command {
++   pub fn first_command(launcher: &Path, mark: Option<&str>, after: Option<u32>) -> Command {
+       let mut command = launcher_command(launcher, mark, after);
+       command.env(FIRST_START_VAR, "1");
+       command
+@@ -2045,7 +2173,7 @@ mod windows {
+       }
+    }
+ 
+-   fn spawn(command: &mut Command, launcher: &Path) -> misstep::Result<Child> {
++   pub fn spawn(command: &mut Command, launcher: &Path) -> misstep::Result<Child> {
+       Ok(command
+          .spawn()
+          .with_context(|| {
+@@ -2496,7 +2624,7 @@ mod windows {
+       let enabled = !conf_off(conf, hold::CONF_KEY);
+       let saved = HoldState::load_for(home, phoenix.channel);
+       let cached = saved.as_ref().and_then(|saved| saved.latest.clone());
+-      let moved_off = saved.and_then(|saved| saved.moved_off);
++      let moved_off = saved.as_ref().and_then(|saved| saved.moved_off.clone());
+       let latest = if !feed_due(home, conf, phoenix.channel, now) {
+          cached
+       } else {
+@@ -2512,20 +2640,54 @@ mod windows {
+             || latest.version > phoenix.version
+             || now.abs_diff(latest.checked_at) < FEED_LASTS.as_secs()
+       });
++      let supported = supported_builds(home, phoenix.channel);
++      let unlisted = phoenix.channel != DiscordChannel::Stable && supported.is_empty();
++      let door = unlisted.then(|| {
++         let build = saved
++            .as_ref()
++            .and_then(|saved| saved.door.as_ref()?.older(&phoenix.version, &installed))
++            .unwrap_or(&phoenix.version);
++         let ran = saved.as_ref().is_some_and(|saved| saved.running == *build);
++         let expired = crate::channel::root(&phoenix.dir)
++            .is_some_and(|root| hold::this_build_expired(root, build, ran));
++         hold::Door::at_start(saved.as_ref(), &engine(home), &phoenix.version, expired)
++      });
+       let plan = hold::plan(&hold::Inputs {
+          channel: phoenix.channel,
+          enabled,
+          expired,
+          next: &phoenix.version,
+          installed: &installed,
+-         supported: &supported_builds(home, phoenix.channel),
++         supported: &supported,
+          latest: known,
+          moved_off: moved_off.as_ref(),
++         door: door.as_ref(),
+       });
+       (plan, latest, moved_off)
+    }
+ 
+-   fn discord_open(exe: &Path) -> bool {
++   const fn for_good(launch: Launch) -> bool {
++      matches!(launch, Launch::Clean { reason: Reason::Unsupported | Reason::Quarantined, .. })
++   }
++
++   fn fitting(
++      door: &mut hold::Door,
++      next: &semver::Version,
++      builds: &[PhoenixInstall],
++      decide: impl FnOnce(&PhoenixInstall) -> Launch,
++   ) -> Option<PhoenixInstall> {
++      let installed: Vec<semver::Version> =
++         builds.iter().map(|build| build.version.clone()).collect();
++      let older = door.older(next, &installed)?;
++      let older = builds.iter().find(|build| build.version == *older)?;
++      let launch = decide(older);
++      if for_good(launch) {
++         door.refuse(&older.version);
++      }
++      (launch == Launch::Inject).then(|| older.clone())
++   }
++
++   pub fn discord_open(exe: &Path) -> bool {
+       let open = running(exe);
+       let any = !open.is_empty();
+       close(open, false);
+@@ -2646,61 +2808,55 @@ mod windows {
+          .collect()
+    }
+ 
+-   fn uninstall(local: &Path, home: &Path) -> misstep::Result<()> {
+-      let launcher = home.join(LAUNCHER);
+-      let exe = env::current_exe()?;
+-      let mut aside = None;
+-      if same_file(&exe, &launcher) {
+-         let copy = env::temp_dir().join(format!("plumecord-uninstall-{}.exe", std::process::id()));
+-         let started = fs::copy(&exe, &copy).and_then(|_| {
+-            Command::new(&copy)
+-               .arg("--wait-pid")
+-               .arg(std::process::id().to_string())
+-               .arg(UNINSTALL_ARG)
+-               .spawn()
+-         });
+-         match started {
+-            Ok(_) => return Ok(()),
+-            Err(err) => {
+-               log(home, &format!("uninstalling without a copy, which did not start: {err}"));
+-               aside = Some(copy);
+-            },
+-         }
+-      }
++   const DONE: &str = "Plumecord is uninstalled";
++
++   pub struct Removal {
++      build:    Option<PathBuf>,
++      links_to: Option<PathBuf>,
++      pub open: bool,
++      pub data: bool,
++   }
++
++   pub fn injected(open: &[(Handle, u32)]) -> bool {
++      open
++         .iter()
++         .any(|&(_, pid)| has_module(pid, OsStr::new(LOADER)))
++   }
++
++   pub fn removal(local: &Path, home: &Path) -> Removal {
+       let build = pick(local, home, saved_root(home).as_deref()).map(|install| install.exe);
+       let links_to = build.clone().or_else(|| {
+          used(local, home, saved_root(home).as_deref()).map(|used| used.exe())
+       });
+-      let injected = |open: &[(Handle, u32)]| {
+-         open
+-            .iter()
+-            .any(|&(_, pid)| has_module(pid, OsStr::new(LOADER)))
+-      };
+       let open = build.as_deref().is_some_and(|exe| {
+          let open = running(exe);
+          let injected = injected(&open);
+          close(open, false);
+          injected
+       });
+-      let data = own_data(local, home);
+-      let (text, buttons) = uninstall_page(open, !data.is_empty());
+-      let (quit, keep) = match setup_window::choose(UNINSTALL, &text, buttons, "Cancel") {
+-         Ok(None) => return Ok(()),
+-         Ok(Some(picked)) => (true, !data.is_empty() && picked == 0),
+-         Err(code) => {
+-            log(
+-               home,
+-               &format!("the window could not be shown ({code:#x}), using message boxes"),
+-            );
+-            let quit = open
+-               && ask(
+-                  "Discord is running with Plumecord.\n\nQuit Discord to finish uninstalling? A \
+-                   call you are in will end.",
+-               );
+-            (quit, !data.is_empty() && ask(KEEP))
+-         },
+-      };
+-      if let Some(exe) = build.as_deref().filter(|_| quit) {
++      Removal {
++         build,
++         links_to,
++         open,
++         data: !own_data(local, home).is_empty(),
++      }
++   }
++
++   pub struct Removed {
++      pub left:   Vec<String>,
++      pub pinned: bool,
++   }
++
++   pub fn remove(
++      local: &Path,
++      home: &Path,
++      removal: &Removal,
++      quit: bool,
++      keep: bool,
++      aside: Option<&Path>,
++   ) -> Removed {
++      let launcher = home.join(LAUNCHER);
++      if let Some(exe) = removal.build.as_deref().filter(|_| quit) {
+          let open = running(exe);
+          if injected(&open) {
+             end_all(open);
+@@ -2719,32 +2875,83 @@ mod windows {
+       close(downloading, true);
+       let pin = crate::shortcuts::pinned(home);
+       let _ = crate::shortcuts::remove(&launcher, home);
+-      let _ = startup::uninstall(&Hkcu, &launcher, home, links_to.as_deref());
++      let _ = startup::uninstall(&Hkcu, &launcher, home, removal.links_to.as_deref());
+       if let Some(aside) = aside {
+          let _ = fs::rename(&launcher, aside);
+       }
+-      let mut left = Vec::new();
+-      for dir in data
++      Removed {
++         left:   clear(local, home, keep),
++         pinned: pin.is_some(),
++      }
++   }
++
++   fn clear(local: &Path, home: &Path, keep: bool) -> Vec<String> {
++      own_data(local, home)
+          .into_iter()
+          .filter(|_| !keep)
+          .chain(test_copies(local, home))
+          .chain([home.to_path_buf()])
+-      {
+-         match fs::remove_dir_all(&dir) {
+-            Err(err) if err.kind() != io::ErrorKind::NotFound => {
+-               left.push(format!("{} ({err})", dir.display()));
++         .filter_map(|dir| {
++            match fs::remove_dir_all(&dir) {
++               Err(err) if err.kind() != io::ErrorKind::NotFound => {
++                  Some(format!("{} ({err})", dir.display()))
++               },
++               _ => None,
++            }
++         })
++         .collect()
++   }
++
++   fn uninstall(own: &Path, local: &Path, home: &Path) -> misstep::Result<()> {
++      let launcher = home.join(LAUNCHER);
++      let exe = env::current_exe()?;
++      let mut aside = None;
++      if same_file(&exe, &launcher) {
++         let copy = env::temp_dir().join(format!("plumecord-uninstall-{}.exe", std::process::id()));
++         let started = fs::copy(&exe, &copy).and_then(|_| {
++            Command::new(&copy)
++               .arg("--wait-pid")
++               .arg(std::process::id().to_string())
++               .arg(UNINSTALL_ARG)
++               .spawn()
++         });
++         match started {
++            Ok(_) => return Ok(()),
++            Err(err) => {
++               log(home, &format!("uninstalling without a copy, which did not start: {err}"));
++               aside = Some(copy);
+             },
+-            _ => {},
+          }
+       }
++      if window(own, home, At::Remove, aside.clone()) {
++         return Ok(());
++      }
++      let removal = removal(local, home);
++      let (text, buttons) = uninstall_page(removal.open, removal.data);
++      let (quit, keep) = match setup_window::choose(UNINSTALL, &text, buttons, "Cancel") {
++         Ok(None) => return Ok(()),
++         Ok(Some(picked)) => (true, removal.data && picked == 0),
++         Err(code) => {
++            log(
++               home,
++               &format!("the window could not be shown ({code:#x}), using message boxes"),
++            );
++            let quit = removal.open
++               && ask(
++                  "Discord is running with Plumecord.\n\nQuit Discord to finish uninstalling? A \
++                   call you are in will end.",
++               );
++            (quit, removal.data && ask(KEEP))
++         },
++      };
++      let Removed { left, pinned } = remove(local, home, &removal, quit, keep, aside.as_deref());
+       if left.is_empty() {
+-         const DONE: &str = "Plumecord is uninstalled";
+-         let text = uninstalled_text(keep, pin.is_some());
++         let text = uninstalled_text(keep, pinned);
+          if setup_window::choose(DONE, &text, &[], "Close").is_err() {
+             message(&format!("{DONE}\n\n{text}"), NOTICE);
+          }
+       } else {
+-         let unpin = if pin.is_some() { UNPIN } else { "" };
++         let unpin = if pinned { UNPIN } else { "" };
+          alert(&format!(
+             "Plumecord is uninstalled, but some of its files are still in use. Quit Discord and \
+              delete these folders.\n\n{}{unpin}",
+@@ -2811,6 +3018,34 @@ mod windows {
+          std::fs::remove_dir_all(&local).unwrap();
+       }
+ 
++      #[test]
++      fn keeping_the_settings_keeps_them_and_nothing_of_discord_goes_either_way() {
++         let discords = ["Discord-PhoenixData/store/a", "DiscordCanary/phoenix/Cookies", "Discord/Update.exe"];
++         let settings = [
++            "Discord-PhoenixData/plumecord/settings.json",
++            "DiscordCanary/phoenix/plumecord/messages.db",
++            "Discord-PhoenixData.unmerged/plumecord/themes/mine.toml",
++         ];
++         for keep in [true, false] {
++            let (local, home) = scratch(&format!("clear-{keep}"));
++            for file in discords.iter().chain(&settings).chain(&["Plumecord/plumecord.exe"]) {
++               let path = local.join(file);
++               std::fs::create_dir_all(path.parent().unwrap()).unwrap();
++               std::fs::write(path, file).unwrap();
++            }
++            assert_eq!(super::clear(&local, &home, keep), Vec::<String>::new());
++            assert!(!home.exists());
++            for file in discords {
++               assert_eq!(std::fs::read_to_string(local.join(file)).unwrap(), file, "{keep}");
++            }
++            for file in settings {
++               let left = std::fs::read_to_string(local.join(file)).ok();
++               assert_eq!(left.as_deref(), keep.then_some(file), "{keep}");
++            }
++            std::fs::remove_dir_all(&local).unwrap();
++         }
++      }
++
+       fn channel_at(local: &std::path::Path, folder: &str, distribution: &str) -> std::path::PathBuf {
+          let root = local.join(folder);
+          let exe = format!("{folder}.exe");
+@@ -2875,6 +3110,9 @@ mod windows {
+          assert_eq!(picked(Some(&canary)), Some(Canary));
+          channel_at(&local, "Discord", "phoenix");
+          assert_eq!(picked(None), Some(Stable));
++         channel_at(&local, "DiscordCanary", "app");
++         assert_eq!(picked(Some(&canary)), None);
++         channel_at(&local, "DiscordCanary", "phoenix");
+          channel_at(&local, "Discord", "app");
+          std::fs::remove_file(stable.join("Discord.exe")).unwrap();
+          assert_eq!(picked(None), Some(Canary));
+@@ -3041,6 +3279,7 @@ mod windows {
+             moved_off: None,
+             told:      None,
+             listed:    true,
++            door:      None,
+          };
+          asked.save(&home).unwrap();
+          let hour = hold::CHECK_EVERY.as_secs();
+@@ -3061,6 +3300,7 @@ mod windows {
+             moved_off: None,
+             told:      None,
+             listed:    true,
++            door:      None,
+          }
+          .save(&home)
+          .unwrap();
+diff --git a/crates/inject/src/setup/layout.rs b/crates/inject/src/setup/layout.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..69fc8e9340c4a462f48670ed95fa4fabf5e51df6
+--- /dev/null
++++ b/crates/inject/src/setup/layout.rs
+@@ -0,0 +1,649 @@
++use super::{
++   pages::{
++      Act,
++      Card,
++      Control,
++      Doing,
++      Look,
++      More,
++      Piece,
++      Sheet,
++      Words,
++   },
++   paint::{
++      Face,
++      Fonts,
++      Rect,
++      Tone,
++   },
++};
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Kind {
++   Static,
++   Radio(bool),
++   Check(bool),
++   Push,
++}
++
++pub enum What {
++   Box {
++      radius: i32,
++      fill:   Option<Tone>,
++      edge:   Option<Tone>,
++      thick:  i32,
++   },
++   Mark,
++   Sign(Tone, Tone),
++   Lines {
++      lines: Vec<String>,
++      face:  Face,
++      tone:  Tone,
++   },
++   Row {
++      round: bool,
++      name:  String,
++      lines: Vec<String>,
++      tone:  Tone,
++      state: Option<(&'static str, Tone)>,
++   },
++   Button {
++      label: &'static str,
++      look:  Look,
++      small: bool,
++   },
++   Link,
++   Step(Doing, String),
++}
++
++pub struct Item {
++   pub rect: Rect,
++   pub what: What,
++   pub kind: Option<Kind>,
++   pub act:  Option<Act>,
++   pub off:  bool,
++   pub says: String,
++}
++
++impl Item {
++   pub fn takes_keys(&self) -> bool {
++      !self.off && self.kind.is_some_and(|kind| kind != Kind::Static)
++   }
++}
++
++pub const HALO: i32 = 4;
++
++struct Build<'a> {
++   fonts: &'a Fonts,
++   items: Vec<Item>,
++   left:  i32,
++   width: i32,
++   y:     i32,
++}
++
++impl Build<'_> {
++   fn px(&self, units: i32) -> i32 {
++      self.fonts.px(units)
++   }
++
++   fn line(&self, face: Face) -> i32 {
++      self.fonts.font(face).line
++   }
++
++   fn draw(&mut self, rect: Rect, what: What) {
++      self.items.push(Item {
++         rect,
++         what,
++         kind: None,
++         act: None,
++         off: false,
++         says: String::new(),
++      });
++   }
++
++   fn text(&mut self, x: i32, y: i32, width: i32, face: Face, tone: Tone, text: &str) -> i32 {
++      if text.is_empty() {
++         return 0;
++      }
++      let lines = self.fonts.wrap(face, text, width);
++      let height = lines.len() as i32 * self.line(face);
++      let tail = self.fonts.font(face).tail;
++      self.items.push(Item {
++         rect: Rect::new(x, y, width, height + tail),
++         what: What::Lines { lines, face, tone },
++         kind: Some(Kind::Static),
++         act:  None,
++         off:  false,
++         says: text.to_owned(),
++      });
++      height
++   }
++
++   fn words(&mut self, x: i32, y: i32, width: i32, words: &Words) -> i32 {
++      let mut down = 0;
++      if let Some(title) = words.title {
++         down += self.text(x, y, width, Face::SmallStrong, Tone::Strong, title) + self.px(2);
++      }
++      let line = self.line(Face::Small);
++      let mut end = self
++         .fonts
++         .wrap(Face::Small, &words.text, width)
++         .last()
++         .map_or(0, |last| self.fonts.width(Face::Small, last));
++      down += self.text(x, y + down, width, Face::Small, words.tone, &words.text);
++      if let Some((act, label)) = words.link {
++         let wide = self.fonts.width(Face::Small, label);
++         let space = self.fonts.width(Face::Small, " ");
++         if end + space + wide > width {
++            down += line;
++            end = -space;
++         }
++         let halo = self.px(HALO);
++         if end >= 0 {
++            self.shorten(x + end);
++         }
++         self.items.push(Item {
++            rect: Rect::new(
++               x + end + space - halo,
++               y + down - line,
++               wide + 2 * halo,
++               line,
++            ),
++            what: What::Link,
++            kind: Some(Kind::Push),
++            act:  Some(act),
++            off:  false,
++            says: label.to_owned(),
++         });
++      }
++      down
++   }
++
++   fn shorten(&mut self, end: i32) {
++      let line = self.line(Face::Small);
++      let Some(item) = self.items.last_mut() else {
++         return;
++      };
++      let What::Lines { lines, face, tone } = &mut item.what else {
++         return;
++      };
++      let (face, tone) = (*face, *tone);
++      if lines.len() == 1 {
++         item.rect.w = end - item.rect.x;
++         return;
++      }
++      let last = lines.pop().unwrap_or_default();
++      item.rect.h -= line;
++      item.says = lines.join(" ");
++      let rect = Rect::new(
++         item.rect.x,
++         item.rect.y + item.rect.h,
++         end - item.rect.x,
++         line,
++      );
++      self.items.push(Item {
++         rect,
++         what: What::Lines {
++            lines: vec![last.clone()],
++            face,
++            tone,
++         },
++         kind: Some(Kind::Static),
++         act: None,
++         off: false,
++         says: last,
++      });
++   }
++
++   fn head(&mut self, title: &str, line: &str) {
++      let side = self.px(44);
++      self.draw(Rect::new(self.left, self.y, side, side), What::Mark);
++      let x = self.left + side + self.px(14);
++      let width = self.width - side - self.px(14);
++      let titles = self.fonts.wrap(Face::Title, title, width).len() as i32 * self.line(Face::Title);
++      let lines = if line.is_empty() {
++         0
++      } else {
++         self.px(2)
++            + self.fonts.wrap(Face::Small, line, width).len() as i32 * self.line(Face::Small)
++      };
++      let tall = titles + lines;
++      let y = self.y + ((side - tall) / 2).max(0);
++      self.text(x, y, width, Face::Title, Tone::Strong, title);
++      self.text(
++         x,
++         y + titles + self.px(2),
++         width,
++         Face::Small,
++         Tone::Muted,
++         line,
++      );
++      self.y += tall.max(side);
++   }
++
++   fn card(&mut self, card: &Card) {
++      let (pad, side, gap) = (self.px(14), self.px(24), self.px(14));
++      let back = self.items.len();
++      self.draw(Rect::default(), What::Box {
++         radius: 8,
++         fill:   Some(Tone::Card),
++         edge:   Some(if card.chosen {
++            Tone::Accent
++         } else {
++            Tone::CardEdge
++         }),
++         thick:  if card.chosen { 2 } else { 1 },
++      });
++      let state = card
++         .state
++         .map_or(0, |(says, _)| self.fonts.width(Face::Tight, says) + gap);
++      let chosen = matches!(card.control, Control::Radio(_) | Control::Check(_));
++      let button = match card.control {
++         Control::Button(_, label) => {
++            (self.fonts.width(Face::SmallStrong, label) + self.px(28)).max(self.px(78))
++         },
++         _ => 0,
++      };
++      let before = if chosen || card.control == Control::Indented {
++         side + gap
++      } else {
++         0
++      };
++      let after = state + if button > 0 { button + gap } else { 0 };
++      let width = self.width - 2 * pad - before - after;
++      let lines = if card.line.is_empty() {
++         Vec::new()
++      } else {
++         self.fonts.wrap(Face::Tight, &card.line, width)
++      };
++      let words = lines.len() as i32 * self.line(Face::Tight);
++      let tall = 2 * self.px(12) + self.line(Face::Strong) + self.px(2) + words;
++      let (x, y) = (self.left, self.y);
++      if chosen {
++         let says = [
++            card.name.as_str(),
++            card.line.as_str(),
++            card.state.map_or("", |(says, _)| says),
++         ]
++         .into_iter()
++         .filter(|part| !part.is_empty())
++         .collect::<Vec<_>>()
++         .join(". ");
++         self.items.push(Item {
++            rect: Rect::new(x, y, self.width, tall),
++            what: What::Row {
++               round: matches!(card.control, Control::Radio(_)),
++               name: card.name.clone(),
++               lines,
++               tone: card.tone,
++               state: card.state,
++            },
++            kind: Some(match card.control {
++               Control::Check(on) => Kind::Check(on),
++               Control::Radio(on) => Kind::Radio(on),
++               _ => Kind::Static,
++            }),
++            act: card.act,
++            off: card.off,
++            says,
++         });
++      } else {
++         let top = y + self.px(12);
++         self.text(
++            x + pad + before,
++            top,
++            width,
++            Face::Strong,
++            Tone::Strong,
++            &card.name,
++         );
++         let under = top + self.line(Face::Strong) + self.px(2);
++         self.text(
++            x + pad + before,
++            under,
++            width,
++            Face::Tight,
++            card.tone,
++            &card.line,
++         );
++         let right = x + self.width - pad;
++         if let Some((says, tone)) = card.state {
++            let wide = state - gap;
++            let from = right - wide - if button > 0 { button + gap } else { 0 };
++            let line = self.line(Face::Tight);
++            self.text(
++               from,
++               y + (tall - line) / 2,
++               wide + 1,
++               Face::Tight,
++               tone,
++               says,
++            );
++         }
++         if let Control::Button(act, label) = card.control {
++            let halo = self.px(HALO);
++            let high = self.px(32);
++            self.items.push(Item {
++               rect: Rect::new(right - button, y + (tall - high) / 2, button, high).inside(-halo),
++               what: What::Button {
++                  label,
++                  look: Look::Second,
++                  small: true,
++               },
++               kind: Some(Kind::Push),
++               act:  Some(act),
++               off:  card.off,
++               says: format!("{label} to {}", card.name),
++            });
++         }
++      }
++      let mut bottom = y + tall;
++      match &card.more {
++         Some(More::Warn(title, text)) => {
++            let edge = self.px(8);
++            bottom += self.note(
++               Rect::new(x + edge, bottom, self.width - 2 * edge, 0),
++               Some(title),
++               text,
++               [Tone::Warn, Tone::WarnBack, Tone::WarnLine],
++            ) + edge;
++         },
++         Some(More::Text(all)) => {
++            for words in all {
++               bottom += self.words(x + pad, bottom, self.width - 2 * pad, words) + self.px(6);
++            }
++            bottom += self.px(6);
++         },
++         None => {},
++      }
++      self.items[back].rect = Rect::new(x, y, self.width, bottom - y);
++      self.y = bottom;
++   }
++
++   fn note(&mut self, at: Rect, title: Option<&str>, text: &str, tones: [Tone; 3]) -> i32 {
++      let back = self.items.len();
++      let [tone, fill, edge] = tones;
++      self.draw(Rect::default(), What::Box {
++         radius: 8,
++         fill:   Some(fill),
++         edge:   Some(edge),
++         thick:  1,
++      });
++      let (pad, side, gap) = (self.px(14), self.px(18), self.px(12));
++      let mut y = at.y + self.px(12);
++      self.draw(
++         Rect::new(at.x + pad, y + self.px(1), side, side),
++         What::Sign(tone, fill),
++      );
++      let x = at.x + pad + side + gap;
++      let width = at.w - 2 * pad - side - gap;
++      if let Some(title) = title {
++         y += self.text(x, y, width, Face::SmallStrong, tone, title);
++      }
++      y += self.text(x, y, width, Face::Small, Tone::Text, text) + self.px(12);
++      self.items[back].rect = Rect::new(at.x, at.y, at.w, y - at.y);
++      y - at.y
++   }
++
++   fn steps(&mut self, steps: &[(String, Doing)]) {
++      let line = self.line(Face::Body);
++      for (at, (says, doing)) in steps.iter().enumerate() {
++         if at > 0 {
++            self.y += self.px(14);
++         }
++         self.items.push(Item {
++            rect: Rect::new(self.left, self.y, self.width, line + self.px(4)),
++            what: What::Step(*doing, says.clone()),
++            kind: Some(Kind::Static),
++            act:  None,
++            off:  false,
++            says: match doing {
++               Doing::Done => format!("{says}, done"),
++               Doing::Now => format!("{says}, now"),
++               Doing::Later => says.clone(),
++            },
++         });
++         self.y += line;
++      }
++   }
++
++   fn map(&mut self) {
++      let (x, top, side) = (self.left, self.y, self.px(190));
++      let back = self.items.len();
++      self.draw(Rect::default(), What::Box {
++         radius: 8,
++         fill:   Some(Tone::Card),
++         edge:   Some(Tone::Line),
++         thick:  1,
++      });
++      let mut y = top + self.px(14);
++      let bar = |radius, fill| {
++         What::Box {
++            radius,
++            fill: Some(fill),
++            edge: None,
++            thick: 0,
++         }
++      };
++      let inner = side - self.px(40);
++      for share in [60, 76] {
++         let rect = Rect::new(
++            x + self.px(20),
++            y + self.px(5),
++            inner * share / 100,
++            self.px(8),
++         );
++         self.draw(rect, bar(4, Tone::Track));
++         y += self.px(20);
++      }
++      y += self.px(8);
++      y += self.text(
++         x + self.px(20),
++         y,
++         inner,
++         Face::Tiny,
++         Tone::Muted,
++         "Plumecord Settings",
++      ) + self.px(4);
++      for (at, says) in ["Features", "Themes", "General", "Updates"]
++         .into_iter()
++         .enumerate()
++      {
++         let high = self.px(30);
++         let (face, tone) = if at == 0 {
++            self.draw(
++               Rect::new(x + self.px(10), y, side - self.px(20), high),
++               bar(6, Tone::Track),
++            );
++            (Face::SmallStrong, Tone::Strong)
++         } else {
++            (Face::Small, Tone::Text)
++         };
++         let line = self.line(face);
++         self.text(
++            x + self.px(20),
++            y + (high - line) / 2,
++            inner,
++            face,
++            tone,
++            says,
++         );
++         y += high + self.px(2);
++      }
++      let left = y + self.px(12) - top;
++      let (tx, width) = (x + side + self.px(16), self.width - side - self.px(32));
++      let words = [
++         (Face::SmallStrong, Tone::Strong, "Where to find it"),
++         (
++            Face::Small,
++            Tone::Muted,
++            "In Discord, open User Settings, the gear beside your name. Plumecord Settings is in \
++             the list on the left.",
++         ),
++         (
++            Face::Small,
++            Tone::Muted,
++            "Almost everything is off until you turn it on.",
++         ),
++      ];
++      let gap = self.px(10);
++      let tall = words
++         .iter()
++         .map(|&(face, _, says)| {
++            self.fonts.wrap(face, says, width).len() as i32 * self.line(face) + gap
++         })
++         .sum::<i32>()
++         - gap;
++      let all = left.max(tall + self.px(32));
++      let mut at = top + (all - tall) / 2;
++      for (face, tone, says) in words {
++         at += self.text(tx, at, width, face, tone, says) + gap;
++      }
++      self.items[back].rect = Rect::new(x, top, self.width, all);
++      self.draw(
++         Rect::new(x + side, top, self.px(1), all),
++         bar(0, Tone::Line),
++      );
++      self.y = top + all;
++   }
++
++   fn list(&mut self, list: &[(&str, &str)]) {
++      for (at, (title, text)) in list.iter().enumerate() {
++         if at > 0 {
++            self.y += self.px(9);
++            let rule = Rect::new(self.left, self.y, self.width, self.px(1));
++            self.draw(rule, What::Box {
++               radius: 0,
++               fill:   Some(Tone::Line),
++               edge:   None,
++               thick:  0,
++            });
++            self.y += self.px(10);
++         }
++         self.y += self.text(
++            self.left,
++            self.y,
++            self.width,
++            Face::SmallStrong,
++            Tone::Strong,
++            title,
++         );
++         self.y += self.text(
++            self.left,
++            self.y,
++            self.width,
++            Face::Small,
++            Tone::Muted,
++            text,
++         );
++      }
++   }
++}
++
++pub fn body(sheet: &Sheet, fonts: &Fonts, width: i32) -> (Vec<Item>, i32) {
++   let edge = fonts.px(24);
++   let mut build = Build {
++      fonts,
++      items: Vec::new(),
++      left: edge,
++      width: width - 2 * edge,
++      y: edge,
++   };
++   for (at, piece) in sheet.pieces.iter().enumerate() {
++      if at > 0 {
++         build.y += build.px(20);
++      }
++      match piece {
++         Piece::Head(title, line) => build.head(title, line),
++         Piece::Cards(cards) => {
++            for (at, card) in cards.iter().enumerate() {
++               if at > 0 {
++                  build.y += build.px(8);
++               }
++               build.card(card);
++            }
++         },
++         Piece::Words(words) => {
++            build.y += build.words(build.left, build.y, build.width, words);
++         },
++         Piece::Alarm(text) => {
++            let at = Rect::new(build.left, build.y, build.width, 0);
++            build.y += build.note(at, None, text, [Tone::Bad, Tone::BadBack, Tone::BadLine]);
++         },
++         Piece::Steps(steps) => build.steps(steps),
++         Piece::Map => build.map(),
++         Piece::List(list) => build.list(list),
++      }
++   }
++   let end = if sheet.buttons.is_empty() {
++      build.y + build.px(28)
++   } else {
++      build.y
++   };
++   (build.items, end)
++}
++
++pub fn foot(sheet: &Sheet, fonts: &Fonts, width: i32, ruled: bool) -> (Vec<Item>, i32) {
++   if sheet.buttons.is_empty() {
++      return (Vec::new(), 0);
++   }
++   let edge = fonts.px(24);
++   let mut build = Build {
++      fonts,
++      items: Vec::new(),
++      left: edge,
++      width: width - 2 * edge,
++      y: if ruled { fonts.px(16) } else { edge },
++   };
++   if ruled {
++      build.draw(Rect::new(0, 0, width, fonts.px(1)), What::Box {
++         radius: 0,
++         fill:   Some(Tone::Line),
++         edge:   None,
++         thick:  0,
++      });
++   }
++   if let Some(note) = &sheet.note {
++      build.y += build.text(
++         build.left,
++         build.y,
++         build.width,
++         Face::Small,
++         Tone::Text,
++         note,
++      ) + build.px(14);
++   }
++   let (gap, high, halo) = (build.px(8), build.px(40), build.px(HALO));
++   let count = sheet.buttons.len() as i32;
++   let each = (build.width - gap * (count - 1)) / count;
++   let needs = sheet
++      .buttons
++      .iter()
++      .map(|button| fonts.width(Face::Strong, button.label) + build.px(16))
++      .max()
++      .unwrap_or(0);
++   let under = needs > each;
++   for (at, button) in sheet.buttons.iter().enumerate() {
++      let at = at as i32;
++      let rect = if under {
++         Rect::new(build.left, build.y + at * (high + gap), build.width, high)
++      } else {
++         Rect::new(build.left + at * (each + gap), build.y, each, high)
++      };
++      build.items.push(Item {
++         rect: rect.inside(-halo),
++         what: What::Button {
++            label: button.label,
++            look:  button.look,
++            small: false,
++         },
++         kind: Some(Kind::Push),
++         act:  Some(button.act),
++         off:  button.off,
++         says: button.label.to_owned(),
++      });
++   }
++   let rows = if under { count } else { 1 };
++   let tall = build.y + rows * high + (rows - 1) * gap + edge;
++   (build.items, tall)
++}
+diff --git a/crates/inject/src/setup/mod.rs b/crates/inject/src/setup/mod.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c311c00cd4857adf52d4c357020d49feb957b714
+--- /dev/null
++++ b/crates/inject/src/setup/mod.rs
+@@ -0,0 +1,108 @@
++#![allow(
++   clippy::cast_possible_truncation,
++   clippy::cast_possible_wrap,
++   clippy::cast_precision_loss,
++   clippy::cast_sign_loss
++)]
++
++mod layout;
++mod pages;
++mod paint;
++mod window;
++
++use std::path::PathBuf;
++
++pub use pages::{
++   CANARY,
++   CANARY_TITLE,
++};
++use plumecord_discovery::DiscordChannel;
++use semver::Version;
++pub use window::open;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum State {
++   Fine,
++   OldApp,
++   Loading,
++   Raised,
++   Blocked(&'static str),
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Found {
++   pub channel: DiscordChannel,
++   pub root:    PathBuf,
++   pub version: Option<Version>,
++   pub state:   State,
++   pub open:    bool,
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Release {
++   pub serial:  u64,
++   pub version: String,
++}
++
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct Seen {
++   pub discords:     Vec<Found>,
++   pub looked_after: Option<DiscordChannel>,
++   pub here:         bool,
++   pub installed:    Option<Release>,
++   pub brings:       Option<Release>,
++   pub settings:     bool,
++   pub runs:         bool,
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub enum Order {
++   Install(PathBuf),
++   Switch(PathBuf),
++   Repair,
++   Remove { keep: bool },
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
++pub enum Step {
++   Checking,
++   Copying,
++   Opening,
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub enum End {
++   In,
++   Waits,
++   KeptOut,
++   EndedEarly,
++   Slow,
++   InUse(String),
++   Full(String),
++   Failed(String),
++   Removed {
++      kept:   bool,
++      pinned: bool,
++      left:   Vec<String>,
++   },
++}
++
++pub trait Behind: Send + Sync + 'static {
++   fn look(&self) -> Seen;
++   fn carry_out(&self, order: &Order, step: &dyn Fn(Step)) -> End;
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum At {
++   Start,
++   Remove,
++   Raised,
++}
++
++#[derive(Debug, PartialEq, Eq)]
++pub enum Shown {
++   Closed(i32),
++   Left(End),
++   Unshown(String),
++   Broke(End),
++}
+diff --git a/crates/inject/src/setup/pages.rs b/crates/inject/src/setup/pages.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8a3d0cf973f6108e0683d1f7e03151cac8863659
+--- /dev/null
++++ b/crates/inject/src/setup/pages.rs
+@@ -0,0 +1,926 @@
++use plumecord_discovery::DiscordChannel;
++
++use super::{
++   End,
++   Found,
++   Order,
++   Seen,
++   State,
++   Step,
++   paint::Tone,
++};
++use crate::windows::FIRST_INSTALL;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Act {
++   Pick(DiscordChannel),
++   Keep,
++   Cancel,
++   Close,
++   Back,
++   Everything,
++   Install,
++   Repair,
++   Again,
++   Switch(DiscordChannel),
++   Confirm(DiscordChannel),
++   AskRemove,
++   Remove,
++   LookAgain,
++   WhoGetsIt,
++   GetDiscord,
++   Copy,
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub enum Page {
++   First,
++   Everything,
++   Work(Order),
++   Ended(End),
++   Again,
++   Switch(DiscordChannel),
++   Remove,
++   Raised,
++}
++
++pub struct Model {
++   pub seen:  Seen,
++   pub page:  Page,
++   pub pick:  Option<DiscordChannel>,
++   pub keep:  bool,
++   pub step:  Step,
++   pub long:  bool,
++   pub alone: bool,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Control {
++   Radio(bool),
++   Check(bool),
++   Plain,
++   Indented,
++   Button(Act, &'static str),
++}
++
++pub enum More {
++   Warn(&'static str, String),
++   Text(Vec<Words>),
++}
++
++pub struct Card {
++   pub act:     Option<Act>,
++   pub name:    String,
++   pub line:    String,
++   pub tone:    Tone,
++   pub state:   Option<(&'static str, Tone)>,
++   pub control: Control,
++   pub off:     bool,
++   pub chosen:  bool,
++   pub more:    Option<More>,
++}
++
++pub struct Words {
++   pub title: Option<&'static str>,
++   pub text:  String,
++   pub tone:  Tone,
++   pub link:  Option<(Act, &'static str)>,
++}
++
++impl Words {
++   fn new(text: impl Into<String>, tone: Tone) -> Self {
++      Self {
++         title: None,
++         text: text.into(),
++         tone,
++         link: None,
++      }
++   }
++
++   const fn titled(mut self, title: &'static str) -> Self {
++      self.title = Some(title);
++      self
++   }
++
++   const fn linked(mut self, act: Act, label: &'static str) -> Self {
++      self.link = Some((act, label));
++      self
++   }
++}
++
++pub enum Piece {
++   Head(String, String),
++   Cards(Vec<Card>),
++   Words(Words),
++   Alarm(String),
++   Steps(Vec<(String, Doing)>),
++   Map,
++   List(&'static [(&'static str, &'static str)]),
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Doing {
++   Done,
++   Now,
++   Later,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Look {
++   Second,
++   Main,
++   Danger,
++}
++
++pub struct Button {
++   pub act:   Act,
++   pub label: &'static str,
++   pub look:  Look,
++   pub off:   bool,
++}
++
++const fn button(act: Act, label: &'static str, look: Look) -> Button {
++   Button {
++      act,
++      label,
++      look,
++      off: false,
++   }
++}
++
++pub struct Sheet {
++   pub pieces:  Vec<Piece>,
++   pub note:    Option<String>,
++   pub buttons: Vec<Button>,
++}
++
++const EVERYTHING: [(&str, &str); 8] = [
++   (
++      "Files",
++      "Plumecord goes into your AppData folder. It makes no icons of its own, and Discord's icons \
++       and program files are not changed.",
++   ),
++   (
++      "Start with Windows",
++      "Discord opens with Plumecord when you sign in.",
++   ),
++   (
++      "Helper",
++      "A small program in the background restarts Discord with Plumecord if it opens without it. \
++       With its switch off it asks you first.",
++   ),
++   (
++      "Discord's updates",
++      "They wait until Plumecord supports them.",
++   ),
++   (
++      "Plumecord's updates",
++      "They come from github.com and install by themselves.",
++   ),
++   (
++      "Links",
++      "Links that open the Discord app go through Plumecord if they belonged to this Discord. \
++       Removing Plumecord gives them back.",
++   ),
++   (
++      "System tray and taskbar",
++      "Plumecord has an icon in the tray, and the badge on the taskbar counts only the account \
++       you have open.",
++   ),
++   (
++      "Turn it off or remove it",
++      "Each of these but the files and links has a switch in Plumecord Settings. To remove \
++       Plumecord, open this setup again or use Installed apps in Windows Settings.",
++   ),
++];
++
++pub const CANARY_TITLE: &str = "Canary changes all the time";
++pub const CANARY: &str = "It can get several new versions a day. Plumecord keeps yours where it \
++                          is until it works with a newer one, so you'll often be a few days \
++                          behind. More things break, and some features can be missing for a while.";
++
++const fn name(channel: DiscordChannel) -> &'static str {
++   match channel {
++      DiscordChannel::Stable => "Discord",
++      DiscordChannel::Ptb => "Discord PTB",
++      DiscordChannel::Canary => "Discord Canary",
++   }
++}
++
++const fn switch_to(channel: DiscordChannel) -> &'static str {
++   match channel {
++      DiscordChannel::Stable => "Switch to Discord",
++      DiscordChannel::Ptb => "Switch to PTB",
++      DiscordChannel::Canary => "Switch to Canary",
++   }
++}
++
++const fn about(channel: DiscordChannel) -> Option<&'static str> {
++   match channel {
++      DiscordChannel::Stable => None,
++      DiscordChannel::Ptb => Some("Discord's public test version"),
++      DiscordChannel::Canary => Some("Discord's newest and least tested version"),
++   }
++}
++
++const fn warning(channel: DiscordChannel) -> Option<&'static str> {
++   match channel {
++      DiscordChannel::Canary => Some(CANARY),
++      _ => None,
++   }
++}
++
++fn line(found: &Found) -> String {
++   let version = found.version.as_ref().map(ToString::to_string);
++   let says = match found.state {
++      State::Fine if found.open => Some("Open now".to_owned()),
++      State::Fine => about(found.channel).map(str::to_owned),
++      State::OldApp => Some("Plumecord needs Discord's new app, Phoenix".to_owned()),
++      State::Loading => {
++         return "Set to Phoenix, but it is still loading. Quit Discord in the tray and open it \
++                 again."
++            .to_owned();
++      },
++      State::Raised => {
++         return "Discord runs as administrator, so Plumecord can't get into it. Quit Discord and \
++                 open it normally."
++            .to_owned();
++      },
++      State::Blocked(by) => {
++         return format!("\"Block Discord Phoenix\" is on in {by}. Turn it off there first.");
++      },
++   };
++   version
++      .into_iter()
++      .chain(says)
++      .collect::<Vec<_>>()
++      .join(". ")
++}
++
++const fn state(found: &Found) -> Option<(&'static str, Tone)> {
++   match found.state {
++      State::Fine => None,
++      State::OldApp => Some(("Old app", Tone::Warn)),
++      State::Loading => Some(("Loading", Tone::Warn)),
++      State::Raised | State::Blocked(_) => Some(("Blocked", Tone::Bad)),
++   }
++}
++
++fn warn(channel: DiscordChannel) -> Option<More> {
++   warning(channel).map(|text| More::Warn(CANARY_TITLE, text.to_owned()))
++}
++
++impl Model {
++   pub fn new(seen: Seen, page: Page, alone: bool) -> Self {
++      let mut model = Self {
++         keep: true,
++         seen,
++         page,
++         pick: None,
++         step: Step::Checking,
++         long: false,
++         alone,
++      };
++      model.pick_first();
++      model
++   }
++
++   fn pick_first(&mut self) {
++      self.pick = Some(DiscordChannel::Stable).filter(|&channel| self.fine(channel));
++   }
++
++   pub fn sees(&mut self, seen: Seen) -> bool {
++      let ready = self.ready();
++      self.seen = seen;
++      self.pick = self.pick.filter(|&channel| self.fine(channel));
++      let turned = ready != self.ready();
++      if turned {
++         self.pick_first();
++      }
++      turned
++   }
++
++   pub fn found(&self, channel: DiscordChannel) -> Option<&Found> {
++      self
++         .seen
++         .discords
++         .iter()
++         .find(|found| found.channel == channel)
++   }
++
++   pub fn fine(&self, channel: DiscordChannel) -> bool {
++      self
++         .found(channel)
++         .is_some_and(|found| found.state == State::Fine)
++   }
++
++   pub fn ready(&self) -> bool {
++      self
++         .seen
++         .discords
++         .iter()
++         .any(|found| found.state == State::Fine)
++   }
++
++   pub fn older(&self) -> bool {
++      self
++         .seen
++         .installed
++         .as_ref()
++         .zip(self.seen.brings.as_ref())
++         .is_some_and(|(here, brings)| here.serial > brings.serial)
++   }
++
++   fn newer(&self) -> Option<(&str, &str)> {
++      let (here, brings) = self
++         .seen
++         .installed
++         .as_ref()
++         .zip(self.seen.brings.as_ref())?;
++      (here.serial < brings.serial).then_some((&here.version, &brings.version))
++   }
++
++   fn restarts(&self, channel: Option<DiscordChannel>, start: &str) -> Option<String> {
++      let found = self.found(channel?).filter(|found| found.open)?;
++      let name = name(found.channel);
++      Some(format!(
++         "{} A call you're in ends.",
++         start.replace("{}", name)
++      ))
++   }
++
++   pub fn sheet(&self) -> Sheet {
++      match &self.page {
++         Page::First if self.seen.discords.is_empty() => none(),
++         Page::First if !self.ready() => self.not_ready(),
++         Page::First => self.first(),
++         Page::Everything => {
++            Sheet {
++               pieces:  vec![
++                  Piece::Head("What changes on this PC".into(), String::new()),
++                  Piece::List(&EVERYTHING),
++               ],
++               note:    None,
++               buttons: vec![button(Act::Back, "Back", Look::Second)],
++            }
++         },
++         Page::Work(order) => self.work(order),
++         Page::Ended(end) => ended(end),
++         Page::Again => self.again(None),
++         Page::Switch(to) => self.again(Some(*to)),
++         Page::Remove => self.remove(),
++         Page::Raised => {
++            trouble(
++               "Open this setup normally",
++               "Nothing was changed.",
++               "Plumecord doesn't need administrator rights and can't join Discord with them. \
++                Close this and open the setup with a normal double-click.",
++               false,
++            )
++         },
++      }
++   }
++
++   fn first(&self) -> Sheet {
++      let several = self.seen.discords.len() > 1;
++      let cards = self
++         .seen
++         .discords
++         .iter()
++         .map(|found| {
++            let picked = self.pick == Some(found.channel);
++            Card {
++               act:     Some(Act::Pick(found.channel)),
++               name:    name(found.channel).to_owned(),
++               line:    line(found),
++               tone:    Tone::Muted,
++               state:   state(found),
++               control: Control::Radio(picked),
++               off:     found.state != State::Fine,
++               chosen:  picked && several,
++               more:    if picked { warn(found.channel) } else { None },
++            }
++         })
++         .collect();
++      Sheet {
++         pieces:  vec![
++            Piece::Head(
++               "Install Plumecord".into(),
++               if several {
++                  "Choose which Discord on this PC gets it.".into()
++               } else {
++                  "It goes into the Discord on this PC.".into()
++               },
++            ),
++            Piece::Cards(cards),
++            Piece::Words(
++               Words::new(
++                  "Plumecord goes into your AppData folder. Discord opens with it, also when you \
++                   sign in to Windows. Discord's own files stay as they are.",
++                  Tone::Muted,
++               )
++               .titled("What changes on this PC")
++               .linked(Act::Everything, "See everything"),
++            ),
++            Piece::Words(Words::new(FIRST_INSTALL, Tone::Muted).titled("Your account")),
++         ],
++         note:    self.restarts(self.pick, "{} is open and restarts."),
++         buttons: vec![button(Act::Cancel, "Cancel", Look::Second), Button {
++            off: self.pick.is_none(),
++            ..button(Act::Install, "Install", Look::Main)
++         }],
++      }
++   }
++
++   fn not_ready(&self) -> Sheet {
++      let old = |found: &&Found| found.state == State::OldApp;
++      let first = self
++         .seen
++         .discords
++         .iter()
++         .find(old)
++         .map(|found| found.channel);
++      let cards = self
++         .seen
++         .discords
++         .iter()
++         .map(|found| {
++            Card {
++               act:     None,
++               name:    name(found.channel).to_owned(),
++               line:    if found.state == State::OldApp {
++                  found.version.as_ref().map_or_default(ToString::to_string)
++               } else {
++                  line(found)
++               },
++               tone:    Tone::Muted,
++               state:   state(found),
++               control: Control::Plain,
++               off:     false,
++               chosen:  false,
++               more:    (first == Some(found.channel)).then(|| {
++                  More::Text(vec![
++                     Words::new(
++                        "Plumecord only works with Discord's new app, Phoenix. In Discord, open \
++                         User Settings, search for Phoenix and press Switch to Phoenix.",
++                        Tone::Text,
++                     ),
++                     Words::new(
++                        "If nothing shows up, Discord hasn't opened it for your account yet.",
++                        Tone::Text,
++                     )
++                     .linked(Act::WhoGetsIt, "Who gets Phoenix?"),
++                  ])
++               }),
++            }
++         })
++         .collect();
++      Sheet {
++         pieces:  vec![
++            Piece::Head(
++               "Install Plumecord".into(),
++               if first.is_some() {
++                  "You need the new Discord app first.".into()
++               } else {
++                  "Discord isn't ready for it yet.".into()
++               },
++            ),
++            Piece::Cards(cards),
++            Piece::Words(Words::new(
++               "Nothing was installed. This window goes on by itself once Discord is ready.",
++               Tone::Muted,
++            )),
++         ],
++         note:    None,
++         buttons: vec![
++            button(Act::Close, "Close", Look::Second),
++            button(Act::LookAgain, "Look Again", Look::Main),
++         ],
++      }
++   }
++
++   fn work(&self, order: &Order) -> Sheet {
++      if matches!(order, Order::Remove { .. }) {
++         return Sheet {
++            pieces:  vec![
++               Piece::Head(
++                  "Removing Plumecord".into(),
++                  "This takes a few seconds.".into(),
++               ),
++               Piece::Steps(vec![("Removing its files".into(), Doing::Now)]),
++            ],
++            note:    None,
++            buttons: Vec::new(),
++         };
++      }
++      let channel = match order {
++         Order::Install(root) | Order::Switch(root) => {
++            self
++               .seen
++               .discords
++               .iter()
++               .find(|found| found.root == *root)
++               .map(|found| found.channel)
++         },
++         _ => self.seen.looked_after,
++      };
++      let steps = [
++         (Step::Checking, "Checking the files".to_owned()),
++         (Step::Copying, "Copying Plumecord".to_owned()),
++         (
++            Step::Opening,
++            format!("Opening {}", channel.map_or("Discord", name)),
++         ),
++      ];
++      let opening = self.step == Step::Opening;
++      Sheet {
++         pieces:  vec![
++            Piece::Head(
++               match order {
++                  Order::Repair if self.newer().is_some() => "Updating Plumecord",
++                  Order::Repair => "Repairing Plumecord",
++                  Order::Switch(_) => "Switching",
++                  _ => "Installing Plumecord",
++               }
++               .into(),
++               if self.long && opening {
++                  "Still opening Discord. The first start can take a minute.".into()
++               } else {
++                  "This takes a few seconds.".into()
++               },
++            ),
++            Piece::Steps(
++               steps
++                  .into_iter()
++                  .map(|(step, says)| {
++                     let doing = match step.cmp(&self.step) {
++                        std::cmp::Ordering::Less => Doing::Done,
++                        std::cmp::Ordering::Equal => Doing::Now,
++                        std::cmp::Ordering::Greater => Doing::Later,
++                     };
++                     (says, doing)
++                  })
++                  .collect(),
++            ),
++         ],
++         note:    None,
++         buttons: if self.long && opening {
++            vec![button(Act::Close, "Close", Look::Second)]
++         } else {
++            Vec::new()
++         },
++      }
++   }
++
++   fn again(&self, to: Option<DiscordChannel>) -> Sheet {
++      let several = self.seen.discords.len() > 1;
++      let older = self.older();
++      let cards = self
++         .seen
++         .discords
++         .iter()
++         .map(|found| {
++            let ours = self.seen.looked_after == Some(found.channel);
++            let asked = to == Some(found.channel);
++            let can = !ours && !older && found.state == State::Fine;
++            let act = Act::Switch(found.channel);
++            Card {
++               act:     Some(act),
++               name:    name(found.channel).to_owned(),
++               line:    line(found),
++               tone:    Tone::Muted,
++               state:   state(found).or_else(|| ours.then_some(("Has Plumecord", Tone::Good))),
++               control: match to {
++                  Some(_) if can => Control::Radio(asked),
++                  Some(_) => Control::Indented,
++                  None if can => Control::Button(act, "Switch"),
++                  None => Control::Plain,
++               },
++               off:     false,
++               chosen:  asked,
++               more:    if asked || ours && to.is_none() && !older {
++                  warn(found.channel)
++               } else {
++                  None
++               },
++            }
++         })
++         .collect();
++      let version = self
++         .seen
++         .installed
++         .as_ref()
++         .map(|release| release.version.as_str());
++      let titled = version.map_or_else(|| "Plumecord".to_owned(), |at| format!("Plumecord {at}"));
++      let head = match self.newer() {
++         _ if to.is_some() => Piece::Head(titled, "It is on this PC already.".into()),
++         Some((here, brings)) => {
++            Piece::Head(
++               "Update Plumecord".into(),
++               format!("{here} is on this PC, this setup brings {brings}."),
++            )
++         },
++         None if older => {
++            Piece::Head(
++               titled,
++               "It is newer than this setup, so nothing was changed.".into(),
++            )
++         },
++         None => Piece::Head(titled, "It is on this PC already.".into()),
++      };
++      let mut pieces = vec![head, Piece::Cards(cards)];
++      if to.is_some() || several && !older && self.newer().is_none() {
++         pieces.push(Piece::Words(Words::new(
++            "Plumecord looks after one Discord at a time. If you switch, the other one opens \
++             without it again and keeps its Plumecord settings for later.",
++            Tone::Muted,
++         )));
++      }
++      if let Some(channel) = to {
++         return Sheet {
++            pieces,
++            note: self.both(channel),
++            buttons: vec![
++               button(Act::Back, "Cancel", Look::Second),
++               button(Act::Confirm(channel), switch_to(channel), Look::Main),
++            ],
++         };
++      }
++      if older {
++         return Sheet {
++            pieces,
++            note: None,
++            buttons: vec![
++               button(Act::AskRemove, "Remove Plumecord", Look::Second),
++               button(Act::Close, "Close", Look::Main),
++            ],
++         };
++      }
++      let newer = self.newer().is_some();
++      pieces.push(Piece::Words(if newer {
++         Words::new(
++            "Your settings, themes and plugins stay. Plumecord also updates by itself, so you \
++             rarely need this.",
++            Tone::Muted,
++         )
++      } else {
++         Words::new(
++            "Repair replaces broken files and gives Plumecord another try if it was turned off \
++             after a crash. Your settings, themes and plugins stay.",
++            Tone::Muted,
++         )
++         .titled("If something is wrong")
++      }));
++      let does = if newer { "Update" } else { "Repair" };
++      Sheet {
++         pieces,
++         note: self.restarts(self.seen.looked_after, &format!("{does} restarts {{}}.")),
++         buttons: vec![
++            button(Act::AskRemove, "Remove Plumecord", Look::Second),
++            button(Act::Repair, does, Look::Main),
++         ],
++      }
++   }
++
++   fn both(&self, to: DiscordChannel) -> Option<String> {
++      let from = self
++         .seen
++         .looked_after
++         .filter(|&channel| channel != to && self.seen.runs);
++      match (from, self.found(to).is_some_and(|found| found.open)) {
++         (Some(from), true) => {
++            Some(format!(
++               "{} and {} restart. A call you're in ends.",
++               name(from),
++               name(to)
++            ))
++         },
++         (Some(only), false) => Some(format!("{} restarts. A call you're in ends.", name(only))),
++         (None, true) => Some(format!("{} restarts. A call you're in ends.", name(to))),
++         (None, false) => None,
++      }
++   }
++
++   fn remove(&self) -> Sheet {
++      let mut pieces = vec![Piece::Head(
++         "Remove Plumecord".into(),
++         "Discord, your login and your chats stay.".into(),
++      )];
++      if self.seen.settings {
++         pieces.push(Piece::Cards(vec![Card {
++            act:     Some(Act::Keep),
++            name:    "Keep my settings".into(),
++            line:    if self.keep {
++               "Settings, plugins, themes, saved messages and saved logins stay for a later \
++                install."
++                  .into()
++            } else {
++               "Settings, plugins, themes, saved messages and saved logins are deleted for good."
++                  .into()
++            },
++            tone:    if self.keep { Tone::Muted } else { Tone::Bad },
++            state:   None,
++            control: Control::Check(self.keep),
++            off:     false,
++            chosen:  false,
++            more:    None,
++         }]));
++      }
++      let wipes = self.seen.settings && !self.keep;
++      Sheet {
++         pieces,
++         note: self
++            .restarts(self.seen.looked_after, "{} is open and closes.")
++            .filter(|_| self.seen.runs),
++         buttons: vec![
++            button(
++               if self.alone { Act::Cancel } else { Act::Back },
++               "Cancel",
++               Look::Second,
++            ),
++            button(
++               Act::Remove,
++               if wipes { "Remove and Delete" } else { "Remove" },
++               Look::Danger,
++            ),
++         ],
++      }
++   }
++}
++
++fn ended(end: &End) -> Sheet {
++   match end {
++      End::In => {
++         Sheet {
++            pieces:  vec![
++               Piece::Head(
++                  "Plumecord is in Discord".into(),
++                  "From now on, open Discord like you always do.".into(),
++               ),
++               Piece::Map,
++            ],
++            note:    None,
++            buttons: vec![button(Act::Close, "Done", Look::Main)],
++         }
++      },
++      End::Waits => {
++         Sheet {
++            pieces:  vec![
++               Piece::Head(
++                  "Plumecord waits for an update".into(),
++                  "It is installed, but Discord is open without it.".into(),
++               ),
++               Piece::Words(Words::new(
++                  "This Discord is newer than what Plumecord knows. You don't have to do \
++                   anything. Plumecord looks for an update by itself and comes back once there is \
++                   one.",
++                  Tone::Text,
++               )),
++            ],
++            note:    None,
++            buttons: vec![button(Act::Close, "Close", Look::Main)],
++         }
++      },
++      End::KeptOut => {
++         let mut sheet = trouble(
++            "Plumecord was kept out",
++            "It is installed, but Discord is open without it.",
++            "Windows or an antivirus kept Plumecord out of Discord. Allow Plumecord in your \
++             antivirus, then press Try Again.",
++            true,
++         );
++         sheet.pieces.push(Piece::Words(Words::new(
++            "It can't run on a PC with Smart App Control on, or where the owner blocks unknown \
++             programs.",
++            Tone::Muted,
++         )));
++         sheet.note = Some("Try Again restarts Discord. A call you're in ends.".into());
++         sheet
++      },
++      End::EndedEarly => {
++         trouble(
++            "Discord closed right after it opened",
++            "Plumecord is installed.",
++            "Try it once more. If it happens again, wait for the next Plumecord update, it \
++             installs by itself.",
++            true,
++         )
++      },
++      End::Slow => {
++         trouble(
++            "Discord takes very long to open",
++            "Plumecord is installed.",
++            "Look whether Discord opened behind this window. If not, open it like you always do.",
++            false,
++         )
++      },
++      End::InUse(_) => {
++         detailed(trouble(
++            "Plumecord couldn't be installed",
++            "Discord wasn't changed.",
++            "Another program is using its files. Quit Discord from its icon in the system tray, \
++             then press Try Again.",
++            true,
++         ))
++      },
++      End::Full(_) => {
++         detailed(trouble(
++            "Plumecord couldn't be installed",
++            "Discord wasn't changed.",
++            "Your disk is full. Free about 200 MB, then press Try Again.",
++            true,
++         ))
++      },
++      End::Failed(says) => {
++         let first = says.split("\n\n").next().unwrap_or_default().to_owned();
++         detailed(trouble(
++            "That didn't work",
++            "Discord's own files weren't changed.",
++            &first,
++            true,
++         ))
++      },
++      End::Removed { kept, pinned, left } => removed(*kept, *pinned, left),
++   }
++}
++
++fn removed(kept: bool, pinned: bool, left: &[String]) -> Sheet {
++   let mut pieces = vec![Piece::Head(
++      "Plumecord is removed".into(),
++      "You can open Discord as always.".into(),
++   )];
++   if kept {
++      pieces.push(Piece::Words(Words::new(
++         "Your Plumecord settings are kept for a later install.",
++         Tone::Muted,
++      )));
++   }
++   if pinned {
++      pieces.push(Piece::Words(Words::new(
++         "Windows keeps a taskbar pin until you unpin it, so unpin Plumecord there.",
++         Tone::Muted,
++      )));
++   }
++   if !left.is_empty() {
++      pieces.push(Piece::Alarm(
++         "Some of its files are still in use. Restart your PC and delete these folders.".into(),
++      ));
++      pieces.extend(
++         left
++            .iter()
++            .map(|dir| Piece::Words(Words::new(dir.as_str(), Tone::Muted))),
++      );
++   }
++   Sheet {
++      pieces,
++      note: None,
++      buttons: vec![button(Act::Close, "Close", Look::Main)],
++   }
++}
++
++fn none() -> Sheet {
++   Sheet {
++      pieces:  vec![
++         Piece::Head(
++            "No Discord on this PC".into(),
++            "Plumecord goes into Discord, so Discord comes first.".into(),
++         ),
++         Piece::Words(Words::new(
++            "Get Discord, sign in and switch to its new app, Phoenix. Then come back to this \
++             window. Nothing was installed.",
++            Tone::Muted,
++         )),
++      ],
++      note:    None,
++      buttons: vec![
++         button(Act::Close, "Close", Look::Second),
++         button(Act::GetDiscord, "Get Discord", Look::Main),
++      ],
++   }
++}
++
++fn trouble(title: &str, line: &str, text: &str, again: bool) -> Sheet {
++   Sheet {
++      pieces:  vec![
++         Piece::Head(title.into(), line.into()),
++         Piece::Alarm(text.into()),
++      ],
++      note:    None,
++      buttons: if again {
++         vec![
++            button(Act::Close, "Close", Look::Second),
++            button(Act::Again, "Try Again", Look::Main),
++         ]
++      } else {
++         vec![button(Act::Close, "Close", Look::Main)]
++      },
++   }
++}
++
++fn detailed(mut sheet: Sheet) -> Sheet {
++   sheet.pieces.push(Piece::Words(
++      Words::new("If you ask for help, add the details.", Tone::Muted)
++         .linked(Act::Copy, "Copy details"),
++   ));
++   sheet
++}
+diff --git a/crates/inject/src/setup/paint.rs b/crates/inject/src/setup/paint.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..7b97af56312da45c83abaa8a7bd6aa60d857b123
+--- /dev/null
++++ b/crates/inject/src/setup/paint.rs
+@@ -0,0 +1,557 @@
++use std::{
++   ffi::c_void,
++   ptr,
++};
++
++use crate::{
++   mark,
++   windows::wide,
++};
++
++pub type Handle = *mut c_void;
++
++#[repr(C)]
++struct BitmapInfo {
++   size:        u32,
++   width:       i32,
++   height:      i32,
++   planes:      u16,
++   bits:        u16,
++   compression: u32,
++   image:       u32,
++   x:           i32,
++   y:           i32,
++   used:        u32,
++   important:   u32,
++   colors:      [u32; 1],
++}
++
++#[repr(C)]
++#[derive(Default)]
++struct Extent {
++   width:  i32,
++   height: i32,
++}
++
++#[link(name = "gdi32")]
++unsafe extern "system" {
++   fn CreateCompatibleDC(dc: Handle) -> Handle;
++   fn DeleteDC(dc: Handle) -> i32;
++   fn CreateDIBSection(
++      dc: Handle,
++      info: *const BitmapInfo,
++      usage: u32,
++      bits: *mut *mut u32,
++      section: Handle,
++      offset: u32,
++   ) -> Handle;
++   fn SelectObject(dc: Handle, object: Handle) -> Handle;
++   fn DeleteObject(object: Handle) -> i32;
++   fn BitBlt(
++      to: Handle,
++      x: i32,
++      y: i32,
++      width: i32,
++      height: i32,
++      from: Handle,
++      from_x: i32,
++      from_y: i32,
++      operation: u32,
++   ) -> i32;
++   fn GdiFlush() -> i32;
++   fn SetBkMode(dc: Handle, mode: i32) -> i32;
++   fn SetTextColor(dc: Handle, color: u32) -> u32;
++   fn TextOutW(dc: Handle, x: i32, y: i32, text: *const u16, len: i32) -> i32;
++   fn GetTextExtentPoint32W(dc: Handle, text: *const u16, len: i32, size: *mut Extent) -> i32;
++   fn CreateFontW(
++      height: i32,
++      width: i32,
++      escapement: i32,
++      orientation: i32,
++      weight: i32,
++      italic: u32,
++      underline: u32,
++      strike: u32,
++      charset: u32,
++      out: u32,
++      clip: u32,
++      quality: u32,
++      pitch: u32,
++      face: *const u16,
++   ) -> Handle;
++}
++
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct Rect {
++   pub x: i32,
++   pub y: i32,
++   pub w: i32,
++   pub h: i32,
++}
++
++impl Rect {
++   pub const fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
++      Self { x, y, w, h }
++   }
++
++   pub const fn moved(self, x: i32, y: i32) -> Self {
++      Self::new(self.x + x, self.y + y, self.w, self.h)
++   }
++
++   pub const fn inside(self, by: i32) -> Self {
++      Self::new(self.x + by, self.y + by, self.w - 2 * by, self.h - 2 * by)
++   }
++}
++
++pub fn mix(under: u32, over: u32, much: f32) -> u32 {
++   [16, 8, 0].iter().fold(0, |all, shift| {
++      let part = |color: u32| ((color >> shift) & 0xFF) as f32;
++      let mixed = part(under).mul_add(1.0 - much, part(over) * much);
++      all | (mixed.round() as u32) << shift
++   })
++}
++
++pub struct Canvas {
++   dc:     Handle,
++   bitmap: Handle,
++   before: Handle,
++   bits:   *mut u32,
++   width:  i32,
++   height: i32,
++}
++
++impl Canvas {
++   pub fn new(width: i32, height: i32) -> Option<Self> {
++      let (width, height) = (width.max(1), height.max(1));
++      let info = BitmapInfo {
++         size: 40,
++         width,
++         height: -height,
++         planes: 1,
++         bits: 32,
++         compression: 0,
++         image: 0,
++         x: 0,
++         y: 0,
++         used: 0,
++         important: 0,
++         colors: [0],
++      };
++      let mut bits = ptr::null_mut();
++      // SAFETY: a memory context and a bitmap of its own, both checked and
++      // freed on drop.
++      unsafe {
++         let dc = CreateCompatibleDC(ptr::null_mut());
++         if dc.is_null() {
++            return None;
++         }
++         let bitmap = CreateDIBSection(dc, &raw const info, 0, &raw mut bits, ptr::null_mut(), 0);
++         if bitmap.is_null() || bits.is_null() {
++            DeleteDC(dc);
++            return None;
++         }
++         let before = SelectObject(dc, bitmap);
++         SetBkMode(dc, 1);
++         Some(Self {
++            dc,
++            bitmap,
++            before,
++            bits,
++            width,
++            height,
++         })
++      }
++   }
++
++   fn pixels(&mut self) -> &mut [u32] {
++      // SAFETY: the bitmap holds width times height pixels of 32 bits, and
++      // Windows has finished drawing into it after the flush.
++      unsafe {
++         GdiFlush();
++         std::slice::from_raw_parts_mut(self.bits, (self.width * self.height) as usize)
++      }
++   }
++
++   pub fn fill(&mut self, color: u32) {
++      self.pixels().fill(color);
++   }
++
++   fn shape(&mut self, around: Rect, color: u32, distance: impl Fn(f32, f32) -> f32) {
++      let (width, height) = (self.width, self.height);
++      let across = around.x.max(0)..(around.x + around.w).min(width);
++      let down = around.y.max(0)..(around.y + around.h).min(height);
++      let pixels = self.pixels();
++      for y in down {
++         for x in across.clone() {
++            let covered = (0.5 - distance(x as f32 + 0.5, y as f32 + 0.5)).clamp(0.0, 1.0);
++            if covered > 0.0 {
++               let pixel = &mut pixels[(y * width + x) as usize];
++               *pixel = mix(*pixel, color, covered);
++            }
++         }
++      }
++   }
++
++   pub fn round(&mut self, rect: Rect, radius: f32, color: u32) {
++      self.shape(rect, color, |x, y| corner(rect, radius, x, y));
++   }
++
++   pub fn frame(&mut self, rect: Rect, radius: f32, thick: f32, color: u32) {
++      self.shape(rect, color, |x, y| {
++         let away = corner(rect, radius, x, y);
++         away.max(-away - thick)
++      });
++   }
++
++   pub fn ring(&mut self, rect: Rect, thick: f32, color: u32) {
++      self.frame(rect, rect.w as f32 / 2.0, thick, color);
++   }
++
++   pub fn arc(&mut self, rect: Rect, thick: f32, turned: f32, color: u32) {
++      let (cx, cy) = (
++         rect.x as f32 + rect.w as f32 / 2.0,
++         rect.y as f32 + rect.h as f32 / 2.0,
++      );
++      let radius = rect.w as f32 / 2.0;
++      self.shape(rect, color, |x, y| {
++         let (dx, dy) = (x - cx, y - cy);
++         let away = dx.hypot(dy) - radius;
++         let angle = (dy.atan2(dx) - turned).rem_euclid(std::f32::consts::TAU);
++         let half = std::f32::consts::FRAC_PI_4;
++         let past = (angle - half).abs() - half;
++         away.max(-away - thick).max(past * radius)
++      });
++   }
++
++   pub fn stroke(&mut self, points: &[(f32, f32)], thick: f32, color: u32) {
++      let ends = |pick: fn(&(f32, f32)) -> f32| {
++         points
++            .iter()
++            .map(pick)
++            .fold((f32::MAX, f32::MIN), |(low, high), at| {
++               (low.min(at), high.max(at))
++            })
++      };
++      let ((left, right), (top, bottom)) = (ends(|at| at.0), ends(|at| at.1));
++      let around = Rect::new(
++         (left - thick).floor() as i32,
++         (top - thick).floor() as i32,
++         2.0f32.mul_add(thick, right - left).ceil() as i32 + 1,
++         2.0f32.mul_add(thick, bottom - top).ceil() as i32 + 1,
++      );
++      self.shape(around, color, |x, y| {
++         points
++            .windows(2)
++            .map(|pair| {
++               let ((ax, ay), (bx, by)) = (pair[0], pair[1]);
++               let (dx, dy) = (bx - ax, by - ay);
++               let along = (x - ax).mul_add(dx, (y - ay) * dy) / dx.mul_add(dx, dy * dy);
++               let along = along.clamp(0.0, 1.0);
++               (x - dx.mul_add(along, ax)).hypot(y - dy.mul_add(along, ay))
++            })
++            .fold(f32::MAX, f32::min)
++            - thick / 2.0
++      });
++   }
++
++   pub fn sign(&mut self, rect: Rect, color: u32, inner: u32) {
++      let (x, y, side) = (rect.x as f32, rect.y as f32, rect.w as f32);
++      let at = |ax: f32, ay: f32| (ax.mul_add(side / 18.0, x), ay.mul_add(side / 18.0, y));
++      let points = [at(9.0, 1.5), at(17.2, 16.0), at(0.8, 16.0)];
++      self.shape(rect, color, |x, y| {
++         (0..3)
++            .map(|side| {
++               let ((ax, ay), (bx, by)) = (points[side], points[(side + 1) % 3]);
++               let (dx, dy) = (bx - ax, by - ay);
++               (x - ax).mul_add(dy, -((y - ay) * dx)) / dx.hypot(dy)
++            })
++            .fold(f32::MIN, f32::max)
++      });
++      self.stroke(&[at(9.0, 6.8), at(9.0, 10.4)], 1.7 * side / 18.0, inner);
++      self.stroke(&[at(9.0, 13.2), at(9.0, 13.25)], 2.0 * side / 18.0, inner);
++   }
++
++   pub fn tick(&mut self, rect: Rect, color: u32) {
++      let unit = rect.w as f32 / 16.0;
++      let at = |x: f32, y: f32| {
++         (
++            x.mul_add(unit, rect.x as f32),
++            y.mul_add(unit, rect.y as f32),
++         )
++      };
++      self.stroke(
++         &[at(3.2, 8.4), at(6.6, 11.8), at(12.8, 4.8)],
++         2.2 * unit,
++         color,
++      );
++   }
++
++   pub fn mark(&mut self, x: i32, y: i32, side: i32) {
++      let Ok(wanted) = u16::try_from(side) else {
++         return;
++      };
++      let picture = mark::pixels(wanted);
++      let (width, height) = (self.width, self.height);
++      let pixels = self.pixels();
++      for (at, &pixel) in picture.iter().enumerate() {
++         let (px, py) = (x + at as i32 % side, y + at as i32 / side);
++         if (0..width).contains(&px) && (0..height).contains(&py) {
++            let under = &mut pixels[(py * width + px) as usize];
++            *under = mix(*under, pixel & 0xFF_FFFF, (pixel >> 24) as f32 / 255.0);
++         }
++      }
++   }
++
++   pub fn text(&mut self, font: &Font, color: u32, x: i32, y: i32, text: &str) {
++      let text: Vec<u16> = text.encode_utf16().collect();
++      let swapped = color.swap_bytes() >> 8;
++      // SAFETY: a live context and font, and as many units as said.
++      unsafe {
++         let before = SelectObject(self.dc, font.handle);
++         SetTextColor(self.dc, swapped);
++         TextOutW(self.dc, x, y + font.above, text.as_ptr(), text.len() as i32);
++         SelectObject(self.dc, before);
++      }
++   }
++
++   pub fn show(&mut self, to: Handle, x: i32, y: i32) {
++      const COPY: u32 = 0x00CC_0020;
++      const OPAQUE: u32 = 0xFF00_0000;
++      for pixel in self.pixels() {
++         *pixel |= OPAQUE;
++      }
++      // SAFETY: both contexts are live for the call.
++      unsafe { BitBlt(to, x, y, self.width, self.height, self.dc, 0, 0, COPY) };
++   }
++}
++
++impl Drop for Canvas {
++   fn drop(&mut self) {
++      // SAFETY: made in `new`, freed once.
++      unsafe {
++         SelectObject(self.dc, self.before);
++         DeleteObject(self.bitmap);
++         DeleteDC(self.dc);
++      }
++   }
++}
++
++fn corner(rect: Rect, radius: f32, x: f32, y: f32) -> f32 {
++   let (half_w, half_h) = (rect.w as f32 / 2.0, rect.h as f32 / 2.0);
++   let radius = radius.min(half_w).min(half_h);
++   let dx = (x - rect.x as f32 - half_w).abs() - half_w + radius;
++   let dy = (y - rect.y as f32 - half_h).abs() - half_h + radius;
++   dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - radius
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Face {
++   Title,
++   Body,
++   Strong,
++   Small,
++   Tight,
++   SmallStrong,
++   Tiny,
++}
++
++impl Face {
++   const ALL: [Self; 7] = [
++      Self::Title,
++      Self::Body,
++      Self::Strong,
++      Self::Small,
++      Self::Tight,
++      Self::SmallStrong,
++      Self::Tiny,
++   ];
++
++   const fn measures(self) -> (i32, i32, i32) {
++      match self {
++         Self::Title => (20, 600, 24),
++         Self::Body => (16, 400, 20),
++         Self::Strong => (16, 600, 20),
++         Self::Small => (14, 400, 20),
++         Self::Tight => (14, 400, 18),
++         Self::SmallStrong => (14, 600, 20),
++         Self::Tiny => (12, 400, 16),
++      }
++   }
++}
++
++pub struct Font {
++   handle:   Handle,
++   above:    i32,
++   pub line: i32,
++   pub tail: i32,
++}
++
++pub struct Fonts {
++   dc:    Handle,
++   scale: f32,
++   all:   Vec<Font>,
++}
++
++impl Fonts {
++   pub fn new(scale: f32) -> Option<Self> {
++      const CLEAR: u32 = 5;
++      // SAFETY: a memory context of its own, freed on drop.
++      let dc = unsafe { CreateCompatibleDC(ptr::null_mut()) };
++      if dc.is_null() {
++         return None;
++      }
++      let mut made = Self {
++         dc,
++         scale,
++         all: Vec::new(),
++      };
++      let name = wide("Segoe UI");
++      for face in Face::ALL {
++         let (size, weight, line) = face.measures();
++         let (size, line) = (made.px(size), made.px(line));
++         // SAFETY: a NUL-terminated name, the font is freed on drop.
++         let handle = unsafe {
++            CreateFontW(
++               -size,
++               0,
++               0,
++               0,
++               weight,
++               0,
++               0,
++               0,
++               1,
++               0,
++               0,
++               CLEAR,
++               0,
++               name.as_ptr(),
++            )
++         };
++         if handle.is_null() {
++            return None;
++         }
++         made.all.push(Font {
++            handle,
++            above: 0,
++            line,
++            tail: 0,
++         });
++         let tall = made.extent(face, "Ag").height;
++         let font = &mut made.all[face as usize];
++         font.above = (line - tall) / 2;
++         font.tail = (font.above + tall - line).max(0);
++      }
++      Some(made)
++   }
++
++   pub fn px(&self, units: i32) -> i32 {
++      (units as f32 * self.scale).round() as i32
++   }
++
++   pub const fn scale(&self) -> f32 {
++      self.scale
++   }
++
++   pub fn font(&self, face: Face) -> &Font {
++      &self.all[face as usize]
++   }
++
++   fn extent(&self, face: Face, text: &str) -> Extent {
++      let text: Vec<u16> = text.encode_utf16().collect();
++      let mut size = Extent::default();
++      // SAFETY: a live context and font, and as many units as said.
++      unsafe {
++         let before = SelectObject(self.dc, self.font(face).handle);
++         GetTextExtentPoint32W(self.dc, text.as_ptr(), text.len() as i32, &raw mut size);
++         SelectObject(self.dc, before);
++      }
++      size
++   }
++
++   pub fn width(&self, face: Face, text: &str) -> i32 {
++      self.extent(face, text).width
++   }
++
++   pub fn wrap(&self, face: Face, text: &str, width: i32) -> Vec<String> {
++      let mut lines = Vec::new();
++      let mut line = String::new();
++      for word in text.split(' ') {
++         let longer = if line.is_empty() {
++            word.to_owned()
++         } else {
++            format!("{line} {word}")
++         };
++         if line.is_empty() || self.width(face, &longer) <= width {
++            line = longer;
++         } else {
++            lines.push(std::mem::replace(&mut line, word.to_owned()));
++         }
++      }
++      lines.push(line);
++      lines
++   }
++}
++
++impl Drop for Fonts {
++   fn drop(&mut self) {
++      // SAFETY: made in `new`, freed once, and none is selected.
++      unsafe {
++         for font in &self.all {
++            DeleteObject(font.handle);
++         }
++         DeleteDC(self.dc);
++      }
++   }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Tone {
++   Window,
++   Bar,
++   Edge,
++   Card,
++   CardEdge,
++   Line,
++   Text,
++   Strong,
++   Muted,
++   Accent,
++   OnAccent,
++   Second,
++   Outline,
++   Link,
++   Ring,
++   Warn,
++   WarnBack,
++   WarnLine,
++   Bad,
++   BadBack,
++   BadLine,
++   Good,
++   Danger,
++   OnDanger,
++   Track,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub struct Colors(pub [u32; 25]);
++
++impl Colors {
++   pub const DARK: Self = Self([
++      0x24_2429, 0x1C_1C20, 0x3A_3A41, 0x2D_2D33, 0x2D_2D33, 0x3A_3A41, 0xDF_E0E2, 0xFB_FBFB,
++      0xA3_A5AE, 0x58_65F2, 0xFF_FFFF, 0x3B_3B43, 0x85_868F, 0x8F_A1FF, 0x8F_9BFF, 0xF2_B84B,
++      0x40_3A33, 0x7F_6533, 0xFF_7A7D, 0x38_282C, 0x82_3437, 0x57_C98A, 0xD2_2D39, 0xFF_FFFF,
++      0x3B_3B43,
++   ]);
++   pub const LIGHT: Self = Self([
++      0xFF_FFFF, 0xF3_F3F4, 0xD9_D9DE, 0xF3_F3F5, 0xF3_F3F5, 0xDE_DEE3, 0x2F_3035, 0x06_0607,
++      0x5C_5E66, 0x58_65F2, 0xFF_FFFF, 0xE4_E4E8, 0x7C_7E87, 0x47_52C4, 0x47_52C4, 0x7A_5200,
++      0xF0_E8DA, 0xD4_B983, 0xB3_261E, 0xFB_F0F0, 0xE9_AAAA, 0x1C_7A45, 0xD2_2D39, 0xFF_FFFF,
++      0xE4_E4E8,
++   ]);
++
++   pub const fn of(&self, tone: Tone) -> u32 {
++      self.0[tone as usize]
++   }
++}
+diff --git a/crates/inject/src/setup/window.rs b/crates/inject/src/setup/window.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3aa3534227c10a082df728d761f3c20c833bfb24
+--- /dev/null
++++ b/crates/inject/src/setup/window.rs
+@@ -0,0 +1,2009 @@
++use std::{
++   cell::{
++      Cell,
++      RefCell,
++   },
++   ffi::{
++      CStr,
++      c_void,
++   },
++   panic::{
++      AssertUnwindSafe,
++      catch_unwind,
++   },
++   ptr,
++   sync::{
++      Arc,
++      mpsc::{
++         Receiver,
++         TryRecvError,
++         channel,
++      },
++   },
++   time::{
++      Duration,
++      Instant,
++   },
++};
++
++use plumecord_discovery::startup::{
++   Registry as _,
++   Value,
++};
++
++use super::{
++   At,
++   Behind,
++   End,
++   Order,
++   Shown,
++   Step,
++   layout::{
++      self,
++      HALO,
++      Item,
++      Kind,
++      What,
++   },
++   pages::{
++      Act,
++      Doing,
++      Look,
++      Model,
++      Page,
++   },
++   paint::{
++      Canvas,
++      Colors,
++      Face,
++      Fonts,
++      Handle,
++      Rect,
++      Tone,
++      mix,
++   },
++};
++use crate::{
++   hkcu::Hkcu,
++   setup_window::{
++      open as open_link,
++      set_icons,
++   },
++   windows::{
++      DISCORDS_PAGE,
++      wide,
++   },
++};
++
++type Proc = unsafe extern "system" fn(Handle, u32, usize, isize) -> isize;
++
++#[repr(C)]
++struct Class {
++   size:       u32,
++   style:      u32,
++   procedure:  Proc,
++   extra:      i32,
++   window:     i32,
++   instance:   Handle,
++   icon:       Handle,
++   cursor:     Handle,
++   background: Handle,
++   menu:       *const u16,
++   name:       *const u16,
++   small:      Handle,
++}
++
++#[repr(C)]
++#[derive(Clone, Copy, Default)]
++struct Edges {
++   left:   i32,
++   top:    i32,
++   right:  i32,
++   bottom: i32,
++}
++
++#[repr(C)]
++#[derive(Default)]
++struct Point {
++   x: i32,
++   y: i32,
++}
++
++#[repr(C)]
++struct Message {
++   window:  Handle,
++   what:    u32,
++   wparam:  usize,
++   lparam:  isize,
++   time:    u32,
++   point:   Point,
++   private: u32,
++}
++
++impl Message {
++   const fn empty() -> Self {
++      Self {
++         window:  ptr::null_mut(),
++         what:    0,
++         wparam:  0,
++         lparam:  0,
++         time:    0,
++         point:   Point { x: 0, y: 0 },
++         private: 0,
++      }
++   }
++}
++
++#[repr(C)]
++struct Monitor {
++   size:  u32,
++   all:   Edges,
++   work:  Edges,
++   flags: u32,
++}
++
++#[repr(C)]
++struct PaintStruct {
++   dc:       Handle,
++   erase:    i32,
++   paint:    Edges,
++   restore:  i32,
++   update:   i32,
++   reserved: [u8; 32],
++}
++
++impl PaintStruct {
++   const fn empty() -> Self {
++      Self {
++         dc:       ptr::null_mut(),
++         erase:    0,
++         paint:    Edges {
++            left:   0,
++            top:    0,
++            right:  0,
++            bottom: 0,
++         },
++         restore:  0,
++         update:   0,
++         reserved: [0; 32],
++      }
++   }
++}
++
++#[repr(C)]
++struct Header {
++   from: Handle,
++   id:   usize,
++   code: u32,
++}
++
++#[repr(C)]
++struct CustomDraw {
++   header: Header,
++   stage:  u32,
++   dc:     Handle,
++   rect:   Edges,
++   item:   usize,
++   state:  u32,
++   data:   isize,
++}
++
++#[repr(C)]
++struct ScrollInfo {
++   size:  u32,
++   mask:  u32,
++   min:   i32,
++   max:   i32,
++   page:  u32,
++   at:    i32,
++   track: i32,
++}
++
++#[repr(C)]
++struct HighContrast {
++   size:   u32,
++   flags:  u32,
++   scheme: *mut u16,
++}
++
++#[allow(clashing_extern_declarations)]
++#[link(name = "user32")]
++unsafe extern "system" {
++   fn RegisterClassExW(class: *const Class) -> u16;
++   fn CreateWindowExW(
++      extended: u32,
++      class: *const u16,
++      name: *const u16,
++      style: u32,
++      x: i32,
++      y: i32,
++      width: i32,
++      height: i32,
++      parent: Handle,
++      menu: Handle,
++      instance: Handle,
++      data: *const c_void,
++   ) -> Handle;
++   fn DefWindowProcW(window: Handle, message: u32, wparam: usize, lparam: isize) -> isize;
++   fn DestroyWindow(window: Handle) -> i32;
++   fn ShowWindow(window: Handle, how: i32) -> i32;
++   fn SetWindowPos(
++      window: Handle,
++      after: Handle,
++      x: i32,
++      y: i32,
++      width: i32,
++      height: i32,
++      flags: u32,
++   ) -> i32;
++   fn GetMessageW(message: *mut Message, window: Handle, first: u32, last: u32) -> i32;
++   fn PeekMessageW(message: *mut Message, window: Handle, first: u32, last: u32, how: u32) -> i32;
++   fn TranslateMessage(message: *const Message) -> i32;
++   fn DispatchMessageW(message: *const Message) -> isize;
++   fn IsDialogMessageW(window: Handle, message: *const Message) -> i32;
++   fn PostQuitMessage(code: i32);
++   fn PostMessageW(window: Handle, message: u32, wparam: usize, lparam: isize) -> i32;
++   fn SendMessageW(window: Handle, message: u32, wparam: usize, lparam: isize) -> isize;
++   fn SetWindowLongPtrW(window: Handle, index: i32, value: isize) -> isize;
++   fn GetWindowLongPtrW(window: Handle, index: i32) -> isize;
++   fn SetWindowTextW(window: Handle, text: *const u16) -> i32;
++   fn EnableWindow(window: Handle, on: i32) -> i32;
++   fn SetFocus(window: Handle) -> Handle;
++   fn GetFocus() -> Handle;
++   fn GetParent(window: Handle) -> Handle;
++   fn SetTimer(window: Handle, id: usize, every: u32, call: *const c_void) -> usize;
++   fn KillTimer(window: Handle, id: usize) -> i32;
++   fn InvalidateRect(window: Handle, rect: *const Edges, erase: i32) -> i32;
++   fn BeginPaint(window: Handle, paint: *mut PaintStruct) -> Handle;
++   fn EndPaint(window: Handle, paint: *const PaintStruct) -> i32;
++   fn GetWindowRect(window: Handle, rect: *mut Edges) -> i32;
++   fn GetClientRect(window: Handle, rect: *mut Edges) -> i32;
++   fn AdjustWindowRectEx(rect: *mut Edges, style: u32, menu: i32, extended: u32) -> i32;
++   fn MonitorFromWindow(window: Handle, otherwise: u32) -> Handle;
++   fn MonitorFromPoint(point: Point, otherwise: u32) -> Handle;
++   fn GetMonitorInfoW(monitor: Handle, info: *mut Monitor) -> i32;
++   fn GetCursorPos(point: *mut Point) -> i32;
++   fn SystemParametersInfoW(action: u32, number: u32, value: *mut c_void, flags: u32) -> i32;
++   fn GetSysColor(index: i32) -> u32;
++   fn GetSystemMetrics(index: i32) -> i32;
++   fn LoadCursorW(module: Handle, name: *const u16) -> Handle;
++   fn SetCursor(cursor: Handle) -> Handle;
++   fn SetScrollInfo(window: Handle, bar: i32, info: *const ScrollInfo, redraw: i32) -> i32;
++   fn GetScrollInfo(window: Handle, bar: i32, info: *mut ScrollInfo) -> i32;
++   fn NotifyWinEvent(event: u32, window: Handle, object: i32, child: i32);
++   fn OpenClipboard(window: Handle) -> i32;
++   fn EmptyClipboard() -> i32;
++   fn SetClipboardData(format: u32, data: Handle) -> Handle;
++   fn CloseClipboard() -> i32;
++}
++
++#[link(name = "kernel32")]
++unsafe extern "system" {
++   fn GetModuleHandleW(name: *const u16) -> Handle;
++   fn GetProcAddress(module: Handle, name: *const u8) -> *mut c_void;
++   fn LoadLibraryExW(name: *const u16, file: Handle, flags: u32) -> Handle;
++   fn GlobalAlloc(flags: u32, size: usize) -> Handle;
++   fn GlobalLock(memory: Handle) -> *mut c_void;
++   fn GlobalUnlock(memory: Handle) -> i32;
++}
++
++const CAPTION: u32 = 0x00C0_0000;
++const SYSTEM_MENU: u32 = 0x0008_0000;
++const MINIMIZE: u32 = 0x0002_0000;
++const CLIP_CHILDREN: u32 = 0x0200_0000;
++const CLIP_SIBLINGS: u32 = 0x0400_0000;
++const STYLE: u32 = CAPTION | SYSTEM_MENU | MINIMIZE | CLIP_CHILDREN;
++const CHILD: u32 = 0x4000_0000;
++const VISIBLE: u32 = 0x1000_0000;
++const TAB_STOP: u32 = 0x0001_0000;
++const GROUP: u32 = 0x0002_0000;
++const SCROLLS: u32 = 0x0020_0000;
++const NOTIFIES: u32 = 0x4000;
++const AUTO_CHECK: u32 = 3;
++const AUTO_RADIO: u32 = 9;
++const NO_PREFIX: u32 = 0x80;
++const HOLDS_CONTROLS: u32 = 0x0001_0000;
++
++const DESTROY: u32 = 0x2;
++const ACTIVATE: u32 = 0x6;
++const PAINT: u32 = 0xF;
++const CLOSE: u32 = 0x10;
++const ERASE: u32 = 0x14;
++const COLORS_CHANGED: u32 = 0x15;
++const SETTING_CHANGED: u32 = 0x1A;
++const SET_CURSOR: u32 = 0x20;
++const HIT_TEST: u32 = 0x84;
++const ASK_KEYS: u32 = 0x87;
++const NOTIFY: u32 = 0x4E;
++const COMMAND: u32 = 0x111;
++const TIMER: u32 = 0x113;
++const SCROLL: u32 = 0x115;
++const CHANGE_CUES: u32 = 0x127;
++const ASK_CUES: u32 = 0x129;
++const WHEEL: u32 = 0x20A;
++const THEME_CHANGED: u32 = 0x31A;
++const DPI_CHANGED: u32 = 0x2E0;
++const KEY_DOWN: u32 = 0x100;
++const PRESSED: u32 = 0x8001;
++
++const SET_CHECK: u32 = 0xF1;
++const GET_CHECK: u32 = 0xF0;
++const CLICK: u32 = 0xF5;
++
++const CLICKED: usize = 0;
++const FOCUSED: usize = 6;
++const CUSTOM_DRAW: u32 = 0u32.wrapping_sub(12);
++const BEFORE_PAINT: u32 = 1;
++const BEFORE_ERASE: u32 = 3;
++const SKIP_DEFAULT: isize = 4;
++const IS_PRESSED: u32 = 1;
++const IS_HOT: u32 = 0x40;
++
++const NO_MOVE: u32 = 2;
++const NO_SIZE: u32 = 1;
++const NO_ORDER: u32 = 4;
++const NO_ACTIVATE: u32 = 0x10;
++
++const TAB: usize = 0x9;
++const END: usize = 0x23;
++const DOWN: usize = 0x28;
++const ENTER: usize = 0xD;
++const ESCAPE: usize = 0x1B;
++
++const WORKING: usize = 1;
++const LOOKING: usize = 2;
++const LONG: Duration = Duration::from_secs(10);
++const TO_READ: Duration = Duration::from_millis(500);
++const GET_DISCORD: &str = "https://discord.com/download";
++
++fn from_system(library: &str, name: &CStr) -> Option<*mut c_void> {
++   const SYSTEM32: u32 = 0x800;
++   // SAFETY: NUL-terminated names, and System32 is the only place searched.
++   let found = unsafe {
++      let module = LoadLibraryExW(wide(library).as_ptr(), ptr::null_mut(), SYSTEM32);
++      if module.is_null() {
++         return None;
++      }
++      GetProcAddress(module, name.as_ptr().cast())
++   };
++   (!found.is_null()).then_some(found)
++}
++
++fn dpi_of(window: Handle) -> i32 {
++   type Ask = unsafe extern "system" fn(Handle) -> u32;
++   from_system("user32.dll", c"GetDpiForWindow").map_or(96, |ask| {
++      // SAFETY: the documented signature, and a live window.
++      let dpi = unsafe { std::mem::transmute::<*mut c_void, Ask>(ask)(window) };
++      if dpi == 0 { 96 } else { dpi as i32 }
++   })
++}
++
++fn frame_at(rect: &mut Edges, dpi: i32) {
++   type Adjust = unsafe extern "system" fn(*mut Edges, u32, i32, u32, u32) -> i32;
++   // SAFETY: the documented signature, and a live slot.
++   unsafe {
++      match from_system("user32.dll", c"AdjustWindowRectExForDpi") {
++         Some(adjust) => {
++            let adjust = std::mem::transmute::<*mut c_void, Adjust>(adjust);
++            adjust(rect, STYLE, 0, 0, dpi as u32);
++         },
++         None => {
++            AdjustWindowRectEx(rect, STYLE, 0, 0);
++         },
++      }
++   }
++}
++
++fn color_title(window: Handle, colors: &Colors, dark: bool, plain: bool) {
++   type Set = unsafe extern "system" fn(Handle, u32, *const u32, u32) -> i32;
++   const DARK: u32 = 20;
++   const BORDER: u32 = 34;
++   const TITLE: u32 = 35;
++   const TITLE_TEXT: u32 = 36;
++   const DEFAULT: u32 = u32::MAX;
++   let Some(set) = from_system("dwmapi.dll", c"DwmSetWindowAttribute") else {
++      return;
++   };
++   let swapped = |tone| {
++      if plain {
++         DEFAULT
++      } else {
++         colors.of(tone).swap_bytes() >> 8
++      }
++   };
++   for (which, value) in [
++      (DARK, u32::from(dark)),
++      (BORDER, swapped(Tone::Edge)),
++      (TITLE, swapped(Tone::Bar)),
++      (TITLE_TEXT, swapped(Tone::Muted)),
++   ] {
++      // SAFETY: the documented signature. Windows 10 refuses what it doesn't
++      // know.
++      unsafe {
++         std::mem::transmute::<*mut c_void, Set>(set)(window, which, &raw const value, 4);
++      }
++   }
++}
++
++fn dark_bar(window: Handle, dark: bool) {
++   type Set = unsafe extern "system" fn(Handle, *const u16, *const u16) -> i32;
++   if let Some(set) = from_system("uxtheme.dll", c"SetWindowTheme") {
++      let name = wide(if dark {
++         "DarkMode_Explorer"
++      } else {
++         "Explorer"
++      });
++      // SAFETY: the documented signature, and a NUL-terminated name.
++      unsafe { std::mem::transmute::<*mut c_void, Set>(set)(window, name.as_ptr(), ptr::null()) };
++   }
++}
++
++struct Style {
++   colors: Colors,
++   dark:   bool,
++   plain:  bool,
++}
++
++impl Style {
++   fn now() -> Self {
++      if let Some(colors) = high_contrast() {
++         return Self {
++            colors,
++            dark: false,
++            plain: true,
++         };
++      }
++      let light = Hkcu.get(
++         r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
++         "AppsUseLightTheme",
++      );
++      let dark = light == Some(Value::Dword(0));
++      Self {
++         colors: if dark { Colors::DARK } else { Colors::LIGHT },
++         dark,
++         plain: false,
++      }
++   }
++}
++
++fn high_contrast() -> Option<Colors> {
++   const ASK: u32 = 0x42;
++   let mut found = HighContrast {
++      size:   size_of::<HighContrast>() as u32,
++      flags:  0,
++      scheme: ptr::null_mut(),
++   };
++   // SAFETY: a slot with its size set.
++   let asked = unsafe { SystemParametersInfoW(ASK, found.size, (&raw mut found).cast(), 0) } != 0;
++   if !asked || found.flags & 1 == 0 {
++      return None;
++   }
++   let of = |index| {
++      // SAFETY: a query without pointers.
++      let color = unsafe { GetSysColor(index) };
++      color.swap_bytes() >> 8
++   };
++   let (window, text, chosen, on_chosen, link) = (of(5), of(8), of(13), of(14), of(26));
++   let mut colors = [text; 25];
++   for tone in [
++      Tone::Window,
++      Tone::Bar,
++      Tone::Card,
++      Tone::Second,
++      Tone::WarnBack,
++      Tone::BadBack,
++      Tone::Track,
++   ] {
++      colors[tone as usize] = window;
++   }
++   for tone in [Tone::Accent, Tone::Danger, Tone::Ring] {
++      colors[tone as usize] = chosen;
++   }
++   for tone in [Tone::OnAccent, Tone::OnDanger] {
++      colors[tone as usize] = on_chosen;
++   }
++   colors[Tone::Link as usize] = link;
++   Some(Colors(colors))
++}
++
++fn text_size() -> f32 {
++   match Hkcu.get(r"Software\Microsoft\Accessibility", "TextScaleFactor") {
++      Some(Value::Dword(percent)) => percent.clamp(100, 225) as f32 / 100.0,
++      _ => 1.0,
++   }
++}
++
++fn calm() -> bool {
++   const ASK: u32 = 0x1042;
++   let mut moves = 1i32;
++   // SAFETY: a slot of the size Windows documents.
++   unsafe { SystemParametersInfoW(ASK, 0, (&raw mut moves).cast(), 0) };
++   moves == 0
++}
++
++fn work_area(window: Option<Handle>) -> Edges {
++   const NEAREST: u32 = 2;
++   let mut info = Monitor {
++      size:  size_of::<Monitor>() as u32,
++      all:   Edges::default(),
++      work:  Edges {
++         right: 1280,
++         bottom: 720,
++         ..Edges::default()
++      },
++      flags: 0,
++   };
++   // SAFETY: live slots with their sizes set.
++   unsafe {
++      let under_the_pointer = || {
++         let mut at = Point::default();
++         GetCursorPos(&raw mut at);
++         MonitorFromPoint(at, NEAREST)
++      };
++      let monitor = window.map_or_else(under_the_pointer, |window| {
++         MonitorFromWindow(window, NEAREST)
++      });
++      GetMonitorInfoW(monitor, &raw mut info);
++   }
++   info.work
++}
++
++struct Placed {
++   item:   Item,
++   window: Handle,
++}
++
++#[derive(Default)]
++struct Pane {
++   window: Cell<Option<Handle>>,
++   placed: RefCell<Vec<Placed>>,
++   down:   Cell<i32>,
++   tall:   Cell<i32>,
++}
++
++enum News {
++   Step(Step),
++   End(End),
++}
++
++struct App {
++   behind:  Arc<dyn Behind>,
++   model:   RefCell<Model>,
++   top:     Cell<Handle>,
++   body:    Pane,
++   foot:    Pane,
++   fonts:   RefCell<Option<Fonts>>,
++   style:   RefCell<Style>,
++   news:    RefCell<Option<Receiver<News>>>,
++   began:   Cell<Instant>,
++   last:    RefCell<Option<Order>>,
++   turned:  Cell<f32>,
++   calm:    Cell<bool>,
++   code:    Cell<i32>,
++   broken:  RefCell<Option<String>>,
++   details: RefCell<String>,
++   drawn:   Cell<bool>,
++   shown:   Cell<bool>,
++   since:   Cell<Instant>,
++   quiet:   bool,
++}
++
++impl App {
++   fn pane(&self, window: Handle) -> Option<&Pane> {
++      [&self.body, &self.foot]
++         .into_iter()
++         .find(|pane| pane.window.get() == Some(window))
++   }
++
++   fn fell(&self) {
++      if let Ok(mut broken) = self.broken.try_borrow_mut() {
++         broken.get_or_insert_with(|| "it panicked".to_owned());
++      }
++   }
++
++   fn breaks(&self, why: &str) {
++      self
++         .broken
++         .borrow_mut()
++         .get_or_insert_with(|| why.to_owned());
++      // SAFETY: a call without pointers.
++      unsafe { PostQuitMessage(0) };
++   }
++
++   fn scale(&self) -> f32 {
++      dpi_of(self.top.get()) as f32 / 96.0 * text_size()
++   }
++
++   fn arrange(&self, centered: bool) -> Result<(), &'static str> {
++      let top = self.top.get();
++      let scale = self.scale();
++      let outdated = self
++         .fonts
++         .borrow()
++         .as_ref()
++         .is_none_or(|fonts| (fonts.scale() - scale).abs() > 0.001);
++      if outdated {
++         let made = Fonts::new(scale).ok_or("no fonts")?;
++         *self.fonts.borrow_mut() = Some(made);
++      }
++      let fonts = self.fonts.borrow();
++      let fonts = fonts.as_ref().ok_or("no fonts")?;
++      let sheet = self.model.borrow().sheet();
++      let work = work_area((!centered).then_some(top));
++      let mut frame = Edges::default();
++      frame_at(&mut frame, dpi_of(top));
++      let (around, above) = (frame.right - frame.left, frame.bottom - frame.top);
++      let margin = fonts.px(16).min(32);
++      let width = fonts
++         .px(540)
++         .min(work.right - work.left - around - 2 * margin);
++      let room = work.bottom - work.top - above - 2 * margin;
++      let bar = {
++         // SAFETY: a query without pointers.
++         unsafe { GetSystemMetrics(2) }
++      };
++      let (mut body, mut tall) = layout::body(&sheet, fonts, width);
++      let (mut foot, mut low) = layout::foot(&sheet, fonts, width, false);
++      let scrolls = tall + low > room;
++      if scrolls {
++         (body, tall) = layout::body(&sheet, fonts, width - bar);
++         tall += fonts.px(20);
++         (foot, low) = layout::foot(&sheet, fonts, width, true);
++      }
++      let shown = if scrolls {
++         (room - low).max(fonts.px(80))
++      } else {
++         tall
++      };
++      self.body.tall.set(tall);
++      let down = self.body.down.get().clamp(0, (tall - shown).max(0));
++      self.body.down.set(down);
++      let mut here = Edges::default();
++      // SAFETY: live windows of this thread, and live slots.
++      unsafe {
++         GetWindowRect(top, &raw mut here);
++         let (outer_w, outer_h) = (width + around, shown + low + above);
++         let (x, y) = if centered {
++            (
++               work.left.midpoint(work.right) - outer_w / 2,
++               work.top.midpoint(work.bottom) - outer_h / 2,
++            )
++         } else {
++            (
++               here.left.min(work.right - outer_w - margin).max(work.left),
++               here.top.min(work.bottom - outer_h - margin).max(work.top),
++            )
++         };
++         SetWindowPos(
++            top,
++            ptr::null_mut(),
++            x,
++            y,
++            outer_w,
++            outer_h,
++            NO_ORDER | NO_ACTIVATE,
++         );
++         for (pane, y, high) in [(&self.body, 0, shown), (&self.foot, shown, low)] {
++            if let Some(window) = pane.window.get() {
++               SetWindowPos(
++                  window,
++                  ptr::null_mut(),
++                  0,
++                  y,
++                  width,
++                  high,
++                  NO_ORDER | NO_ACTIVATE,
++               );
++            }
++         }
++      }
++      if let Some(window) = self.body.window.get() {
++         let info = ScrollInfo {
++            size:  size_of::<ScrollInfo>() as u32,
++            mask:  7,
++            min:   0,
++            max:   if scrolls { tall - 1 } else { 0 },
++            page:  shown as u32,
++            at:    down,
++            track: 0,
++         };
++         // SAFETY: a live window and slot.
++         unsafe { SetScrollInfo(window, 1, &raw const info, 1) };
++      }
++      self.place(&self.body, body)?;
++      self.place(&self.foot, foot)?;
++      for pane in [&self.body, &self.foot] {
++         Self::refresh(pane);
++      }
++      if self.stranded() {
++         self.settle_focus();
++      }
++      Ok(())
++   }
++
++   fn refresh(pane: &Pane) {
++      let Some(window) = pane.window.get() else {
++         return;
++      };
++      // SAFETY: live windows of this thread.
++      unsafe {
++         InvalidateRect(window, ptr::null(), 0);
++         for placed in pane
++            .placed
++            .borrow()
++            .iter()
++            .filter(|placed| !placed.window.is_null())
++         {
++            InvalidateRect(placed.window, ptr::null(), 0);
++         }
++      }
++   }
++
++   fn place(&self, pane: &Pane, items: Vec<Item>) -> Result<(), &'static str> {
++      let parent = pane.window.get().ok_or("no pane")?;
++      let mut old = pane.placed.take();
++      let mut placed = Vec::with_capacity(items.len());
++      let mut after = ptr::null_mut();
++      let mut grouped = false;
++      let picked = items
++         .iter()
++         .any(|item| matches!(item.kind, Some(Kind::Radio(true))));
++      for item in items {
++         let Some(kind) = item.kind else {
++            placed.push(Placed {
++               item,
++               window: ptr::null_mut(),
++            });
++            continue;
++         };
++         let same = |other: &Placed| {
++            !other.window.is_null()
++               && other.item.act == item.act
++               && other
++                  .item
++                  .kind
++                  .is_some_and(|had| std::mem::discriminant(&had) == std::mem::discriminant(&kind))
++         };
++         let radio = matches!(kind, Kind::Radio(_));
++         let first = kind != Kind::Static && radio != grouped;
++         grouped = if kind == Kind::Static { grouped } else { radio };
++         let stops = match kind {
++            Kind::Static => false,
++            Kind::Radio(on) => on || first && !picked,
++            Kind::Check(_) | Kind::Push => true,
++         };
++         let style = CHILD
++            | VISIBLE
++            | CLIP_SIBLINGS
++            | if first { GROUP } else { 0 }
++            | if stops { TAB_STOP } else { 0 }
++            | match kind {
++               Kind::Static => NO_PREFIX,
++               Kind::Radio(_) => AUTO_RADIO | NOTIFIES,
++               Kind::Check(_) => AUTO_CHECK | NOTIFIES,
++               Kind::Push => NOTIFIES,
++            };
++         let class = if kind == Kind::Static {
++            "STATIC"
++         } else {
++            "BUTTON"
++         };
++         let rect = item.rect.moved(0, -pane.down.get());
++         let window = if let Some(at) = old.iter().position(same) {
++            let had = old.swap_remove(at);
++            // SAFETY: a live control of this thread and NUL-terminated texts.
++            unsafe {
++               const STYLE_AT: i32 = -16;
++               let disabled = GetWindowLongPtrW(had.window, STYLE_AT) & 0x0800_0000;
++               SetWindowLongPtrW(had.window, STYLE_AT, style as isize | disabled);
++               if had.item.says != item.says {
++                  SetWindowTextW(had.window, wide(&item.says).as_ptr());
++               }
++            }
++            had.window
++         } else {
++            // SAFETY: a class Windows brings, NUL-terminated texts, and a live
++            // parent of this thread.
++            unsafe {
++               CreateWindowExW(
++                  0,
++                  wide(class).as_ptr(),
++                  wide(&item.says).as_ptr(),
++                  style,
++                  rect.x,
++                  rect.y,
++                  rect.w,
++                  rect.h,
++                  parent,
++                  ptr::null_mut(),
++                  GetModuleHandleW(ptr::null()),
++                  ptr::null(),
++               )
++            }
++         };
++         if window.is_null() {
++            return Err("no control");
++         }
++         if kind == Kind::Static {
++            const PROCEDURE_AT: i32 = -4;
++            let ours = (said as *const c_void).expose_provenance().cast_signed();
++            // SAFETY: a control of this thread, and a procedure that lives as
++            // long as the program.
++            unsafe { SetWindowLongPtrW(window, PROCEDURE_AT, ours) };
++         }
++         // SAFETY: a live control of this thread.
++         unsafe {
++            SetWindowPos(window, after, rect.x, rect.y, rect.w, rect.h, NO_ACTIVATE);
++            EnableWindow(window, i32::from(!item.off));
++            if let Kind::Radio(on) | Kind::Check(on) = kind
++               && (SendMessageW(window, GET_CHECK, 0, 0) == 1) != on
++            {
++               SendMessageW(window, SET_CHECK, usize::from(on), 0);
++            }
++         }
++         after = window;
++         placed.push(Placed { item, window });
++      }
++      pane.placed.replace(placed);
++      // SAFETY: controls of this thread that nothing names any more.
++      unsafe {
++         let focus = GetFocus();
++         for gone in old.into_iter().filter(|gone| !gone.window.is_null()) {
++            if gone.window == focus {
++               SetFocus(self.top.get());
++            }
++            DestroyWindow(gone.window);
++         }
++      }
++      Ok(())
++   }
++
++   fn find(&self, wanted: impl Fn(&Item) -> bool) -> Option<Handle> {
++      [&self.foot, &self.body].into_iter().find_map(|pane| {
++         let placed = pane.placed.borrow();
++         let found = placed
++            .iter()
++            .find(|placed| !placed.window.is_null() && wanted(&placed.item));
++         found.map(|placed| placed.window)
++      })
++   }
++
++   fn button(&self, look: Look) -> Option<Handle> {
++      self.find(|item| {
++         !item.off && matches!(item.what, What::Button { look: is, small: false, .. } if is == look)
++      })
++   }
++
++   fn stranded(&self) -> bool {
++      // SAFETY: a query without pointers.
++      let focus = unsafe { GetFocus() };
++      !focus.is_null()
++         && [&self.body, &self.foot].into_iter().any(|pane| {
++            pane
++               .placed
++               .borrow()
++               .iter()
++               .any(|placed| placed.window == focus && placed.item.off)
++         })
++   }
++
++   fn settle_focus(&self) {
++      if self.quiet || !self.shown.get() {
++         return;
++      }
++      let leaves = self
++         .button(Look::Danger)
++         .and_then(|_| self.button(Look::Second));
++      let window = leaves
++         .or_else(|| self.button(Look::Main))
++         .or_else(|| self.button(Look::Second))
++         .unwrap_or_else(|| self.top.get());
++      // SAFETY: a live window of this thread.
++      unsafe { SetFocus(window) };
++   }
++
++   fn turn_to(&self, page: Page) {
++      const ALERT: u32 = 2;
++      let looks = matches!(page, Page::First);
++      self.model.borrow_mut().page = page;
++      self.body.down.set(0);
++      if let Err(why) = self.arrange(false) {
++         self.breaks(why);
++         return;
++      }
++      self.settle_focus();
++      self.since.set(Instant::now());
++      let waits = looks && !self.model.borrow().ready();
++      // SAFETY: live windows of this thread.
++      unsafe {
++         if waits {
++            SetTimer(self.top.get(), LOOKING, 3000, ptr::null());
++         } else {
++            KillTimer(self.top.get(), LOOKING);
++         }
++         let title = self.find(|item| {
++            matches!(item.what, What::Lines {
++               face: Face::Title,
++               ..
++            })
++         });
++         if let Some(title) = title {
++            NotifyWinEvent(ALERT, title, 0, 0);
++         }
++      }
++   }
++
++   fn look_again(&self) {
++      let before = {
++         let model = self.model.borrow();
++         if !matches!(
++            model.page,
++            Page::First | Page::Again | Page::Switch(_) | Page::Remove
++         ) {
++            return;
++         }
++         model.seen.clone()
++      };
++      let seen = self.behind.look();
++      if seen == before {
++         return;
++      }
++      let to = {
++         let mut model = self.model.borrow_mut();
++         let turned = model.sees(seen);
++         match model.page {
++            Page::First if turned => Some(Page::First),
++            Page::Switch(channel) if !model.fine(channel) => Some(Page::Again),
++            _ => None,
++         }
++      };
++      if let Some(page) = to {
++         self.turn_to(page);
++      } else if let Err(why) = self.arrange(false) {
++         self.breaks(why);
++      }
++   }
++
++   fn begin(&self, order: Order) {
++      let (tell, hear) = channel();
++      let behind = Arc::clone(&self.behind);
++      let job = order.clone();
++      let started = std::thread::Builder::new().spawn(move || {
++         let steps = tell.clone();
++         let end = catch_unwind(AssertUnwindSafe(|| {
++            behind.carry_out(&job, &|step| {
++               let _ = steps.send(News::Step(step));
++            })
++         }));
++         let end = end.unwrap_or_else(|_| End::Failed("The setup stopped in the middle.".into()));
++         let _ = tell.send(News::End(end));
++      });
++      *self.last.borrow_mut() = Some(order.clone());
++      {
++         let mut model = self.model.borrow_mut();
++         model.step = Step::Checking;
++         model.long = false;
++      }
++      if let Err(err) = started {
++         self.end(End::Failed(format!(
++            "The setup couldn't start its work.\n\nDetails: {err}"
++         )));
++         return;
++      }
++      *self.news.borrow_mut() = Some(hear);
++      self.began.set(Instant::now());
++      self.turn_to(Page::Work(order));
++      // SAFETY: a live window of this thread.
++      unsafe { SetTimer(self.top.get(), WORKING, 30, ptr::null()) };
++   }
++
++   fn end(&self, end: End) {
++      self.code.set(i32::from(matches!(
++         end,
++         End::Failed(_) | End::InUse(_) | End::Full(_)
++      )));
++      if let End::Failed(says) | End::InUse(says) | End::Full(says) = &end {
++         self.details.borrow_mut().clone_from(says);
++      }
++      self.turn_to(Page::Ended(end));
++   }
++
++   fn works(&self) {
++      let mut changed = false;
++      let mut ended = None;
++      loop {
++         let heard = self.news.borrow().as_ref().map(Receiver::try_recv);
++         match heard {
++            Some(Ok(News::Step(step))) => {
++               self.model.borrow_mut().step = step;
++               changed = true;
++            },
++            Some(Ok(News::End(end))) => ended = Some(end),
++            Some(Err(TryRecvError::Disconnected)) if ended.is_none() => {
++               ended = Some(End::Failed("The setup stopped in the middle.".into()));
++            },
++            _ => break,
++         }
++         if ended.is_some() {
++            break;
++         }
++      }
++      if let Some(end) = ended {
++         self.news.replace(None);
++         // SAFETY: a live window of this thread.
++         unsafe { KillTimer(self.top.get(), WORKING) };
++         self.end(end);
++         return;
++      }
++      if self.began.get().elapsed() > LONG && !self.model.borrow().long {
++         self.model.borrow_mut().long = true;
++         changed = true;
++      }
++      if changed && let Err(why) = self.arrange(false) {
++         self.breaks(why);
++         return;
++      }
++      if !self.calm.get() {
++         self.turned.set(
++            (self.began.get().elapsed().as_secs_f32() * std::f32::consts::TAU)
++               % std::f32::consts::TAU,
++         );
++         for placed in self.body.placed.borrow().iter() {
++            if matches!(placed.item.what, What::Step(Doing::Now, _)) {
++               // SAFETY: a live control of this thread.
++               unsafe { InvalidateRect(placed.window, ptr::null(), 0) };
++            }
++         }
++      }
++   }
++
++   fn busy(&self) -> bool {
++      let model = self.model.borrow();
++      match &model.page {
++         Page::Work(Order::Remove { .. }) => true,
++         Page::Work(_) => model.step < Step::Opening,
++         _ => false,
++      }
++   }
++
++   fn leave(&self) {
++      if self.busy() {
++         return;
++      }
++      let stuck = {
++         let model = self.model.borrow();
++         model.page == Page::First && !model.ready()
++      };
++      if stuck {
++         self.code.set(2);
++      }
++      // SAFETY: a live window of this thread.
++      unsafe { DestroyWindow(self.top.get()) };
++   }
++
++   fn does(&self, act: Act) {
++      let unread = self.since.get().elapsed() < TO_READ;
++      match act {
++         Act::Install | Act::Confirm(_) | Act::Repair | Act::Remove | Act::Again if unread => {},
++         Act::Pick(channel) => {
++            let changed = {
++               let mut model = self.model.borrow_mut();
++               model.pick.replace(channel) != Some(channel)
++            };
++            if changed {
++               self.rearrange();
++            }
++         },
++         Act::Keep => {
++            {
++               let mut model = self.model.borrow_mut();
++               model.keep = !model.keep;
++            }
++            self.rearrange();
++         },
++         Act::Cancel | Act::Close => self.leave(),
++         Act::Back => {
++            let page = if self.model.borrow().page == Page::Everything {
++               Page::First
++            } else {
++               Page::Again
++            };
++            self.turn_to(page);
++         },
++         Act::Everything => self.turn_to(Page::Everything),
++         Act::Install => {
++            let root = {
++               let model = self.model.borrow();
++               model
++                  .pick
++                  .and_then(|pick| model.found(pick))
++                  .map(|found| found.root.clone())
++            };
++            if let Some(root) = root {
++               self.begin(Order::Install(root));
++            }
++         },
++         Act::Repair => self.begin(Order::Repair),
++         Act::Again => {
++            let last = self.last.borrow().clone();
++            if let Some(order) = last {
++               self.begin(order);
++            }
++         },
++         Act::Switch(channel) => {
++            let page = Page::Switch(channel);
++            let (same, choosing) = {
++               let model = self.model.borrow();
++               (model.page == page, matches!(model.page, Page::Switch(_)))
++            };
++            if choosing && !same {
++               self.model.borrow_mut().page = page;
++               self.rearrange();
++            } else if !same {
++               self.turn_to(page);
++            }
++         },
++         Act::Confirm(channel) => {
++            let root = self
++               .model
++               .borrow()
++               .found(channel)
++               .map(|found| found.root.clone());
++            if let Some(root) = root {
++               self.begin(Order::Switch(root));
++            }
++         },
++         Act::AskRemove => self.turn_to(Page::Remove),
++         Act::Remove => {
++            let keep = {
++               let model = self.model.borrow();
++               model.keep || !model.seen.settings
++            };
++            self.begin(Order::Remove { keep });
++         },
++         Act::LookAgain => self.look_again(),
++         Act::WhoGetsIt => open_link(DISCORDS_PAGE),
++         Act::GetDiscord => open_link(GET_DISCORD),
++         Act::Copy => self.copy(),
++      }
++   }
++
++   fn rearrange(&self) {
++      if let Err(why) = self.arrange(false) {
++         self.breaks(why);
++      }
++   }
++
++   fn copy(&self) {
++      const MOVEABLE: u32 = 2;
++      const TEXT: u32 = 13;
++      let text = wide(without_names(&self.details.borrow()));
++      // SAFETY: the memory holds the text, and Windows owns it once it took it.
++      unsafe {
++         if OpenClipboard(self.top.get()) == 0 {
++            return;
++         }
++         EmptyClipboard();
++         let memory = GlobalAlloc(MOVEABLE, size_of_val(text.as_slice()));
++         let at = if memory.is_null() {
++            ptr::null_mut()
++         } else {
++            GlobalLock(memory)
++         };
++         if !at.is_null() {
++            ptr::copy_nonoverlapping(text.as_ptr(), at.cast::<u16>(), text.len());
++            GlobalUnlock(memory);
++            SetClipboardData(TEXT, memory);
++         }
++         CloseClipboard();
++      }
++   }
++
++   fn scroll_to(&self, wanted: i32) {
++      let Some(window) = self.body.window.get() else {
++         return;
++      };
++      let mut client = Edges::default();
++      // SAFETY: a live window and slot.
++      unsafe { GetClientRect(window, &raw mut client) };
++      let down = wanted.clamp(0, (self.body.tall.get() - client.bottom).max(0));
++      if self.body.down.replace(down) == down {
++         return;
++      }
++      let info = ScrollInfo {
++         size:  size_of::<ScrollInfo>() as u32,
++         mask:  4,
++         min:   0,
++         max:   0,
++         page:  0,
++         at:    down,
++         track: 0,
++      };
++      // SAFETY: live windows of this thread and a live slot.
++      unsafe {
++         SetScrollInfo(window, 1, &raw const info, 1);
++         for placed in self
++            .body
++            .placed
++            .borrow()
++            .iter()
++            .filter(|placed| !placed.window.is_null())
++         {
++            let rect = placed.item.rect.moved(0, -down);
++            let still = NO_SIZE | NO_ORDER | NO_ACTIVATE;
++            SetWindowPos(placed.window, ptr::null_mut(), rect.x, rect.y, 0, 0, still);
++         }
++      }
++      Self::refresh(&self.body);
++   }
++
++   fn show_focused(&self, control: Handle) {
++      let rect = {
++         let placed = self.body.placed.borrow();
++         placed
++            .iter()
++            .find(|placed| placed.window == control)
++            .map(|placed| placed.item.rect)
++      };
++      let (Some(rect), Some(window)) = (rect, self.body.window.get()) else {
++         return;
++      };
++      let mut client = Edges::default();
++      // SAFETY: a live window and slot.
++      unsafe { GetClientRect(window, &raw mut client) };
++      let (down, room) = (self.body.down.get(), 24);
++      if rect.y - room < down {
++         self.scroll_to(rect.y - room);
++      } else if rect.y + rect.h + room > down + client.bottom {
++         self.scroll_to(rect.y + rect.h + room - client.bottom);
++      }
++   }
++
++   fn scrolled(&self, window: Handle, how: usize) {
++      let mut info = ScrollInfo {
++         size:  size_of::<ScrollInfo>() as u32,
++         mask:  0x17,
++         min:   0,
++         max:   0,
++         page:  0,
++         at:    0,
++         track: 0,
++      };
++      // SAFETY: a live window and slot.
++      unsafe { GetScrollInfo(window, 1, &raw mut info) };
++      let down = self.body.down.get();
++      self.scroll_to(match how & 0xFFFF {
++         0 => down - 40,
++         1 => down + 40,
++         2 => down - info.page as i32,
++         3 => down + info.page as i32,
++         4 | 5 => info.track,
++         6 => 0,
++         7 => i32::MAX,
++         _ => return,
++      });
++   }
++
++   fn backdrop(&self, canvas: &mut Canvas, pane: &Pane, x: i32, y: i32) {
++      let style = self.style.borrow();
++      let fonts = self.fonts.borrow();
++      let Some(fonts) = fonts.as_ref() else {
++         return;
++      };
++      let colors = &style.colors;
++      canvas.fill(colors.of(Tone::Window));
++      for placed in pane.placed.borrow().iter() {
++         let rect = placed.item.rect.moved(-x, -y);
++         match &placed.item.what {
++            What::Box {
++               radius,
++               fill,
++               edge,
++               thick,
++            } => {
++               let radius = *radius as f32 * fonts.scale();
++               if let Some(fill) = fill {
++                  canvas.round(rect, radius, colors.of(*fill));
++               }
++               if let Some(edge) = edge {
++                  let thick = (*thick as f32 * fonts.scale()).max(1.0);
++                  canvas.frame(rect, radius, thick, colors.of(*edge));
++               }
++            },
++            What::Mark => canvas.mark(rect.x, rect.y, rect.w),
++            What::Sign(tone, back) => canvas.sign(rect, colors.of(*tone), colors.of(*back)),
++            _ => {},
++         }
++      }
++   }
++
++   fn paint_pane(&self, window: Handle, pane: &Pane) {
++      let mut paint = PaintStruct::empty();
++      let mut client = Edges::default();
++      // SAFETY: a live window and slots, and every begin has its end.
++      unsafe {
++         let dc = BeginPaint(window, &raw mut paint);
++         GetClientRect(window, &raw mut client);
++         if let Some(mut canvas) = Canvas::new(client.right, client.bottom) {
++            self.backdrop(&mut canvas, pane, 0, pane.down.get());
++            canvas.show(dc, 0, 0);
++         } else {
++            self.breaks("no picture");
++         }
++         EndPaint(window, &raw const paint);
++      }
++   }
++
++   fn paint_text(&self, control: Handle) {
++      let mut paint = PaintStruct::empty();
++      // SAFETY: a live control of this thread, and every begin has its end.
++      unsafe {
++         let dc = BeginPaint(control, &raw mut paint);
++         if let Some(pane) = self.pane(GetParent(control)) {
++            self.paint_control(pane, control, dc, 0);
++         }
++         EndPaint(control, &raw const paint);
++      }
++   }
++
++   fn paint_control(&self, pane: &Pane, control: Handle, dc: Handle, state: u32) {
++      let placed = pane.placed.borrow();
++      let Some(found) = placed.iter().find(|placed| placed.window == control) else {
++         return;
++      };
++      let item = &found.item;
++      let Some(mut canvas) = Canvas::new(item.rect.w, item.rect.h) else {
++         self.breaks("no picture");
++         return;
++      };
++      self.backdrop(&mut canvas, pane, item.rect.x, item.rect.y);
++      // SAFETY: live windows of this thread.
++      let ringed = unsafe {
++         const HIDES_FOCUS: isize = 1;
++         GetFocus() == control && SendMessageW(control, ASK_CUES, 0, 0) & HIDES_FOCUS == 0
++      };
++      self.draw(&mut canvas, item, state, ringed);
++      canvas.show(dc, 0, 0);
++      self.drawn.set(true);
++   }
++
++   fn draw(&self, canvas: &mut Canvas, item: &Item, state: u32, ringed: bool) {
++      let fonts = self.fonts.borrow();
++      let Some(fonts) = fonts.as_ref() else {
++         return;
++      };
++      let style = self.style.borrow();
++      let colors = &style.colors;
++      let whole = Rect::new(0, 0, item.rect.w, item.rect.h);
++      let px = |units| fonts.px(units);
++      let thick = 2.0 * fonts.scale();
++      let faded = |tone, back| {
++         let color = colors.of(tone);
++         if item.off {
++            mix(colors.of(back), color, 0.5)
++         } else {
++            color
++         }
++      };
++      match &item.what {
++         What::Lines { lines, face, tone } => {
++            let font = fonts.font(*face);
++            for (at, line) in lines.iter().enumerate() {
++               canvas.text(font, colors.of(*tone), 0, at as i32 * font.line, line);
++            }
++         },
++         What::Row {
++            round,
++            name,
++            lines,
++            tone,
++            state: says,
++         } => {
++            let side = px(24);
++            let circle = Rect::new(px(14), (whole.h - side) / 2, side, side);
++            let on = matches!(item.kind, Some(Kind::Radio(true) | Kind::Check(true)));
++            let hot = state & IS_HOT != 0 && !item.off;
++            let outline = if hot { Tone::Text } else { Tone::Outline };
++            match (round, on) {
++               (true, true) => {
++                  canvas.ring(circle, thick, colors.of(Tone::Accent));
++                  let dot = circle.inside(px(6));
++                  canvas.round(dot, dot.w as f32 / 2.0, colors.of(Tone::Accent));
++               },
++               (true, false) => canvas.ring(circle, thick, faded(outline, Tone::Card)),
++               (false, true) => {
++                  canvas.round(circle, 6.0 * fonts.scale(), colors.of(Tone::Accent));
++                  canvas.tick(circle.inside(px(4)), colors.of(Tone::OnAccent));
++               },
++               (false, false) => {
++                  canvas.frame(circle, 6.0 * fonts.scale(), thick, colors.of(outline));
++               },
++            }
++            let x = circle.x + side + px(14);
++            let strong = fonts.font(Face::Strong);
++            canvas.text(strong, faded(Tone::Strong, Tone::Card), x, px(12), name);
++            let tight = fonts.font(Face::Tight);
++            let mut y = px(12) + strong.line + px(2);
++            for line in lines {
++               canvas.text(tight, colors.of(*tone), x, y, line);
++               y += tight.line;
++            }
++            if let Some((says, tone)) = says {
++               let from = whole.w - px(14) - fonts.width(Face::Tight, says);
++               canvas.text(
++                  tight,
++                  colors.of(*tone),
++                  from,
++                  (whole.h - tight.line) / 2,
++                  says,
++               );
++            }
++            if ringed {
++               canvas.frame(whole, 8.0 * fonts.scale(), thick, colors.of(Tone::Ring));
++            }
++         },
++         What::Button { label, look, small } => {
++            let radius = 8.0 * fonts.scale();
++            let key = whole.inside(px(HALO));
++            let (fill, text) = match look {
++               Look::Main => (Tone::Accent, Tone::OnAccent),
++               Look::Danger => (Tone::Danger, Tone::OnDanger),
++               Look::Second => (Tone::Second, Tone::Text),
++            };
++            let back = if *small { Tone::Card } else { Tone::Window };
++            let mut color = faded(fill, back);
++            if !style.plain && !item.off {
++               let toward = if style.dark { 0xFF_FFFF } else { 0 };
++               let much = if state & IS_PRESSED != 0 {
++                  0.16
++               } else if state & IS_HOT != 0 {
++                  0.08
++               } else {
++                  0.0
++               };
++               color = mix(color, toward, much);
++            }
++            canvas.round(key, radius, color);
++            if style.plain {
++               canvas.frame(key, radius, fonts.scale().max(1.0), colors.of(Tone::Text));
++            }
++            let face = if *small {
++               Face::SmallStrong
++            } else {
++               Face::Strong
++            };
++            let font = fonts.font(face);
++            let x = (whole.w - fonts.width(face, label)) / 2;
++            let text = colors.of(text);
++            let text = if item.off {
++               mix(color, text, 0.7)
++            } else {
++               text
++            };
++            canvas.text(font, text, x, (whole.h - font.line) / 2, label);
++            if ringed {
++               let around = radius + px(HALO) as f32;
++               canvas.frame(whole, around, thick, colors.of(Tone::Ring));
++            }
++         },
++         What::Link => {
++            let font = fonts.font(Face::Small);
++            let x = px(HALO);
++            canvas.text(font, colors.of(Tone::Link), x, 0, &item.says);
++            if state & IS_HOT != 0 || style.plain {
++               let under = Rect::new(x, whole.h - px(3), whole.w - 2 * x, px(1).max(1));
++               canvas.round(under, 0.0, colors.of(Tone::Link));
++            }
++            if ringed {
++               canvas.frame(
++                  whole,
++                  4.0 * fonts.scale(),
++                  1.5 * fonts.scale(),
++                  colors.of(Tone::Ring),
++               );
++            }
++         },
++         What::Step(doing, says) => {
++            let side = px(18);
++            let sign = Rect::new(px(1), px(1), side, side);
++            let (face, tone) = match doing {
++               Doing::Done => (Face::Body, Tone::Text),
++               Doing::Now => (Face::Strong, Tone::Strong),
++               Doing::Later => (Face::Body, Tone::Muted),
++            };
++            match doing {
++               Doing::Done => canvas.tick(sign, colors.of(Tone::Good)),
++               Doing::Now => {
++                  let thick = 2.5 * fonts.scale();
++                  let track = if style.plain {
++                     Tone::Muted
++                  } else {
++                     Tone::Track
++                  };
++                  canvas.ring(sign, thick, colors.of(track));
++                  canvas.arc(sign, thick, self.turned.get(), colors.of(Tone::Accent));
++               },
++               Doing::Later => {
++                  let dot = sign.inside(px(6));
++                  canvas.round(dot, dot.w as f32 / 2.0, colors.of(Tone::Outline));
++               },
++            }
++            canvas.text(fonts.font(face), colors.of(tone), px(32), 0, says);
++         },
++         What::Box { .. } | What::Mark | What::Sign(..) => {},
++      }
++   }
++
++   fn restyle(&self) {
++      let style = Style::now();
++      color_title(self.top.get(), &style.colors, style.dark, style.plain);
++      if let Some(body) = self.body.window.get() {
++         dark_bar(body, style.dark);
++      }
++      *self.style.borrow_mut() = style;
++      self.calm.set(calm());
++   }
++
++   fn key(&self, key: usize, held: bool) -> bool {
++      // SAFETY: live windows of this thread.
++      unsafe {
++         match key {
++            ESCAPE => self.leave(),
++            ENTER if held => {},
++            TAB | END..=DOWN if self.find(Item::takes_keys).is_none() => {},
++            ENTER => {
++               let focus = GetFocus();
++               let focused =
++                  [&self.foot, &self.body].into_iter().any(|pane| {
++                     pane.placed.borrow().iter().any(|placed| {
++                        placed.window == focus && placed.item.kind == Some(Kind::Push)
++                     })
++                  });
++               let to = if focused {
++                  Some(focus)
++               } else {
++                  self.button(Look::Main)
++               };
++               if let Some(to) = to {
++                  SendMessageW(to, CLICK, 0, 0);
++               }
++            },
++            _ => return false,
++         }
++      }
++      true
++   }
++
++   fn heard(&self, window: Handle, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
++      if let Some(pane) = self.pane(window) {
++         return self.pane_heard(pane, window, message, wparam, lparam);
++      }
++      match message {
++         CLOSE => {
++            self.leave();
++            Some(0)
++         },
++         DESTROY => {
++            // SAFETY: a call without pointers.
++            unsafe { PostQuitMessage(self.code.get()) };
++            Some(0)
++         },
++         PRESSED => {
++            let control = ptr::with_exposed_provenance_mut(lparam.cast_unsigned());
++            let act = [&self.body, &self.foot].into_iter().find_map(|pane| {
++               let placed = pane.placed.borrow();
++               let found = placed.iter().find(|placed| placed.window == control)?;
++               if found.item.off { None } else { found.item.act }
++            });
++            if let Some(act) = act {
++               self.does(act);
++            }
++            Some(0)
++         },
++         TIMER if wparam == WORKING => {
++            self.works();
++            Some(0)
++         },
++         TIMER if wparam == LOOKING => {
++            self.look_again();
++            Some(0)
++         },
++         ACTIVATE => {
++            if wparam & 0xFFFF != 0 && self.drawn.get() {
++               self.look_again();
++            }
++            None
++         },
++         WHEEL => {
++            if let Some(body) = self.body.window.get() {
++               // SAFETY: a live window of this thread.
++               unsafe { SendMessageW(body, WHEEL, wparam, lparam) };
++            }
++            Some(0)
++         },
++         DPI_CHANGED => {
++            // SAFETY: Windows hands over the place it wants for the new scale.
++            unsafe {
++               let to = &*ptr::with_exposed_provenance::<Edges>(lparam.cast_unsigned());
++               let (width, height) = (to.right - to.left, to.bottom - to.top);
++               let still = NO_ORDER | NO_ACTIVATE;
++               SetWindowPos(
++                  window,
++                  ptr::null_mut(),
++                  to.left,
++                  to.top,
++                  width,
++                  height,
++                  still,
++               );
++            }
++            set_icons(window);
++            self.rearrange();
++            Some(0)
++         },
++         SETTING_CHANGED | COLORS_CHANGED | THEME_CHANGED => {
++            if self.drawn.get() {
++               self.restyle();
++               self.rearrange();
++            }
++            None
++         },
++         _ => None,
++      }
++   }
++
++   fn pane_heard(
++      &self,
++      pane: &Pane,
++      window: Handle,
++      message: u32,
++      wparam: usize,
++      lparam: isize,
++   ) -> Option<isize> {
++      match message {
++         PAINT => {
++            self.paint_pane(window, pane);
++            Some(0)
++         },
++         ERASE => Some(1),
++         NOTIFY => {
++            // SAFETY: every notification starts with its header, and a custom
++            // draw of a button is a whole `NMCUSTOMDRAW`.
++            let draw = unsafe {
++               let at = ptr::with_exposed_provenance::<Header>(lparam.cast_unsigned());
++               if (*at).code != CUSTOM_DRAW {
++                  return None;
++               }
++               &*at.cast::<CustomDraw>()
++            };
++            if matches!(draw.stage, BEFORE_PAINT | BEFORE_ERASE) {
++               self.paint_control(pane, draw.header.from, draw.dc, draw.state);
++            }
++            Some(SKIP_DEFAULT)
++         },
++         COMMAND => {
++            match wparam >> 16 {
++               CLICKED => {
++                  // SAFETY: a live window of this thread.
++                  unsafe { PostMessageW(self.top.get(), PRESSED, 0, lparam) };
++               },
++               FOCUSED => {
++                  self.show_focused(ptr::with_exposed_provenance_mut(lparam.cast_unsigned()));
++               },
++               _ => {},
++            }
++            Some(0)
++         },
++         SCROLL => {
++            self.scrolled(window, wparam);
++            Some(0)
++         },
++         WHEEL => {
++            let turned = i32::from((wparam >> 16) as u16 as i16);
++            self.scroll_to(self.body.down.get() - turned * self.scroll_step() / 120);
++            Some(0)
++         },
++         SET_CURSOR => {
++            const HAND: usize = 32649;
++            let over = ptr::with_exposed_provenance_mut::<c_void>(wparam);
++            let hand = pane.placed.borrow().iter().any(|placed| {
++               placed.window == over
++                  && !placed.item.off
++                  && placed.item.kind.is_some_and(|kind| kind != Kind::Static)
++            });
++            hand.then(|| {
++               // SAFETY: a cursor Windows brings, by its number.
++               unsafe {
++                  SetCursor(LoadCursorW(ptr::null_mut(), ptr::without_provenance(HAND)));
++               }
++               1
++            })
++         },
++         _ => None,
++      }
++   }
++
++   fn scroll_step(&self) -> i32 {
++      self
++         .fonts
++         .borrow()
++         .as_ref()
++         .map_or(60, |fonts| fonts.px(60))
++   }
++}
++
++fn without_names(text: &str) -> String {
++   ["LOCALAPPDATA", "USERPROFILE", "USERNAME"]
++      .iter()
++      .fold(text.to_owned(), |text, name| {
++         match std::env::var(name) {
++            Ok(value) if value.len() > 2 => text.replace(&value, &format!("%{name}%")),
++            _ => text,
++         }
++      })
++}
++
++const DATA_AT: i32 = -21;
++
++unsafe extern "system" fn said(
++   control: Handle,
++   message: u32,
++   wparam: usize,
++   lparam: isize,
++) -> isize {
++   const IS_STATIC: isize = 0x100;
++   const NOT_HERE: isize = -1;
++   match message {
++      PAINT => {
++         // SAFETY: the parent is one of our panes, see `heard`.
++         let app = unsafe {
++            let at = GetWindowLongPtrW(GetParent(control), DATA_AT).cast_unsigned();
++            ptr::with_exposed_provenance::<App>(at).as_ref()
++         };
++         if let Some(app) = app
++            && catch_unwind(AssertUnwindSafe(|| app.paint_text(control))).is_ok()
++         {
++            return 0;
++         }
++      },
++      ERASE => return 1,
++      ASK_KEYS => return IS_STATIC,
++      HIT_TEST => return NOT_HERE,
++      _ => {},
++   }
++   // SAFETY: the arguments Windows gave.
++   unsafe { DefWindowProcW(control, message, wparam, lparam) }
++}
++
++unsafe extern "system" fn heard(
++   window: Handle,
++   message: u32,
++   wparam: usize,
++   lparam: isize,
++) -> isize {
++   // SAFETY: the slot holds null or the `App` that `open` keeps until its
++   // windows are gone, and all of it stays on one thread.
++   let app = unsafe {
++      ptr::with_exposed_provenance::<App>(GetWindowLongPtrW(window, DATA_AT).cast_unsigned())
++         .as_ref()
++   };
++   let answer = app.and_then(|app| {
++      catch_unwind(AssertUnwindSafe(|| {
++         app.heard(window, message, wparam, lparam)
++      }))
++      .unwrap_or_else(|_| {
++         app.fell();
++         // SAFETY: a call without pointers.
++         unsafe { PostQuitMessage(0) };
++         None
++      })
++   });
++   // SAFETY: the arguments Windows gave.
++   answer.unwrap_or_else(|| unsafe { DefWindowProcW(window, message, wparam, lparam) })
++}
++
++fn make_windows(app: &App) -> Result<(), &'static str> {
++   const ARROW: usize = 32512;
++   let data = ptr::from_ref(app).expose_provenance().cast_signed();
++   // SAFETY: NUL-terminated names that outlive the calls, and `app` outlives
++   // its windows.
++   unsafe {
++      let instance = GetModuleHandleW(ptr::null());
++      let (window, pane) = (wide("PlumecordSetup"), wide("PlumecordPane"));
++      for name in [&window, &pane] {
++         let class = Class {
++            size: size_of::<Class>() as u32,
++            style: 0,
++            procedure: heard,
++            extra: 0,
++            window: 0,
++            instance,
++            icon: ptr::null_mut(),
++            cursor: LoadCursorW(ptr::null_mut(), ptr::without_provenance(ARROW)),
++            background: ptr::null_mut(),
++            menu: ptr::null(),
++            name: name.as_ptr(),
++            small: ptr::null_mut(),
++         };
++         RegisterClassExW(&raw const class);
++      }
++      let work = work_area(None);
++      let top = CreateWindowExW(
++         HOLDS_CONTROLS,
++         window.as_ptr(),
++         wide("Plumecord Setup").as_ptr(),
++         STYLE,
++         work.left,
++         work.top,
++         100,
++         100,
++         ptr::null_mut(),
++         ptr::null_mut(),
++         instance,
++         ptr::null(),
++      );
++      if top.is_null() {
++         return Err("no window");
++      }
++      app.top.set(top);
++      SetWindowLongPtrW(top, DATA_AT, data);
++      for (slot, scrolls) in [(&app.body, SCROLLS), (&app.foot, 0)] {
++         let made = CreateWindowExW(
++            HOLDS_CONTROLS,
++            pane.as_ptr(),
++            ptr::null(),
++            CHILD | VISIBLE | CLIP_CHILDREN | scrolls,
++            0,
++            0,
++            100,
++            100,
++            top,
++            ptr::null_mut(),
++            instance,
++            ptr::null(),
++         );
++         if made.is_null() {
++            return Err("no pane");
++         }
++         slot.window.set(Some(made));
++         SetWindowLongPtrW(made, DATA_AT, data);
++      }
++   }
++   Ok(())
++}
++
++pub fn open(behind: Arc<dyn Behind>, at: At, quiet: bool) -> Shown {
++   let seen = if at == At::Raised {
++      super::Seen::default()
++   } else {
++      behind.look()
++   };
++   let page = match at {
++      At::Raised => Page::Raised,
++      At::Remove => Page::Remove,
++      At::Start if seen.here => Page::Again,
++      At::Start => Page::First,
++   };
++   let app = Box::new(App {
++      behind,
++      model: RefCell::new(Model::new(seen, page.clone(), at == At::Remove)),
++      top: Cell::new(ptr::null_mut()),
++      body: Pane::default(),
++      foot: Pane::default(),
++      fonts: RefCell::new(None),
++      style: RefCell::new(Style::now()),
++      news: RefCell::new(None),
++      began: Cell::new(Instant::now()),
++      last: RefCell::new(None),
++      turned: Cell::new(0.0),
++      calm: Cell::new(false),
++      code: Cell::new(0),
++      broken: RefCell::new(None),
++      details: RefCell::new(String::new()),
++      drawn: Cell::new(false),
++      shown: Cell::new(false),
++      since: Cell::new(Instant::now()),
++      quiet,
++   });
++   let code = catch_unwind(AssertUnwindSafe(|| made_and_run(&app, page))).unwrap_or_else(|_| {
++      app.fell();
++      0
++   });
++   let top = app.top.get();
++   if !top.is_null() {
++      for window in [Some(top), app.body.window.get(), app.foot.window.get()]
++         .into_iter()
++         .flatten()
++      {
++         // SAFETY: a window that is gone ignores this.
++         unsafe { SetWindowLongPtrW(window, DATA_AT, 0) };
++      }
++   }
++   if app.broken.borrow().is_some() {
++      forget_window(top);
++   }
++   let why = app.broken.take();
++   let waiting = app.news.take();
++   match (why, waiting) {
++      (None, None) => Shown::Closed(code),
++      (why, Some(news)) => {
++         let end = news
++            .into_iter()
++            .find_map(|news| {
++               match news {
++                  News::End(end) => Some(end),
++                  News::Step(_) => None,
++               }
++            })
++            .unwrap_or_else(|| End::Failed("The setup stopped in the middle.".into()));
++         if why.is_some() {
++            Shown::Broke(end)
++         } else {
++            Shown::Left(end)
++         }
++      },
++      (Some(why), None) => {
++         let end = match &app.model.borrow().page {
++            Page::Ended(end) => Some(end.clone()),
++            _ => None,
++         };
++         end.map_or(Shown::Unshown(why), Shown::Broke)
++      },
++   }
++}
++
++fn forget_window(top: Handle) {
++   const REMOVE: u32 = 1;
++   const QUIT: u32 = 0x12;
++   let mut message = Message::empty();
++   // SAFETY: a window of this thread or null, and a live slot. A quit left in
++   // the queue would close the dialog that comes instead.
++   unsafe {
++      DestroyWindow(top);
++      while PeekMessageW(&raw mut message, ptr::null_mut(), QUIT, QUIT, REMOVE) != 0 {}
++   }
++}
++
++fn made_and_run(app: &App, page: Page) -> i32 {
++   const BEHIND_ALL: Handle = ptr::without_provenance_mut(1);
++   const HIDE_CUES: usize = 3;
++   const HELD: isize = 1 << 30;
++   if let Err(why) = make_windows(app) {
++      app.broken.replace(Some(why.to_owned()));
++      return 0;
++   }
++   let top = app.top.get();
++   set_icons(top);
++   app.restyle();
++   if let Err(why) = app.arrange(true) {
++      app.broken.replace(Some(why.to_owned()));
++      return 0;
++   }
++   app.turn_to(page);
++   // SAFETY: live windows of this thread, and a live slot for the messages.
++   unsafe {
++      SendMessageW(top, CHANGE_CUES, HIDE_CUES, 0);
++      if app.quiet {
++         let still = NO_MOVE | NO_SIZE | NO_ACTIVATE;
++         SetWindowPos(top, BEHIND_ALL, 0, 0, 0, 0, still);
++         ShowWindow(top, 4);
++         SetWindowPos(top, BEHIND_ALL, 0, 0, 0, 0, still);
++      } else {
++         ShowWindow(top, 1);
++         app.shown.set(true);
++         app.since.set(Instant::now());
++         app.settle_focus();
++      }
++      let mut message = Message::empty();
++      while GetMessageW(&raw mut message, ptr::null_mut(), 0, 0) > 0 {
++         if message.what == KEY_DOWN && app.key(message.wparam, message.lparam & HELD != 0) {
++            continue;
++         }
++         if IsDialogMessageW(top, &raw const message) == 0 {
++            TranslateMessage(&raw const message);
++            DispatchMessageW(&raw const message);
++         }
++      }
++      message.wparam as i32
++   }
++}
+diff --git a/crates/inject/src/setup_window.rs b/crates/inject/src/setup_window.rs
+index 270e1ca85978b4ef090bec12242640046e41aafa..c98bfe7972cd8f8d838c531a79e0b00e85c53533 100644
+--- a/crates/inject/src/setup_window.rs
++++ b/crates/inject/src/setup_window.rs
+@@ -169,7 +169,7 @@ fn icon(metric: i32) -> Handle {
+    }
+ }
+ 
+-fn set_icons(window: Handle) {
++pub fn set_icons(window: Handle) {
+    for (which, metric) in [(0, SMALL_ICON), (1, BIG_ICON)] {
+       let icon = icon(metric);
+       if !icon.is_null() {
+@@ -511,7 +511,7 @@ fn to_front(window: Handle) {
+    }
+ }
+ 
+-fn open(link: &str) {
++pub fn open(link: &str) {
+    const SHOW_NORMAL: i32 = 1;
+    // SAFETY: both texts are NUL-terminated and outlive the call.
+    unsafe {

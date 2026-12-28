@@ -9,6 +9,7 @@ pub mod emoji;
 pub mod emoji_codes;
 pub mod emoji_glyphs;
 pub mod emoji_names;
+pub mod emoji_picture;
 pub mod framing;
 pub mod link;
 pub mod mapping;

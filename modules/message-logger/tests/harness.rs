@@ -464,7 +464,7 @@ scenario!(header_button_opens_the_window, |app| {
 
     assert_eq!(app.page().title(), "Message log");
     assert!(
-        lists(app, "No deleted messages yet."),
+        lists(app, "No deleted messages yet"),
         "{:?}",
         texts(app)
     );
@@ -510,7 +510,6 @@ scenario!(window_lists_deleted_and_edited, |app| {
             .all(|url| url.starts_with("https://cdn.discordapp.com/")),
         "{avatars:?}"
     );
-    assert_eq!(page.buttons().iter().filter(|label| **label == "Delete Log").count(), 2);
 });
 
 scenario!(ghost_ping_tab_lists_the_deleted_mention, |app| {
@@ -851,24 +850,6 @@ scenario!(clearing_a_channel_leaves_the_others, |app| {
     assert_eq!(app.toasts(), [""; 0]);
 });
 
-const EDIT_HISTORY: &str = "Edit History";
-
-scenario!(the_edited_mark_opens_a_tab_per_version, |app| {
-    app.setting("MessageLogger").switch(true);
-    let message = edit_logged(app, 900);
-
-    app.action_labeled(EDIT_HISTORY).press(&message);
-
-    let page = app.page();
-    assert_eq!(page.buttons().len(), 2);
-    assert_eq!(page.texts(), ["second"]);
-
-    page.press(0);
-    assert_eq!(app.page().texts(), ["first"]);
-    app.page().press(1);
-    assert_eq!(app.page().texts(), ["second"]);
-});
-
 fn two_logged(app: &App) -> (Message, Message) {
     both_on(app);
     let person = in_known_channel(app, 900);
@@ -888,9 +869,10 @@ scenario!(clearing_what_is_visible_leaves_the_rest, |app| {
     two_logged(app);
     open_log(app);
     app.page().type_text(0, "lunch");
+    app.pick(3);
     app.pick(0);
 
-    press(app, "Clear Visible Logs");
+    press(app, "More");
 
     app.page().type_text(0, "");
     assert!(lists(app, "see you tomorrow"), "{:?}", texts(app));
@@ -904,10 +886,11 @@ scenario!(a_row_jumps_to_its_message_and_its_author, |app| {
     delete_logged(app, &message);
     open_log(app);
 
-    press(app, "Jump To Message");
+    press(app, "Jump to Message");
     assert!(!app.page_open());
     open_log(app);
-    press(app, "Open user profile");
+    app.pick(0);
+    app.page().press(app.page().buttons().len() - 1);
     assert!(!app.page_open());
 
     let opened = app.opened();

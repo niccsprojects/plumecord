@@ -116,6 +116,19 @@ pub fn unpack(file: &[u8]) -> Option<BTreeMap<String, Vec<u8>>> {
     Some(assets)
 }
 
+#[must_use]
+pub fn unpack_one(file: &[u8], wanted: &str) -> Option<Vec<u8>> {
+    let (exe, mut rest) = opened(file)?;
+    while !rest.is_empty() {
+        let (name, stored, tail) = next(rest)?;
+        if name == wanted {
+            return stored.unpacked(exe);
+        }
+        rest = tail;
+    }
+    None
+}
+
 pub(crate) fn find(
     file: &[u8],
     wanted: &mut dyn FnMut(&str) -> Option<u64>,

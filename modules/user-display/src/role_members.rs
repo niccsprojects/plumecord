@@ -85,18 +85,25 @@ fn line(index: u32, person: &Person) -> Result<Node, UiError> {
     mark(&picture, "round");
     let row = Node::create(
         Hook::RolePerson(index).into(),
-        &parts::row(Space::Sm, false),
+        &parts::row(Space::Md, false),
     )?;
     mark(&row, "press");
+    mark(&row, "row");
     row.insert(&picture, None);
-    row.insert(&text(&person.name, TextStyle::Body)?, None);
+    let words = make(&parts::column(Space::Xs, Align::Start))?;
+    let name = text(&person.name, TextStyle::Body)?;
+    mark(&name, "row");
+    words.insert(&name, None);
     if let Some(username) = person
         .username
         .as_ref()
         .filter(|name| **name != person.name)
     {
-        row.insert(&text(username, TextStyle::Muted)?, None);
+        let username = text(username, TextStyle::Muted)?;
+        mark(&username, "text-sm");
+        words.insert(&username, None);
     }
+    row.insert(&words, None);
     Ok(row)
 }
 
@@ -109,6 +116,7 @@ fn draw(title: String, people: &[Person]) -> Result<(), UiError> {
             max_height: Some(LIST_HEIGHT),
             columns: 1,
         }))?;
+        mark(&list, "row");
         for (index, person) in (0..).zip(people.iter().take(MOST_SHOWN)) {
             list.insert(&line(index, person)?, None);
         }

@@ -440,19 +440,16 @@ fn server_colors(user: u64) -> Option<Colors> {
     PEOPLE.with_borrow(|people| people.server_colors.get(&(guild, user)).copied())
 }
 
-fn copied(text: &str, said: &str) {
+fn copied(text: &str) {
     copy(text);
-    toast(said);
+    toast("Copied");
     say_once(Level::Info, "copy menu: copied a row, told once");
 }
 
 fn copy_colors(colors: Option<Colors>) {
     match colors {
-        Some((primary, accent)) => copied(
-            &actions::profile_colors(primary, accent),
-            "Profile colors copied to clipboard!",
-        ),
-        None => toast("No profile colors found!"),
+        Some((primary, accent)) => copied(&actions::profile_colors(primary, accent)),
+        None => toast("No profile colors found"),
     }
 }
 
@@ -568,7 +565,7 @@ async fn copy_status_link(user: u64, index: usize) {
         None => ask(user, &button).await,
     };
     match urls.map(|urls| urls.into_iter().nth(button.index)) {
-        Ok(Some(url)) if actions::is_web_link(&url) => copied(&url, "Copied URL"),
+        Ok(Some(url)) if actions::is_web_link(&url) => copied(&url),
         Ok(_) => toast(GONE),
         Err(why) => toast(why),
     }

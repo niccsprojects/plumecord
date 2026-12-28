@@ -10,15 +10,21 @@ use crate::rules::written_at;
 use crate::sunbird::plugin::host::{current_user, now};
 use crate::sunbird::plugin::log::{Level, write};
 use crate::sunbird::plugin::ui::{
-    Align, Button, ButtonStyle, Checkbox, Component, Dialog, DialogSize, Image, Mounted, Node,
-    Scroll, Space, TextStyle, Toggle, open_dialog, toast,
+    Align, Component, Dialog, DialogSize, Image, Mounted, Node, Scroll, Select, SelectEntry, Space,
+    TextStyle, open_dialog, toast,
 };
-use crate::window::{create, drawn_text, hinted, pictured_text, places, stack, when};
+use crate::window::{
+    author_name, clock, create, day, drawn_text, heading, hinted, pictured_text, stack,
+};
 use crate::{Hook, names, parts};
 
-const TITLE: &str = "Message Edit History";
-const SHOW_DIFF: &str = "Show Diff";
-const NOT_LOGGED: &str = "The first version was not logged";
+const TITLE: &str = "Edits";
+const NOT_KEPT: &str = "The first version, not kept";
+const WAYS: [(Way, &str, &str); 3] = [
+    (Way::Each, "each", "Each change"),
+    (Way::Last, "last", "Against the last"),
+    (Way::Plain, "plain", "Plain text"),
+];
 const HEIGHT: u32 = 420;
 const EMOJI: u32 = 22;
 const MOST_PIECES: usize = 600;
@@ -28,15 +34,20 @@ struct Version {
     text: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Way {
+    Each,
+    Last,
+    Plain,
+}
+
 struct Shown {
     _dialog: Mounted,
     page: Node,
-    text: Node,
-    tabs: Vec<Node>,
+    list: Node,
+    id: u64,
     versions: Vec<Version>,
     entry: Entry,
-    current: usize,
-    diff: bool,
 }
 
 thread_local! {
@@ -100,9 +111,6 @@ pub async fn open(id: u64) {
         return;
     };
     let front = current_user();
-    if let Some(channel) = entry.channel {
-        places(&[channel]).await;
-    }
     let found = names::find([&entry]).await;
     if current_user() != front || !logged(id) {
         return;
@@ -110,45 +118,18 @@ pub async fn open(id: u64) {
     names::learn(found);
     match build(id, entry, versions) {
         Some(shown) => SHOWN.set(Some(shown)),
-        None => toast("The edit history could not be opened"),
+        None => toast("Couldn't open the edits"),
     }
 }
 
 fn build(id: u64, entry: Entry, versions: Vec<Version>) -> Option<Shown> {
-    let current = versions.len() - 1;
     let root = create(
         Hook::Versions,
         &Component::Column(stack(Space::Md, Align::Stretch)),
     )?;
-    let diff = compared(id);
-    root.insert(&diff_switch(diff)?, None);
-    let bar = create(
-        Hook::Versions,
-        &Component::Row(stack(Space::Sm, Align::Center)),
-    )?;
-    let unlogged = entry
-        .changes
-        .iter()
-        .any(|change| !change.removed && change.since.is_some());
-    if unlogged {
-        bar.insert(
-            &create(Hook::Versions, &tab(written_at(id), false, true))?,
-            None,
-        );
-    }
-    let mut tabs = Vec::new();
-    for (index, version) in (0..).zip(&versions) {
-        let active = usize::try_from(index) == Ok(current);
-        let node = create(Hook::Version(index), &tab(version.at, active, false))?;
-        bar.insert(&node, None);
-        tabs.push(node);
-    }
-    root.insert(&bar, None);
-    if unlogged {
-        root.insert(
-            &hinted(NOT_LOGGED, TextStyle::Muted, None, "text-sm")?,
-            None,
-        );
+    let way = if compared(id) { Way::Each } else { Way::Plain };
+    if versions.len() > 1 {
+        root.insert(&ways(way)?, None);
     }
     let page = create(
         Hook::Versions,
@@ -157,14 +138,15 @@ fn build(id: u64, entry: Entry, versions: Vec<Version>) -> Option<Shown> {
             columns: 1,
         }),
     )?;
-    let text = body(&entry, &versions, current, diff)?;
-    page.insert(&text, None);
+    let list = drawn(id, &entry, &versions, way)?;
+    page.insert(&list, None);
     root.insert(&page, None);
+    let newest = versions.last().map_or(0, |version| version.at);
     let dialog = open_dialog(
         &Dialog {
             title: TITLE.to_owned(),
-            subtitle: None,
-            size: DialogSize::Large,
+            subtitle: Some(format!("{}, {}", author_name(&entry), day(newest))),
+            size: DialogSize::Small,
         },
         &root,
         None,
@@ -174,48 +156,84 @@ fn build(id: u64, entry: Entry, versions: Vec<Version>) -> Option<Shown> {
     Some(Shown {
         _dialog: dialog,
         page,
-        text,
-        tabs,
+        list,
+        id,
         versions,
         entry,
-        current,
-        diff,
     })
 }
 
-fn tab(at: u64, active: bool, disabled: bool) -> Component {
-    Component::Button(Button {
-        active,
-        disabled,
-        ..parts::plain(&when(at), None, ButtonStyle::Pill)
-    })
-}
-
-fn diff_switch(on: bool) -> Option<Node> {
-    let tag = Hook::ShowDiff;
-    let checkbox = Checkbox {
-        label: SHOW_DIFF.to_owned(),
-        checked: on,
+fn ways(chosen: Way) -> Option<Node> {
+    let value = |way| WAYS.iter().find(|(known, ..)| *known == way);
+    let select = Select {
+        entries: WAYS
+            .iter()
+            .map(|&(_, value, label)| SelectEntry {
+                value: value.to_owned(),
+                label: label.to_owned(),
+            })
+            .collect(),
+        selected: value(chosen).map(|(_, value, _)| (*value).to_owned()),
     };
-    Node::create_checkbox(tag.into(), &checkbox)
+    let tag = Hook::ShowDiff.into();
+    Node::create_segmented(tag, &select)
+        .or_else(|_| Node::create_select(tag, &select))
         .ok()
-        .or_else(|| {
-            create(
-                tag,
-                &Component::Toggle(Toggle {
-                    label: SHOW_DIFF.to_owned(),
-                    on,
-                }),
-            )
-        })
 }
 
-fn body(entry: &Entry, versions: &[Version], index: usize, diff: bool) -> Option<Node> {
+fn drawn(id: u64, entry: &Entry, versions: &[Version], way: Way) -> Option<Node> {
+    let list = create(
+        Hook::Versions,
+        &Component::Column(stack(Space::Md, Align::Stretch)),
+    )?;
+    let mut shown_day = day(versions.last()?.at);
+    let mut first = true;
+    let mut add = |at: u64, said: &Node| {
+        if !std::mem::take(&mut first) {
+            list.insert(&create(Hook::Versions, &Component::Divider)?, None);
+        }
+        let of = day(at);
+        if of != shown_day {
+            list.insert(&heading(&of)?, None);
+            shown_day = of;
+        }
+        let row = create(
+            Hook::Versions,
+            &Component::Row(parts::stack(Space::Lg, Align::Start)),
+        )?;
+        row.insert(&hinted(&clock(at), TextStyle::Muted, None, "label")?, None);
+        row.insert(said, None);
+        list.insert(&row, None);
+        Some(())
+    };
+    for index in (0..versions.len()).rev() {
+        add(versions[index].at, &body(entry, versions, index, way)?)?;
+    }
+    let unlogged = entry
+        .changes
+        .iter()
+        .any(|change| !change.removed && change.since.is_some());
+    if unlogged {
+        let said = hinted(NOT_KEPT, TextStyle::Muted, None, "text-sm")?;
+        add(written_at(id), &said)?;
+    }
+    Some(list)
+}
+
+fn body(entry: &Entry, versions: &[Version], index: usize, way: Way) -> Option<Node> {
     let shown = versions.get(index)?;
-    versions[index + 1..]
-        .last()
-        .filter(|_| diff)
-        .and_then(|latest| diffs::painted(&shown.text, &latest.text, switch(SEPARATED_DIFFS)))
+    let apart = switch(SEPARATED_DIFFS);
+    let parts = match way {
+        Way::Each => index
+            .checked_sub(1)
+            .and_then(|before| versions.get(before))
+            .and_then(|before| diffs::painted(&before.text, &shown.text, apart)),
+        Way::Last => versions[index + 1..]
+            .last()
+            .and_then(|latest| diffs::painted(&shown.text, &latest.text, apart)),
+        Way::Plain => None,
+    };
+    parts
         .and_then(|parts| painted(entry, &parts))
         .or_else(|| version(entry, &shown.text))
 }
@@ -280,48 +298,33 @@ fn version(entry: &Entry, text: &str) -> Option<Node> {
     } else {
         &text
     };
-    drawn_text(text, TextStyle::Body, false)
+    drawn_text(text, TextStyle::Body)
 }
 
 pub fn event(tag: Hook, event: &UiEvent) {
     match (tag, event) {
         (Hook::Versions, UiEvent::Dismissed) => SHOWN.set(None),
-        (Hook::Version(index), UiEvent::Press) => SHOWN.with_borrow_mut(|shown| {
-            if let Some(shown) = shown {
-                shown.pick(index);
-            }
-        }),
-        (Hook::ShowDiff, UiEvent::Toggled(on)) => SHOWN.with_borrow_mut(|shown| {
-            if let Some(shown) = shown {
-                shown.diff = *on;
-                shown.draw();
-            }
-        }),
+        (Hook::ShowDiff, UiEvent::Input(value)) => {
+            let Some(&(way, ..)) = WAYS.iter().find(|(_, known, _)| known == value) else {
+                return;
+            };
+            SHOWN.with_borrow_mut(|shown| {
+                if let Some(shown) = shown {
+                    shown.draw(way);
+                }
+            });
+        }
         _ => {}
     }
 }
 
 impl Shown {
-    fn draw(&mut self) {
-        let Some(text) = body(&self.entry, &self.versions, self.current, self.diff) else {
+    fn draw(&mut self, way: Way) {
+        let Some(list) = drawn(self.id, &self.entry, &self.versions, way) else {
             return;
         };
-        self.page.remove(&self.text);
-        self.page.insert(&text, None);
-        self.text = text;
-    }
-
-    fn pick(&mut self, index: u32) {
-        let Some(picked) = usize::try_from(index)
-            .ok()
-            .filter(|&index| index < self.versions.len())
-        else {
-            return;
-        };
-        self.current = picked;
-        self.draw();
-        for (at, (node, version)) in (0..).zip(self.tabs.iter().zip(&self.versions)) {
-            let _ = node.update(&tab(version.at, at == index, false));
-        }
+        self.page.remove(&self.list);
+        self.page.insert(&list, None);
+        self.list = list;
     }
 }

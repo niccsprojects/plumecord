@@ -263,14 +263,14 @@ pub fn note_restart(
 }
 
 #[must_use]
-pub fn take_restart(home: &Path, version: &Version, now: SystemTime) -> Option<Restarted> {
+pub fn take_restart(home: &Path, versions: &[Version], now: SystemTime) -> Option<Restarted> {
     let path = home.join(RESTART);
     let Ok(bytes) = std::fs::read(&path) else {
         return None;
     };
     let _ = std::fs::remove_file(&path);
     let restart = serde_json::from_slice::<Restart>(&bytes).ok()?;
-    let recent = restart.version == *version
+    let recent = versions.contains(&restart.version)
         && unix_secs(now).abs_diff(restart.at) <= RESTART_WINDOW.as_secs();
     recent.then_some(if restart.asked {
         Restarted::Asked

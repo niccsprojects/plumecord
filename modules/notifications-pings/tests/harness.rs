@@ -546,3 +546,45 @@ scenario!(a_slow_keyword_holds_nothing_up, |app| {
     assert!(started.elapsed() < Duration::from_secs(5));
     assert!(app.running());
 });
+
+scenario!(looking_at_a_keyword_changes_nothing_saved, |app| {
+    let list = json!([
+        {
+            "text": "bird", "ignore_case": true, "whole_words": true, "ignore_bots": false,
+            "only": [9, 7], "not": [ANNA, 8], "only_wins": true,
+        },
+        keyword("("),
+        with(keyword(""), json!({ "not": [9] })),
+    ]);
+    known(app);
+    keywords(app, list.clone());
+    let saved = || {
+        let stored: serde_json::Value = serde_json::from_str(&app.stored()).unwrap();
+        stored["keywords"].clone()
+    };
+    let before = saved();
+    app.setting("keywords").press();
+    for part in 0..3 {
+        app.page().press_part(part);
+        app.page().press(0);
+    }
+    app.page().press_part(1);
+    app.page().press(1);
+    app.page().submit(0, "1984");
+    app.page().press(0);
+    app.page().press(0);
+    app.page().press_part(0);
+    app.page().submit(0, "birds");
+    app.page().press(0);
+    app.page().dismiss();
+    let mut after = saved();
+    assert_ne!(after, before);
+    let as_list = |value: &serde_json::Value| -> serde_json::Value {
+        value
+            .as_str()
+            .map_or_else(|| value.clone(), |text| serde_json::from_str(text).unwrap())
+    };
+    after = as_list(&after);
+    after[0]["text"] = json!("bird");
+    assert_eq!(after, list);
+});

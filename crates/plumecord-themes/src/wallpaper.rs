@@ -17,6 +17,7 @@ use zune_jpeg::JpegDecoder;
 
 use crate::anim::{self, ANIM_PIXELS, ANIM_SIDE, MAX_FRAMES, MAX_SHEET, SHEET_SIDE};
 use crate::derive::Tones;
+use crate::player::MOST_BLUR;
 use crate::store::{
     Dirs, MAX_IMAGE, folder, hex, image_path, is_sha, plain_file, read_plain, write_atomic,
 };
@@ -29,7 +30,7 @@ pub const DRAW_SIDE: u32 = 2560;
 pub const BUCKET: u32 = 256;
 pub const MAX_CACHE: u64 = 256 << 20;
 pub const MAX_SOURCE: usize = 48 << 20;
-pub const BLURS: [u8; 6] = [0, 5, 10, 20, 30, 40];
+pub const BLURS: [u8; 9] = [0, 5, 10, 15, 20, 25, 30, 35, 40];
 pub const SOFT: &str = "Small picture, it looks soft at this size";
 const SOFT_RATIO: u32 = 2;
 const SHEET_GROWTH: u32 = 2;
@@ -264,8 +265,13 @@ pub fn cached(
         ))
     };
     let (moving, path) = if animate {
+        let area = if blur == 0 {
+            String::new()
+        } else {
+            format!("-{}x{}", size.0, size.1)
+        };
         (
-            Some(dir.join(format!("{sha}-b{blur:02}-{SHEETS}.png"))),
+            Some(dir.join(format!("{sha}{area}-b{blur:02}-{SHEETS}.png"))),
             still("-f"),
         )
     } else {
@@ -283,7 +289,7 @@ pub fn cached(
     })?;
     let sheet = moving.and_then(|moving| {
         [true, false].into_iter().find_map(|grow| {
-            let (rgb, strip) = sheet(&bytes, blur, grow)?;
+            let (rgb, strip) = sheet(&bytes, blur, size, grow)?;
             let entry = seal(&rgb, Some(&strip)).ok()?;
             (entry.len() <= MAX_ENTRY).then(|| (moving.clone(), rgb, strip, entry))
         })
@@ -402,7 +408,7 @@ fn timeline(bytes: &[u8], kind: Kind) -> Option<anim::Timeline> {
         .flatten()
 }
 
-fn sheet(bytes: &[u8], blur: u8, grow: bool) -> Option<(Rgb, Strip)> {
+fn sheet(bytes: &[u8], blur: u8, area: (u32, u32), grow: bool) -> Option<(Rgb, Strip)> {
     let kind = sniff(bytes)?;
     let (width, height) = dimensions(bytes).ok()?;
     if width > ANIM_SIDE || height > ANIM_SIDE || u64::from(width) * u64::from(height) > ANIM_PIXELS
@@ -424,7 +430,7 @@ fn sheet(bytes: &[u8], blur: u8, grow: bool) -> Option<(Rgb, Strip)> {
     let side = DRAW_SIDE.min(width.max(height).saturating_mul(SHEET_GROWTH));
     let ideal = fitted((width, height), (side, side), reach, false);
     let grid = anim::grid(ideal, width.max(height), plan.keep.len())?;
-    let radius = blur_radius(blur, ideal, grid.cell);
+    let radius = blur_radius(blur, area, grid.cell);
     let pixels = catch_unwind(AssertUnwindSafe(|| {
         anim::sheet(bytes, kind, (width, height), &plan, &grid, radius)
     }))
@@ -728,6 +734,19 @@ fn fitted(image: (u32, u32), target: (u32, u32), reach: Reach, sharp: bool) -> (
     }
     let side = |value: u64| u32::try_from(value).unwrap_or(DRAW_SIDE);
     (side(out_w), side(out_h))
+}
+
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "a share of a picture's height"
+)]
+pub fn softness(blur: u8, target: (u32, u32), out: (u32, u32)) -> u32 {
+    let radius = blur_radius(step_blur(blur), target, out) as f64;
+    let spread = (radius * (radius + 1.0)).sqrt() / f64::from(out.1.max(1));
+    ((spread * 100_000.0).round() as u32).min(MOST_BLUR)
 }
 
 fn blur_radius(blur: u8, target: (u32, u32), out: (u32, u32)) -> usize {

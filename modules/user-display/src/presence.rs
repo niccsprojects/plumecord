@@ -20,6 +20,16 @@ impl Client {
         Self::Vr,
     ];
 
+    const fn rank(self) -> u8 {
+        match self {
+            Self::Mobile => 0,
+            Self::Web => 1,
+            Self::Embedded => 2,
+            Self::Vr => 3,
+            Self::Desktop => 4,
+        }
+    }
+
     #[must_use]
     pub fn named(name: &str) -> Option<Self> {
         Some(match name {
@@ -62,6 +72,16 @@ impl Dot {
             Self::Invisible => 0xFF80_848E,
         }
     }
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Online => "Online",
+            Self::Idle => "Idle",
+            Self::DoNotDisturb => "Do Not Disturb",
+            Self::Invisible => "Invisible",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -86,6 +106,13 @@ impl Clients {
         Client::ALL
             .into_iter()
             .filter_map(move |client| Some((client, self.0[client as usize]?)))
+    }
+
+    #[must_use]
+    pub fn telling(self) -> Vec<(Client, Dot)> {
+        let mut shown = self.shown().collect::<Vec<_>>();
+        shown.sort_by_key(|(client, _)| client.rank());
+        shown
     }
 
     #[must_use]

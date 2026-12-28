@@ -13,7 +13,7 @@ use crate::theme::{
 };
 use crate::tokens::TOKENS;
 
-pub const COMPILER: u32 = 6;
+pub const COMPILER: u32 = 7;
 
 const MAX_META: usize = 280;
 const GAP: u8 = 8;
@@ -391,8 +391,7 @@ fn root(css: &mut String, theme: &Theme, solid: &[u32; TOKENS.len()]) {
             "--plumecord-wallpaper-dim: {}",
             float(wallpaper.dim)
         ));
-        let blur = if wallpaper.plays() { 0 } else { wallpaper.blur };
-        lines.push(format!("--plumecord-wallpaper-blur: {blur}"));
+        lines.push(format!("--plumecord-wallpaper-blur: {}", wallpaper.blur));
         if wallpaper.plays() {
             lines.push("--plumecord-wallpaper-video: on".to_owned());
         }

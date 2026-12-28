@@ -898,13 +898,8 @@ fn view_nodes(view: &View) -> Result<Vec<Node>, String> {
     let mut nodes = Vec::new();
     if view.page.is_some() {
         let list = if notices.is_empty() && reviews.is_empty() {
-            let place = if view.server { "server" } else { "user" };
             let empty = hint(column(Space::None, Align::Center)?, &["center"]);
-            let said = text(
-                &format!("Looks like nobody reviewed this {place} yet. You could be the first!"),
-                TextStyle::Muted,
-                None,
-            )?;
+            let said = text("No reviews yet", TextStyle::Muted, None)?;
             empty.insert(&hint(said, &["text-sm", "bold"]), None);
             empty
         } else {
@@ -1068,7 +1063,7 @@ async fn vote(id: u64, up: bool) {
             .any(|review| review.id == id && review.sender.discord_id == my_id)
     });
     if by_me {
-        toast("You cannot vote on your own review.");
+        toast("You can't vote on your own review");
         return;
     }
     let Some(current) = VIEW.with_borrow(|view| {
@@ -1144,28 +1139,31 @@ fn open_person(id: &str) {
     }
 }
 
-async fn confirm(title: &str, message: &str, yes: &str) -> bool {
-    let options = [yes, "Cancel"]
-        .map(|label| Choice {
+async fn confirm(title: &str, message: &str, yes: &str, lasting: bool) -> bool {
+    let options = [(yes, lasting), ("Cancel", false)]
+        .map(|(label, danger)| Choice {
             label: label.to_owned(),
             icon: None,
-            danger: false,
+            danger,
         })
         .to_vec();
     choose(Some(title.to_owned()), Some(message.to_owned()), options).await == Some(0)
+}
+
+fn comment(id: u64) -> String {
+    VIEW.with_borrow(|view| {
+        let reviews = &view.as_ref()?.page.as_ref()?.reviews;
+        let review = reviews.iter().find(|review| review.id == id)?;
+        (!review.comment.is_empty()).then(|| review.comment.clone())
+    })
+    .unwrap_or_else(|| "The whole review".to_owned())
 }
 
 async fn report(id: u64) {
     let Some((account, token)) = signed_in_account() else {
         return;
     };
-    if !confirm(
-        "Are you sure?",
-        "Do you really want to report this review?",
-        "Report",
-    )
-    .await
-    {
+    if !confirm("Report review", &comment(id), "Report", false).await {
         return;
     }
     act(account, false, async move {
@@ -1207,9 +1205,10 @@ async fn block(discord_id: String, username: String) {
         return;
     };
     if !confirm(
-        &format!("Block {username}?"),
+        &format!("Block {username}"),
         "They can't leave further reviews on your profile. You can unblock people in ReviewDB's settings.",
         "Block",
+        false,
     )
     .await
     {
@@ -1222,13 +1221,7 @@ async fn delete_review(id: u64) {
     let Some((account, token)) = signed_in_account() else {
         return;
     };
-    if !confirm(
-        "Are you sure?",
-        "Do you really want to delete this review?",
-        "Delete",
-    )
-    .await
-    {
+    if !confirm("Delete review", &comment(id), "Delete", true).await {
         return;
     }
     act(account, true, async move {
@@ -1276,7 +1269,7 @@ async fn show_blocks() {
             danger: false,
         })
         .collect::<Vec<_>>();
-    let picked = choose(Some("Blocked ReviewDB users".to_owned()), None, options).await;
+    let picked = choose(Some("Unblock on ReviewDB".to_owned()), None, options).await;
     let Some(user) = picked.and_then(|index| users.get(usize::try_from(index).ok()?)) else {
         return;
     };

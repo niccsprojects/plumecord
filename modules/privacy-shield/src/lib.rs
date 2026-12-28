@@ -21,7 +21,8 @@ use sunbird::plugin::storage;
 use sunbird::plugin::tweaks;
 use sunbird::plugin::types::Place;
 use sunbird::plugin::ui::{
-    Align, ButtonStyle, Component, Mounted, Node, Space, Stack, TextStyle, open_page, toast,
+    Align, ButtonStyle, Component, Dialog, DialogSize, Mounted, Node, Space, Stack, TextStyle,
+    open_dialog, toast,
 };
 
 include!(concat!(env!("OUT_DIR"), "/module.rs"));
@@ -55,7 +56,7 @@ const TOTALS: &str = "blocked:totals";
 const SHOW_BLOCKED: &str = "showBlocked";
 const NO_RPC: &str = "no-rpc-server";
 const NO_RPC_UNAVAILABLE: &str = "Discord's RPC server could not be turned off in this Discord version, so it starts as usual and apps can still reach it";
-const NOTHING_YET: &str = "Nothing blocked yet. Use Discord for a moment and look again.";
+const NOTHING_YET: &str = "Nothing blocked yet. Use Discord for a moment and look again";
 
 #[expect(
     dead_code,
@@ -130,6 +131,20 @@ fn button(label: &str, tag: Hook, style: ButtonStyle) -> Option<Node> {
     create(tag, &parts::button(label, style))
 }
 
+fn fact(body: &Node, title: &str, value: &str) -> Option<()> {
+    let row = create(Hook::Page, &parts::row(Space::Sm, false))?;
+    for (text, style, align) in [
+        (title, TextStyle::Muted, Align::Start),
+        (value, TextStyle::Body, Align::End),
+    ] {
+        let half = create(Hook::Page, &parts::column(Space::None, align))?;
+        line(&half, text, style)?;
+        row.insert(&half, None);
+    }
+    body.insert(&row, None);
+    Some(())
+}
+
 fn page_body() -> Option<Node> {
     let body = create(
         Hook::Page,
@@ -138,27 +153,25 @@ fn page_body() -> Option<Node> {
     LOG.with_borrow(|log| {
         line(&body, "Since install", TextStyle::Heading)?;
         for kind in blocklog::Kind::ALL {
-            let total = format!("{}  {}", kind.label(), log.total(kind));
-            line(&body, &total, TextStyle::Body)?;
+            fact(&body, kind.label(), &log.total(kind).to_string())?;
         }
-        line(&body, "This session", TextStyle::Heading)?;
+        body.insert(&create(Hook::Page, &Component::Divider)?, None);
+        line(&body, "Since Discord started", TextStyle::Heading)?;
         let mut entries = log.entries().peekable();
         if entries.peek().is_none() {
             let empty = if blocklog::Kind::ALL.iter().all(|kind| log.total(*kind) == 0) {
                 NOTHING_YET
             } else {
-                "Nothing blocked since Discord started."
+                "Nothing blocked since Discord started"
             };
             line(&body, empty, TextStyle::Muted)?;
         }
         for entry in entries {
-            let shown = format!(
-                "{}  {}  {}",
-                clock(entry.at),
-                entry.kind.label(),
-                entry.what
-            );
-            line(&body, &shown, TextStyle::Body)?;
+            let row = create(Hook::Page, &parts::column(Space::None, Align::Start))?;
+            line(&row, &entry.what, TextStyle::Body)?;
+            let when = format!("{}, {}", entry.kind.label(), clock(entry.at));
+            line(&row, &when, TextStyle::Muted)?;
+            body.insert(&row, None);
         }
         Some(())
     })?;
@@ -179,7 +192,12 @@ fn open_blocked() -> Option<()> {
     root.insert(&actions, None);
     let body = page_body()?;
     root.insert(&body, None);
-    let mounted = open_page("Blocked by Privacy Shield", &root).ok()?;
+    let dialog = Dialog {
+        title: "Blocked by Privacy Shield".to_owned(),
+        subtitle: None,
+        size: DialogSize::Small,
+    };
+    let mounted = open_dialog(&dialog, &root, None).ok()?;
     PAGE.set(Some(Page {
         _mounted: mounted,
         root,

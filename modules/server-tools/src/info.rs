@@ -13,15 +13,17 @@ use crate::sunbird::plugin::ui::{
 use crate::{Hook, fields, rows, times};
 
 const LEVELS: [&str; 5] = ["None", "Low", "Medium", "High", "Highest"];
-const LIST_HEIGHT: u32 = 480;
+const TITLE: &str = "Server Info";
+const LIST_HEIGHT: u32 = 420;
 const ICON: u32 = 48;
 const AVATAR: u32 = 32;
 const OWNER: u32 = 20;
-const BANNER: (u32, u32) = (594, 334);
-const LARGE_ICON: u32 = 480;
+const BANNER: (u32, u32) = (448, 252);
+const LARGE_ICON: u32 = 416;
 const LETTERS: usize = 5;
 const FRIEND: i64 = 1;
 const BLOCKED: i64 = 2;
+const OWNED_BY: &str = "Owner";
 const SORTING: &str = "sorting";
 const NO_SERVER: &str = "Discord has nothing about this server on this PC yet";
 const LOADED_ONLY: &str = "Only people Discord has loaded on this PC";
@@ -74,10 +76,10 @@ enum Tab {
 }
 
 const TABS: [(Tab, &str, &str); 4] = [
-    (Tab::Server, "server", "Server Info"),
-    (Tab::Friends, "friends", "Friends"),
-    (Tab::Blocked, "blocked", "Blocked Users"),
-    (Tab::Ignored, "ignored", "Ignored Users"),
+    (Tab::Server, "server", "About"),
+    (Tab::Friends, "friends", "friends"),
+    (Tab::Blocked, "blocked", "blocked"),
+    (Tab::Ignored, "ignored", "ignored"),
 ];
 
 struct Person {
@@ -198,32 +200,31 @@ fn facts(row: &[Field]) -> Option<Vec<(&'static str, String)>> {
         .and_then(|level| usize::try_from(level).ok())
         .and_then(|level| LEVELS.get(level))
         .map(|level| (*level).to_owned());
-    let boosts = format!(
-        "{} (Level {})",
-        number_of(boosts).unwrap_or_default(),
-        number_of(tier).unwrap_or_default()
-    );
+    let boosts = number_of(boosts).filter(|count| *count > 0).map(|count| {
+        let tier = number_of(tier).unwrap_or_default();
+        format!("{count}, level {tier}")
+    });
     let shown = [
         (
-            "Server Owner",
+            OWNED_BY,
             text_of(owner).or_else(|| text_of(owner_id).map(|id| format!("ID {id}"))),
         ),
-        ("Created At", date(created)),
-        ("Joined At", date(joined)),
         (
-            "Vanity Link",
+            "Invite link",
             text_of(vanity).map(|code| format!("discord.gg/{code}")),
         ),
-        ("Preferred Locale", text_of(locale)),
-        ("Verification Level", level),
-        ("Server Boosts", Some(boosts)),
+        ("Created", date(created)),
+        ("You joined", date(joined)),
+        ("Boosts", boosts),
         ("Channels", count(channels)),
         ("Roles", count(roles)),
+        ("Verification", level),
+        ("Language", text_of(locale)),
     ];
     Some(
         shown
             .into_iter()
-            .map(|(title, value)| (title, value.unwrap_or_else(|| "-".to_owned())))
+            .filter_map(|(title, value)| Some((title, value?)))
             .collect(),
     )
 }
@@ -249,6 +250,12 @@ fn create(component: &Component) -> Option<Node> {
 
 fn text(value: &str, style: TextStyle) -> Option<Node> {
     create(&parts::text(value, style, None))
+}
+
+fn sized(value: &str, style: TextStyle) -> Option<Node> {
+    let node = text(value, style)?;
+    mark(&node, "text-md");
+    Some(node)
 }
 
 fn pressed(hook: Hook, component: &Component) -> Option<Node> {
@@ -297,38 +304,49 @@ fn scroll(max_height: Option<u32>, columns: u8) -> Option<Node> {
 }
 
 fn fact(title: &str, value: &str, owner: Option<&String>) -> Option<Node> {
-    let pair = create(&parts::column(Space::Xs, Align::Start))?;
-    put(&pair, text(title, TextStyle::Label));
-    let value = text(value, TextStyle::Body);
+    let line = create(&parts::row(Space::Sm, false))?;
+    let start = create(&parts::column(Space::None, Align::Start))?;
+    put(&start, sized(title, TextStyle::Muted));
+    line.insert(&start, None);
+    let end = create(&parts::column(Space::None, Align::End))?;
+    let value = sized(value, TextStyle::Body);
     if let Some(face) = owner {
-        let line = pressed(Hook::InfoOwner, &parts::row(Space::Xs, false))?;
-        mark(&line, "small");
-        put(&line, round(face.clone(), OWNER));
-        put(&line, value);
-        pair.insert(&line, None);
+        let person = pressed(Hook::InfoOwner, &parts::row(Space::Xs, false))?;
+        mark(&person, "small");
+        put(&person, round(face.clone(), OWNER));
+        put(&person, value);
+        end.insert(&person, None);
     } else {
-        put(&pair, value);
+        put(&end, value);
     }
-    Some(pair)
+    line.insert(&end, None);
+    Some(line)
 }
 
 fn person_row(index: usize, person: &Person) -> Option<Node> {
     let row = pressed(
         Hook::InfoPerson(u32::try_from(index).ok()?),
-        &parts::row(Space::Sm, false),
+        &parts::row(Space::Md, false),
     )?;
+    mark(&row, "row");
     put(
         &row,
         round(avatar(person.id, person.avatar.as_deref(), 64), AVATAR),
     );
-    put(&row, text(&person.name, TextStyle::Body));
+    let words = create(&parts::column(Space::Xs, Align::Start))?;
+    let name = text(&person.name, TextStyle::Body)?;
+    mark(&name, "row");
+    words.insert(&name, None);
     if let Some(username) = person
         .username
         .as_ref()
         .filter(|name| **name != person.name)
     {
-        put(&row, text(username, TextStyle::Muted));
+        let username = text(username, TextStyle::Muted)?;
+        mark(&username, "text-sm");
+        words.insert(&username, None);
     }
+    row.insert(&words, None);
     Some(row)
 }
 
@@ -345,8 +363,15 @@ impl Server {
             })
     }
 
+    fn banner(&self) -> Option<Node> {
+        let banner = picture(self.banner.clone()?, BANNER);
+        let node = pressed(Hook::InfoBanner, &banner)?;
+        mark(&node, "cover");
+        Some(node)
+    }
+
     fn header(&self) -> Option<Node> {
-        let row = create(&parts::row(Space::Sm, false))?;
+        let row = create(&parts::row(Space::Md, false))?;
         let icon = if let Some(icon) = &self.icon {
             pressed(Hook::InfoIcon, &picture(icon.clone(), (ICON, ICON)))
         } else {
@@ -355,27 +380,36 @@ impl Server {
             Some(tile)
         };
         put(&row, icon);
-        let names = create(&parts::column(Space::Xs, Align::Start))?;
-        put(&names, text(&self.name, TextStyle::Heading));
+        let words = create(&parts::column(Space::Xs, Align::Start))?;
+        put(&words, text(&self.name, TextStyle::Heading));
         if let Some(description) = &self.description {
-            put(&names, text(description, TextStyle::Muted));
+            let description = text(description, TextStyle::Muted)?;
+            mark(&description, "text-sm");
+            words.insert(&description, None);
         }
-        row.insert(&names, None);
+        row.insert(&words, None);
         Some(row)
     }
 
     fn tabs(&self) -> Option<Node> {
         let entries = TABS
             .into_iter()
-            .map(|(tab, value, label)| SelectEntry {
-                value: value.to_owned(),
-                label: if tab == Tab::Server {
-                    label.to_owned()
-                } else {
-                    format!("{label} ({})", self.those(tab).count())
-                },
+            .filter_map(|(tab, value, label)| {
+                let label = match (tab, self.those(tab).count()) {
+                    (Tab::Server, _) => label.to_owned(),
+                    (_, 0) => return None,
+                    (Tab::Friends, 1) => "1 friend".to_owned(),
+                    (_, count) => format!("{count} {label}"),
+                };
+                Some(SelectEntry {
+                    value: value.to_owned(),
+                    label,
+                })
             })
-            .collect();
+            .collect::<Vec<_>>();
+        if entries.len() < 2 {
+            return None;
+        }
         let select = Select {
             entries,
             selected: Some(TABS[0].1.to_owned()),
@@ -391,32 +425,20 @@ impl Server {
         if tab == Tab::Server {
             let page = scroll(Some(LIST_HEIGHT), 1)?;
             let parts = create(&parts::column(Space::Md, Align::Stretch))?;
-            if let Some(banner) = &self.banner {
-                let middle = create(&parts::column(Space::None, Align::Center))?;
-                put(
-                    &middle,
-                    pressed(Hook::InfoBanner, &picture(banner.clone(), BANNER)),
-                );
-                parts.insert(&middle, None);
-            }
-            let grid = scroll(None, 3)?;
-            mark(&grid, "even");
             for (index, (title, value)) in self.facts.iter().enumerate() {
-                let face = self.owner.as_ref().filter(|_| index == 0);
-                let face = face.map(|(_, face)| face);
-                put(&grid, fact(title, value, face));
+                if index > 0 {
+                    put(&parts, create(&Component::Divider));
+                }
+                let face = self.owner.as_ref().filter(|_| *title == OWNED_BY);
+                put(&parts, fact(title, value, face.map(|(_, face)| face)));
             }
-            parts.insert(&grid, None);
             page.insert(&parts, None);
             body.insert(&page, None);
             return Some(body);
         }
         put(&body, text(LOADED_ONLY, TextStyle::Muted));
-        if self.those(tab).next().is_none() {
-            put(&body, text("Nobody", TextStyle::Body));
-            return Some(body);
-        }
         let list = scroll(Some(LIST_HEIGHT), 1)?;
+        mark(&list, "row");
         for (index, person) in self.those(tab) {
             put(&list, person_row(index, person));
         }
@@ -552,13 +574,14 @@ fn draw(server: Server) -> Option<()> {
         &parts::column(Space::Md, Align::Stretch),
     )
     .ok()?;
+    put(&root, server.banner());
     put(&root, server.header());
     put(&root, server.tabs());
     let dialog = open_dialog(
         &Dialog {
-            title: "Server Info".to_owned(),
+            title: TITLE.to_owned(),
             subtitle: None,
-            size: DialogSize::Large,
+            size: DialogSize::Small,
         },
         &root,
         None,

@@ -63,6 +63,12 @@ pub enum VideoError {
     InCloud,
     #[error("The video takes too much of this PC's processor")]
     Heavy,
+    #[error("Wallpaper Engine isn't running")]
+    Asleep,
+    #[error("Wallpaper Engine isn't installed on this PC")]
+    Absent,
+    #[error("This wallpaper is a program now, and Plumecord doesn't open programs")]
+    Program,
 }
 
 impl VideoError {
@@ -81,6 +87,9 @@ impl VideoError {
             Self::NoMedia => 19,
             Self::InCloud => 20,
             Self::Heavy => 21,
+            Self::Asleep => 22,
+            Self::Absent => 23,
+            Self::Program => 24,
         }
     }
 
@@ -98,6 +107,9 @@ impl VideoError {
             19 => Self::NoMedia,
             20 => Self::InCloud,
             21 => Self::Heavy,
+            22 => Self::Asleep,
+            23 => Self::Absent,
+            24 => Self::Program,
             _ => Self::Failed,
         }
     }

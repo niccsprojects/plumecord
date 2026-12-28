@@ -1,8 +1,11 @@
+use std::fmt::Write as _;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 
 use crate::emoji_codes::{CODES, MARKED};
 use crate::emoji_names::{STEMS, UNNAMED};
+use crate::emoji_picture::Picture;
 use crate::wallpaper::{PNG, png_header};
 
 pub const HOST: &str = "mwittrien.github.io";
@@ -29,6 +32,9 @@ pub const MAX_CACHE: u64 = 128 << 20;
 pub const MAX_SIDE: u32 = 160;
 
 const LONGEST: usize = 12;
+const SIDE: f32 = 36.0;
+const MARK: f32 = 1.0 / 262_144.0;
+const SET_BITS: usize = 4;
 const JOINER: char = '\u{200d}';
 const PICTURE: char = '\u{fe0f}';
 const BASE: &str = "https://mwittrien.github.io/BetterDiscordAddons/Themes/EmojiReplace/base/";
@@ -189,14 +195,46 @@ pub fn is_png(bytes: &[u8]) -> bool {
         && png_header(bytes).is_some_and(|(width, height)| small(width) && small(height))
 }
 
+fn mark(stem: &str, set: &str) -> Option<u16> {
+    let at = STEMS
+        .binary_search_by_key(&stem, |&(known, ..)| known)
+        .ok()?;
+    let set = SETS.iter().position(|known| *known == set)?;
+    u16::try_from((at << SET_BITS | set) + 1).ok()
+}
+
 #[must_use]
-pub fn svg(png: &[u8]) -> String {
-    let mut out = String::with_capacity(png.len().div_ceil(3) * 4 + 256);
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a whole number that fits, as checked"
+)]
+pub fn marked(side: f32) -> Option<(&'static str, &'static str)> {
+    let mark = (side - SIDE) / MARK;
+    if !(1.0..=f32::from(u16::MAX)).contains(&mark) || mark.fract() != 0.0 {
+        return None;
+    }
+    let mark = usize::from(mark as u16) - 1;
+    let set = SETS.get(mark & ((1 << SET_BITS) - 1))?;
+    STEMS
+        .get(mark >> SET_BITS)
+        .map(|&(_, name, _)| (*set, name))
+}
+
+#[must_use]
+pub fn svg(picture: &Picture, stem: &str, set: &str) -> Option<String> {
+    let png = picture.shared()?;
+    let side = f32::from(mark(stem, set)?).mul_add(MARK, SIDE);
+    let mut out = String::with_capacity(png.len().div_ceil(3) * 4 + 320);
     out.push_str(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" \
-         viewBox=\"0 0 36 36\"><image width=\"36\" height=\"36\" xlink:href=\"data:image/png;base64,",
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" ",
+    );
+    let _ = write!(out, "width=\"{side}\" height=\"{side}\" ");
+    out.push_str(
+        "viewBox=\"0 0 36 36\"><image width=\"36\" height=\"36\" \
+         xlink:href=\"data:image/png;base64,",
     );
     STANDARD.encode_string(png, &mut out);
     out.push_str("\"/></svg>");
-    out
+    Some(out)
 }

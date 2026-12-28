@@ -168,8 +168,8 @@ scenario!(friends_list_comes_from_discords_own_cache, |app| {
         [
             "Turn on Export messages first",
             "Discord has no friends list on this PC right now",
-            "Friends list copied",
-            "Friends list copied, 1 without a known name left out",
+            "Copied",
+            "Copied, 1 without a known name left out",
         ]
     );
     assert_eq!(app.requests(), [], "Discord is never asked");
@@ -418,10 +418,6 @@ scenario!(several_replies_get_pages, |app| {
 
     jump.press(&Message::new(50));
     assert_eq!(app.opened(), ["https://discord.com/channels/@me/1/80"]);
-    assert_eq!(
-        app.toasts(),
-        ["Use the bottom panel to navigate between replies."]
-    );
     assert_eq!(
         pages(),
         ["reply-page-0-1-80", "reply-page-0-1-81"].map(|name| name.parse().unwrap())

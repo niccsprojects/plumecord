@@ -297,7 +297,7 @@ fn bring() {
                 .collect::<Vec<_>>()
         });
     let Some(found) = found else {
-        toast("The tags from Vencord could not be read");
+        toast("Couldn't read the tags from Vencord");
         return;
     };
     let mut left = 0;

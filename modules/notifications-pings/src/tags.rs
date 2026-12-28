@@ -30,6 +30,9 @@ pub enum Hook {
     OpenEditor,
     Editor,
     AddKeyword,
+    Back,
+    PlaceSearch,
+    Place(u32),
     Jump(u32),
     Forget(u32),
     Keyword(u32, Part),
@@ -37,21 +40,20 @@ pub enum Hook {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Part {
+    Open,
     Text,
     Delete,
     Case,
     Whole,
     Bots,
     Both,
-    OnlyTyped,
-    OnlyPicked,
-    NotTyped,
-    NotPicked,
+    AddOnly,
+    AddNot,
     Only(u32),
     Not(u32),
 }
 
-const FIXED: [Hook; 30] = [
+const FIXED: [Hook; 32] = [
     Hook::Person,
     Hook::ServerGone,
     Hook::ServerHere,
@@ -82,18 +84,19 @@ const FIXED: [Hook; 30] = [
     Hook::OpenEditor,
     Hook::Editor,
     Hook::AddKeyword,
+    Hook::Back,
+    Hook::PlaceSearch,
 ];
-const PARTS: [Part; 10] = [
+const PARTS: [Part; 9] = [
+    Part::Open,
     Part::Text,
     Part::Delete,
     Part::Case,
     Part::Whole,
     Part::Bots,
     Part::Both,
-    Part::OnlyTyped,
-    Part::OnlyPicked,
-    Part::NotTyped,
-    Part::NotPicked,
+    Part::AddOnly,
+    Part::AddNot,
 ];
 const ONLY_TAGS: u32 = 16;
 const NOT_TAGS: u32 = 128;
@@ -101,6 +104,7 @@ const PART_TAGS: u32 = 256;
 const JUMP_TAGS: u32 = 1 << 16;
 const FORGET_TAGS: u32 = 2 << 16;
 const KEYWORD_TAGS: u32 = 3 << 16;
+const PLACE_TAGS: u32 = 4 << 16;
 
 fn tag_of<T: PartialEq>(known: &[T], one: &T) -> u32 {
     (0..)
@@ -112,6 +116,7 @@ fn tag_of<T: PartialEq>(known: &[T], one: &T) -> u32 {
 impl From<Hook> for u32 {
     fn from(hook: Hook) -> Self {
         match hook {
+            Hook::Place(index) => PLACE_TAGS + index,
             Hook::Jump(index) => JUMP_TAGS + index,
             Hook::Forget(index) => FORGET_TAGS + index,
             Hook::Keyword(index, part) => {
@@ -132,6 +137,9 @@ impl TryFrom<u32> for Hook {
 
     fn try_from(tag: u32) -> Result<Self, u32> {
         let at = |index: u32| usize::try_from(index).map_err(|_| tag);
+        if let Some(index) = tag.checked_sub(PLACE_TAGS) {
+            return Ok(Self::Place(index));
+        }
         if let Some(keyword) = tag.checked_sub(KEYWORD_TAGS) {
             let part = keyword % PART_TAGS;
             let part = if let Some(at) = part.checked_sub(NOT_TAGS) {

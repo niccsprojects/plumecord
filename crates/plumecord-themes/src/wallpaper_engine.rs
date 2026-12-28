@@ -8,7 +8,7 @@ use serde_json::Value;
 use crate::scene;
 use crate::store::{Dirs, MAX_IMAGE, open_plain, plain_dir, plain_file, read_plain};
 use crate::text::capped;
-use crate::video;
+use crate::video::{self, VideoError};
 use crate::wallpaper::{self, Entry, ImageError, MAX_SOURCE, dimensions};
 
 pub const APP: &str = "431960";
@@ -22,7 +22,9 @@ const MAX_NAME: usize = 255;
 const HEAD: u64 = 512 << 10;
 const IMAGES: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 const MOVING: [&str; 2] = ["gif", "webp"];
-const NEVER: [&str; 2] = ["web", "application"];
+const LIVE: [&str; 2] = ["scene", "web"];
+const NEVER: &str = "application";
+const PROJECT: &str = "project.json";
 const SCENE: &str = "scene.pkg";
 const GLANCE: (u32, u32) = (192, 108);
 
@@ -33,6 +35,7 @@ pub enum Offer {
     Still,
     Scene,
     Backdrop,
+    Live,
     Later,
 }
 
@@ -83,6 +86,13 @@ impl Item {
     }
 
     #[must_use]
+    pub fn live(&self) -> Option<PathBuf> {
+        let path = matches!(self.offer, Offer::Scene | Offer::Backdrop | Offer::Live)
+            .then(|| self.folder.join(PROJECT))?;
+        is_live(&path).then_some(path)
+    }
+
+    #[must_use]
     pub fn video(&self) -> Option<PathBuf> {
         let name = self
             .file
@@ -92,6 +102,35 @@ impl Item {
             .is_ok_and(|meta| plain_dir(&meta))
             .then(|| self.folder.join(name))
     }
+}
+
+#[must_use]
+pub fn is_live(path: &Path) -> bool {
+    let mut parts = path.iter().rev().map(|part| part.to_str().unwrap_or(""));
+    parts.next() == Some(PROJECT)
+        && parts
+            .next()
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+        && parts.next() == Some(APP)
+}
+
+pub fn check(path: &Path) -> Result<(), VideoError> {
+    let project = read_plain(path, MAX_PROJECT).map_err(|_| VideoError::Missing)?;
+    let (_, kind) = parsed(&project).ok_or(VideoError::Missing)?;
+    if !is_live(path) {
+        Err(VideoError::Missing)
+    } else if LIVE.contains(&kind.as_str()) {
+        Ok(())
+    } else {
+        Err(VideoError::Program)
+    }
+}
+
+fn parsed(project: &[u8]) -> Option<(Value, String)> {
+    let project = project.strip_prefix(b"\xef\xbb\xbf").unwrap_or(project);
+    let json: Value = serde_json::from_slice(project).ok()?;
+    let kind = json.get("type")?.as_str()?.to_ascii_lowercase();
+    Some((json, kind))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -266,10 +305,8 @@ pub fn item(id: u64, folder: &Path, project: &[u8]) -> Option<Item> {
     if project.len() > MAX_PROJECT {
         return None;
     }
-    let project = project.strip_prefix(b"\xef\xbb\xbf").unwrap_or(project);
-    let json: Value = serde_json::from_slice(project).ok()?;
-    let kind = json.get("type")?.as_str()?.to_ascii_lowercase();
-    if NEVER.contains(&kind.as_str()) {
+    let (json, kind) = parsed(project)?;
+    if kind == NEVER {
         return None;
     }
     let name = |key: &str, allowed: &[&str]| {
@@ -283,21 +320,22 @@ pub fn item(id: u64, folder: &Path, project: &[u8]) -> Option<Item> {
         (Offer::Preview, name("preview", &MOVING)),
     ];
     let preview = name("preview", &IMAGES);
-    if kind == "scene" {
-        let found = open_plain(&folder.join(SCENE))
-            .ok()
-            .and_then(scene::background)?;
+    if LIVE.contains(&kind.as_str()) {
+        let found = (kind == "scene")
+            .then(|| open_plain(&folder.join(SCENE)).ok())
+            .flatten()
+            .and_then(scene::background);
         return Some(Item {
             id,
             title: title(json.get("title"), id),
-            offer: if found.layers == 1 {
-                Offer::Scene
-            } else {
-                Offer::Backdrop
+            offer: match &found {
+                Some(found) if found.layers == 1 => Offer::Scene,
+                Some(_) => Offer::Backdrop,
+                None => Offer::Live,
             },
-            size: Some(found.size),
-            file: Some(SCENE.to_owned()),
-            span: Some((found.at, found.len)),
+            size: found.as_ref().map(|found| found.size),
+            file: found.as_ref().map(|_| SCENE.to_owned()),
+            span: found.map(|found| (found.at, found.len)),
             preview,
             folder: folder.to_path_buf(),
         });
@@ -369,7 +407,7 @@ pub fn scan(folders: &[PathBuf]) -> Vec<Item> {
             {
                 continue;
             }
-            let Ok(project) = read_plain(&path.join("project.json"), MAX_PROJECT) else {
+            let Ok(project) = read_plain(&path.join(PROJECT), MAX_PROJECT) else {
                 continue;
             };
             if let Some(found) = item(id, &path, &project) {

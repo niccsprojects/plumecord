@@ -8,16 +8,21 @@ use crate::sunbird::plugin::host::sleep;
 use crate::sunbird::plugin::stores::{Cell as Field, sql};
 use crate::sunbird::plugin::types::Icon;
 use crate::sunbird::plugin::ui::{
-    Align, ButtonStyle, Checkbox, Choice, Component, Mounted, Node, Scroll, Select, SelectEntry,
-    Space, TextStyle, Toggle, choose, current_place, open_page, toast,
+    Align, ButtonStyle, Component, Dialog, DialogSize, Mounted, Node, Scroll, Select, SelectEntry,
+    Space, TextStyle, Toggle, current_place, mount, open_dialog, toast,
 };
 use crate::{Hook, Part, parts};
 
 const HEIGHT: u32 = 480;
+const TITLE: &str = "Keywords";
+const TOLD: &str = "A message with one of these words pings you like a mention";
+const NEW: &str = "New keyword";
 const ONLY_WINS: &str = "only";
 const NOT_WINS: &str = "not";
 const MOST_SERVERS: usize = 200;
 const PLACES: usize = 50;
+const NAMED_AT_MOST: usize = 3;
+const SHORTEST_ID: usize = 17;
 const TYPING_MS: u32 = 1_000;
 const NAMES: &str = "SELECT k, json_extract(CAST(v AS TEXT), '$.properties.name') FROM guilds \
     WHERE k IN (SELECT printf('%020d', value) FROM json_each(?1)) \
@@ -29,12 +34,34 @@ const NAMES: &str = "SELECT k, json_extract(CAST(v AS TEXT), '$.properties.name'
 const SERVERS: &str = "SELECT k, json_extract(CAST(v AS TEXT), '$.properties.name') FROM guilds \
     ORDER BY 2 COLLATE NOCASE";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    List,
+    One(u32),
+    Add(u32, Part),
+}
+
 struct Editor {
     _page: Mounted,
-    list: Node,
-    drawn: Option<Node>,
+    root: Node,
+    footer: Node,
+    drawn: Vec<Node>,
+    ends: Vec<Node>,
+    view: View,
     keywords: Vec<Keyword>,
-    problems: Vec<Node>,
+    problem: Option<Node>,
+    rows: Option<(Node, Option<Node>)>,
+    known: Vec<(u64, String)>,
+    offered: Vec<u64>,
+}
+
+struct Drawing {
+    title: String,
+    back: Option<String>,
+    area: Node,
+    ends: Vec<Node>,
+    problem: Option<Node>,
+    rows: Option<(Node, Option<Node>)>,
 }
 
 thread_local! {
@@ -59,62 +86,71 @@ pub fn close() {
     EDITOR.set(None);
 }
 
-fn build(mut keywords: Vec<Keyword>) -> Option<Editor> {
-    if keywords.is_empty() {
-        keywords.push(Keyword::default());
-    }
+fn build(keywords: Vec<Keyword>) -> Option<Editor> {
     let root = root(Hook::Editor)?;
-    root.insert(
-        &text(
-            "A message with one of these pings you like a mention. Each can be a word or a regex, like colou?r.",
-            TextStyle::Muted,
-            None,
-            &["text-sm"],
-        )?,
-        None,
-    );
-    let list = create(
+    let footer = row(Space::Sm, false)?;
+    let dialog = Dialog {
+        title: TITLE.to_owned(),
+        subtitle: None,
+        size: DialogSize::Small,
+    };
+    let page = open_dialog(&dialog, &root, Some(&footer)).ok()?;
+    Some(Editor {
+        _page: page,
+        root,
+        footer,
+        drawn: Vec::new(),
+        ends: Vec::new(),
+        view: View::List,
+        keywords,
+        problem: None,
+        rows: None,
+        known: Vec::new(),
+        offered: Vec::new(),
+    })
+}
+
+fn scroll() -> Option<Node> {
+    create(
         Hook::Window,
         &Component::Scroll(Scroll {
             max_height: Some(HEIGHT),
             columns: 1,
         }),
-    )?;
-    root.insert(&list, None);
-    root.insert(
-        &button("Add keyword", None, ButtonStyle::Primary, Hook::AddKeyword)?,
-        None,
-    );
-    let page = open_page("Keywords", &root).ok()?;
-    Some(Editor {
-        _page: page,
-        list,
-        drawn: None,
-        keywords,
-        problems: Vec::new(),
-    })
+    )
 }
 
 const fn tag(index: u32, part: Part) -> Hook {
     Hook::Keyword(index, part)
 }
 
-fn check(label: &str, checked: bool, tag: Hook) -> Option<Node> {
-    let checkbox = Checkbox {
-        label: label.to_owned(),
-        checked,
-    };
-    Node::create_checkbox(tag.into(), &checkbox)
-        .ok()
-        .or_else(|| {
-            create(
-                tag,
-                &Component::Toggle(Toggle {
-                    label: label.to_owned(),
-                    on: checked,
-                }),
-            )
-        })
+fn switch(label: &str, on: bool, tag: Hook) -> Option<Node> {
+    create(
+        tag,
+        &Component::Toggle(Toggle {
+            label: label.to_owned(),
+            on,
+        }),
+    )
+}
+
+fn muted(value: &str) -> Option<Node> {
+    text(value, TextStyle::Muted, None, &["text-sm"])
+}
+
+fn small_title(value: &str) -> Option<Node> {
+    text(value, TextStyle::Body, None, &["text-sm", "bold"])
+}
+
+fn fresh() -> Keyword {
+    Keyword {
+        ignore_case: true,
+        ..Keyword::default()
+    }
+}
+
+fn blank(keyword: &Keyword) -> bool {
+    *keyword == Keyword::default() || *keyword == fresh()
 }
 
 fn problem(keyword: &Keyword) -> String {
@@ -130,119 +166,227 @@ fn place(id: u64) -> String {
     NAMED.with_borrow(|named| named.get(&id).cloned().unwrap_or_else(|| id.to_string()))
 }
 
+fn names(list: &[u64], joined: &str) -> String {
+    let mut names = list
+        .iter()
+        .take(NAMED_AT_MOST)
+        .map(|&id| place(id))
+        .collect::<Vec<_>>();
+    let more = list.len().saturating_sub(NAMED_AT_MOST);
+    if more > 0 {
+        names.push(format!("{more} more"));
+    }
+    let end = names.pop().unwrap_or_default();
+    if names.is_empty() {
+        end
+    } else {
+        format!("{} {joined} {end}", names.join(", "))
+    }
+}
+
+fn summary(keyword: &Keyword) -> String {
+    let mut told = match (keyword.only.is_empty(), keyword.not.is_empty()) {
+        (true, true) => "Everywhere".to_owned(),
+        (true, false) => format!("Everywhere except {}", names(&keyword.not, "and")),
+        (false, true) => format!("Only {}", names(&keyword.only, "and")),
+        (false, false) => format!(
+            "Only {}, not {}",
+            names(&keyword.only, "and"),
+            names(&keyword.not, "or")
+        ),
+    };
+    if keyword.ignore_bots {
+        told.push_str(", no bots");
+    }
+    told
+}
+
+fn draw_list(keywords: &[Keyword]) -> Option<Drawing> {
+    let area = column(Space::Md, Align::Stretch)?;
+    if keywords.is_empty() {
+        area.insert(&text("No keywords yet", TextStyle::Body, None, &[])?, None);
+    }
+    let list = hint(scroll()?, &["row"]);
+    for (index, keyword) in (0..).zip(keywords) {
+        let line = create(tag(index, Part::Open), &parts::row(Space::Sm, false))?;
+        let words = column(Space::Xs, Align::Stretch)?;
+        let title = if keyword.text.is_empty() {
+            "No word yet"
+        } else {
+            &keyword.text
+        };
+        words.insert(&text(title, TextStyle::Body, None, &["row"])?, None);
+        let broken = !problem(keyword).is_empty();
+        words.insert(
+            &if broken {
+                text(
+                    "Finds nothing, open it to see why",
+                    TextStyle::Label,
+                    None,
+                    &["text-sm", "danger"],
+                )
+            } else {
+                muted(&summary(keyword))
+            }?,
+            None,
+        );
+        line.insert(&words, None);
+        let arrow = Component::Icon(Icon::Mana("ChevronSmallRight".to_owned()));
+        line.insert(&create(Hook::Window, &arrow)?, None);
+        list.insert(&hint(line, &["press", "row"]), None);
+    }
+    area.insert(&list, None);
+    Some(Drawing {
+        title: format!("{TITLE}\n{TOLD}"),
+        back: None,
+        area,
+        ends: vec![button(
+            "Add Keyword",
+            None,
+            ButtonStyle::Primary,
+            Hook::AddKeyword,
+        )?],
+        problem: None,
+        rows: None,
+    })
+}
+
 fn places(
     label: &str,
     list: &[u64],
     index: u32,
-    parts: [Part; 2],
+    adding: Part,
     pill: fn(u32) -> Part,
 ) -> Option<Node> {
-    let [typed, picked] = parts;
-    let area = column(Space::Xs, Align::Stretch)?;
-    area.insert(&text(label, TextStyle::Label, None, &[])?, None);
-    if !list.is_empty() {
-        let pills = row(Space::Xs, true)?;
-        for (at, &id) in (0..).zip(list) {
-            let label = format!("{}  \u{d7}", place(id));
-            pills.insert(
-                &button(&label, None, ButtonStyle::Pill, tag(index, pill(at)))?,
-                None,
-            );
-        }
-        area.insert(&pills, None);
+    let line = row(Space::None, false)?;
+    line.insert(&text(label, TextStyle::Muted, None, &["label"])?, None);
+    let area = column(Space::None, Align::Stretch)?;
+    let pills = row(Space::Sm, true)?;
+    for (at, &id) in (0..).zip(list) {
+        let label = format!("{}  \u{d7}", place(id));
+        pills.insert(
+            &button(&label, None, ButtonStyle::Pill, tag(index, pill(at)))?,
+            None,
+        );
     }
-    let adding = row(Space::Sm, false)?;
-    adding.insert(
-        &create(
-            tag(index, typed),
-            &parts::field("", "ID of a server, channel or person, then Enter"),
-        )?,
+    pills.insert(
+        &button("Add", None, ButtonStyle::Pill, tag(index, adding))?,
         None,
     );
-    adding.insert(
-        &button("Pick", None, ButtonStyle::Secondary, tag(index, picked))?,
-        None,
-    );
-    area.insert(&adding, None);
-    Some(area)
+    area.insert(&pills, None);
+    line.insert(&area, None);
+    Some(line)
 }
 
-fn draw(index: u32, keyword: &Keyword) -> Option<(Node, Node)> {
-    let card = column(Space::Sm, Align::Stretch)?;
-    let head = row(Space::Sm, false)?;
-    head.insert(
-        &create(
-            tag(index, Part::Text),
-            &parts::field(&keyword.text, "Word or regex"),
-        )?,
+fn draw_one(index: u32, keyword: &Keyword) -> Option<Drawing> {
+    let area = scroll()?;
+    let groups = column(Space::Xl, Align::Stretch)?;
+    let word = column(Space::Sm, Align::Stretch)?;
+    let field = create(
+        tag(index, Part::Text),
+        &parts::field(&keyword.text, "Word or regex"),
+    )?;
+    word.insert(
+        &if keyword.text.is_empty() {
+            hint(field, &["focus"])
+        } else {
+            field
+        },
         None,
     );
-    let remove = button(
-        "Delete keyword",
-        Some(Icon::Mana("Trash".to_owned())),
-        ButtonStyle::Danger,
-        tag(index, Part::Delete),
-    )?;
-    head.insert(&hint(remove, &["icon", "danger"]), None);
-    card.insert(&head, None);
+    let under = column(Space::None, Align::Stretch)?;
+    under.insert(&muted("A word or a regex, like colou?r")?, None);
     let problem = text(
         &problem(keyword),
         TextStyle::Label,
         None,
         &["text-sm", "danger"],
     )?;
-    card.insert(&problem, None);
-    let switches = row(Space::Lg, true)?;
+    under.insert(&problem, None);
+    word.insert(&under, None);
+    groups.insert(&word, None);
+    let switches = column(Space::Lg, Align::Stretch)?;
     for (label, on, part) in [
+        ("Whole words only", keyword.whole_words, Part::Whole),
         (
-            "Ignore upper and lower case",
-            keyword.ignore_case,
+            "Upper and lower case matter",
+            !keyword.ignore_case,
             Part::Case,
         ),
-        ("Whole words only", keyword.whole_words, Part::Whole),
-        ("Ignore bots", keyword.ignore_bots, Part::Bots),
+        ("Also from bots", !keyword.ignore_bots, Part::Bots),
     ] {
-        switches.insert(&check(label, on, tag(index, part))?, None);
+        switches.insert(&switch(label, on, tag(index, part))?, None);
     }
-    card.insert(&switches, None);
-    card.insert(
-        &places(
-            "Only here",
-            &keyword.only,
-            index,
-            [Part::OnlyTyped, Part::OnlyPicked],
-            Part::Only,
-        )?,
+    groups.insert(&switches, None);
+    let places_of = column(Space::Md, Align::Stretch)?;
+    places_of.insert(&small_title("Where")?, None);
+    places_of.insert(
+        &places("Only in", &keyword.only, index, Part::AddOnly, Part::Only)?,
         None,
     );
-    card.insert(
-        &places(
-            "Everywhere but here",
-            &keyword.not,
-            index,
-            [Part::NotTyped, Part::NotPicked],
-            Part::Not,
-        )?,
+    places_of.insert(
+        &places("Not in", &keyword.not, index, Part::AddNot, Part::Not)?,
         None,
     );
+    groups.insert(&places_of, None);
     if !keyword.only.is_empty() && !keyword.not.is_empty() {
-        draw_both(&card, index, keyword.only_wins)?;
+        groups.insert(&draw_both(index, keyword.only_wins)?, None);
     }
-    card.insert(&create(Hook::Window, &Component::Divider)?, None);
-    Some((card, problem))
+    area.insert(&groups, None);
+    Some(Drawing {
+        title: titled(keyword),
+        back: Some(TITLE.to_owned()),
+        area,
+        ends: vec![
+            button(
+                "Delete",
+                None,
+                ButtonStyle::Danger,
+                tag(index, Part::Delete),
+            )?,
+            button("Done", None, ButtonStyle::Primary, Hook::Back)?,
+        ],
+        problem: Some(problem),
+        rows: None,
+    })
 }
 
-fn draw_both(card: &Node, index: u32, only_wins: bool) -> Option<()> {
-    card.insert(
-        &text(
-            "When a message fits both lists",
-            TextStyle::Label,
-            None,
-            &[],
-        )?,
-        None,
-    );
-    let select = Select {
+fn titled(keyword: &Keyword) -> String {
+    if keyword.text.is_empty() {
+        NEW.to_owned()
+    } else {
+        keyword.text.clone()
+    }
+}
+
+fn draw_add(keyword: &Keyword, part: Part) -> Option<Drawing> {
+    let area = column(Space::Md, Align::Stretch)?;
+    let search = create(
+        Hook::PlaceSearch,
+        &parts::field("", "Search servers, or paste an ID"),
+    )?;
+    area.insert(&hint(search, &["focus"]), None);
+    let list = hint(scroll()?, &["row"]);
+    area.insert(&list, None);
+    let title = if part == Part::AddOnly {
+        "Only in"
+    } else {
+        "Not in"
+    };
+    Some(Drawing {
+        title: title.to_owned(),
+        back: Some(titled(keyword)),
+        area,
+        ends: Vec::new(),
+        problem: None,
+        rows: Some((list, None)),
+    })
+}
+
+fn draw_both(index: u32, only_wins: bool) -> Option<Node> {
+    let card = column(Space::Sm, Align::Stretch)?;
+    card.insert(&muted("When a message fits both")?, None);
+    let entries = Select {
         entries: [(NOT_WINS, "Leave it out"), (ONLY_WINS, "Ping me")]
             .map(|(value, label)| SelectEntry {
                 value: value.to_owned(),
@@ -251,11 +395,12 @@ fn draw_both(card: &Node, index: u32, only_wins: bool) -> Option<()> {
             .to_vec(),
         selected: Some(if only_wins { ONLY_WINS } else { NOT_WINS }.to_owned()),
     };
-    card.insert(
-        &Node::create_select(tag(index, Part::Both).into(), &select).ok()?,
-        None,
-    );
-    Some(())
+    let tag = tag(index, Part::Both).into();
+    let picks = Node::create_segmented(tag, &entries)
+        .or_else(|_| Node::create_select(tag, &entries))
+        .ok()?;
+    card.insert(&picks, None);
+    Some(card)
 }
 
 async fn learn_names() {
@@ -291,26 +436,118 @@ fn pair(row: Vec<Field>) -> Option<(u64, String)> {
 
 async fn redraw() {
     learn_names().await;
+    let drawn = EDITOR.with_borrow_mut(|editor| draw(editor.as_mut()?));
+    if drawn.is_some() {
+        offer("");
+    }
+}
+
+fn draw(editor: &mut Editor) -> Option<()> {
+    let keyword = |index: u32| editor.keywords.get(usize::try_from(index).ok()?);
+    let drawing = match editor.view {
+        View::List => draw_list(&editor.keywords)?,
+        View::One(index) => draw_one(index, keyword(index)?)?,
+        View::Add(index, part) => draw_add(keyword(index)?, part)?,
+    };
+    let back = match &drawing.back {
+        Some(label) => {
+            let line = button(label, None, ButtonStyle::Pill, Hook::Back)?;
+            Some(hint(line, &["back"]))
+        }
+        None => None,
+    };
+    for old in editor.drawn.drain(..) {
+        editor.root.remove(&old);
+    }
+    for old in editor.ends.drain(..) {
+        editor.footer.remove(&old);
+    }
+    editor.drawn.extend(back);
+    editor.drawn.push(drawing.area);
+    editor.ends = drawing.ends;
+    for new in &editor.drawn {
+        editor.root.insert(new, None);
+    }
+    for new in &editor.ends {
+        editor.footer.insert(new, None);
+    }
+    let _ = mount(&format!("title:{}", drawing.title), &editor.root);
+    editor.problem = drawing.problem;
+    editor.rows = drawing.rows;
+    Some(())
+}
+
+async fn show(view: View) {
+    let shown = EDITOR.with_borrow_mut(|editor| {
+        editor
+            .as_mut()
+            .map(|editor| {
+                editor.view = view;
+                if view == View::List {
+                    editor.keywords.retain(|keyword| !blank(keyword));
+                }
+            })
+            .is_some()
+    });
+    if shown {
+        redraw().await;
+    }
+}
+
+async fn back() {
+    save_typed();
+    let view = EDITOR.with_borrow(|editor| editor.as_ref().map(|editor| editor.view));
+    show(match view {
+        Some(View::Add(index, _)) => View::One(index),
+        _ => View::List,
+    })
+    .await;
+}
+
+fn pasted_id(typed: &str) -> Option<u64> {
+    let typed = typed.trim();
+    (typed.len() >= SHORTEST_ID)
+        .then(|| typed.parse().ok())
+        .flatten()
+}
+
+fn offer(typed: &str) {
+    let typed = typed.trim();
     EDITOR.with_borrow_mut(|editor| {
-        let Some(editor) = editor else {
-            return;
-        };
-        let Some(list) = column(Space::Lg, Align::Stretch) else {
-            return;
-        };
-        let mut problems = Vec::new();
-        for (index, keyword) in (0..).zip(&editor.keywords) {
-            let Some((card, problem)) = draw(index, keyword) else {
-                return;
-            };
-            list.insert(&card, None);
-            problems.push(problem);
+        let editor = editor.as_mut()?;
+        let (rows, old) = editor.rows.as_mut()?;
+        let wanted = typed.to_lowercase();
+        let offers = pasted_id(typed)
+            .map(|id| (id, format!("ID {id}")))
+            .into_iter()
+            .chain(
+                editor
+                    .known
+                    .iter()
+                    .filter(|(_, name)| name.to_lowercase().contains(&wanted))
+                    .cloned(),
+            )
+            .collect::<Vec<_>>();
+        let list = column(Space::None, Align::Stretch)?;
+        if offers.is_empty() {
+            let line = hint(row(Space::None, false)?, &["row"]);
+            line.insert(
+                &muted("No server with that name. Copy the ID of a channel or person with Developer Mode on")?,
+                None,
+            );
+            list.insert(&line, None);
         }
-        editor.list.insert(&list, None);
-        if let Some(old) = editor.drawn.replace(list) {
-            editor.list.remove(&old);
+        for (at, (_, name)) in (0..).zip(&offers) {
+            let line = create(Hook::Place(at), &parts::row(Space::Sm, false))?;
+            line.insert(&text(name, TextStyle::Body, None, &["row"])?, None);
+            list.insert(&hint(line, &["press", "row"]), None);
         }
-        editor.problems = problems;
+        rows.insert(&list, None);
+        if let Some(old) = old.replace(list) {
+            rows.remove(&old);
+        }
+        editor.offered = offers.into_iter().map(|(id, _)| id).collect();
+        Some(())
     });
 }
 
@@ -356,7 +593,7 @@ fn save(keywords: &[Keyword]) -> bool {
     let kept = keywords::store(
         keywords
             .iter()
-            .filter(|keyword| **keyword != Keyword::default())
+            .filter(|keyword| !blank(keyword))
             .cloned()
             .collect(),
     );
@@ -370,7 +607,7 @@ fn explain(index: u32) {
     EDITOR.with_borrow(|editor| {
         let Some((keyword, node)) = editor.as_ref().and_then(|editor| {
             let index = usize::try_from(index).ok()?;
-            Some((editor.keywords.get(index)?, editor.problems.get(index)?))
+            Some((editor.keywords.get(index)?, editor.problem.as_ref()?))
         }) else {
             return;
         };
@@ -379,6 +616,7 @@ fn explain(index: u32) {
 }
 
 async fn pick(index: u32, part: Part) {
+    save_typed();
     let open = current_place();
     let servers = sql(SERVERS.to_owned(), Vec::new())
         .await
@@ -386,58 +624,70 @@ async fn pick(index: u32, part: Part) {
         .into_iter()
         .filter_map(pair)
         .take(MOST_SERVERS);
-    let options = [
+    let known = [
         (open.channel, "The open channel or chat"),
         (open.guild, "The open server"),
     ]
     .into_iter()
     .filter_map(|(id, label)| Some((id?, label.to_owned())))
     .chain(servers)
-    .collect::<Vec<_>>();
-    let rows = options
-        .iter()
-        .map(|(_, label)| Choice {
-            label: label.clone(),
-            icon: None,
-            danger: false,
-        })
-        .collect();
-    let picked = choose(Some("Pick a place".to_owned()), None, rows).await;
-    if let Some(&(id, _)) = picked
-        .and_then(|at| usize::try_from(at).ok())
-        .and_then(|at| options.get(at))
-    {
-        add(index, part, id).await;
-    }
+    .collect();
+    EDITOR.with_borrow_mut(|editor| {
+        if let Some(editor) = editor {
+            editor.known = known;
+        }
+    });
+    show(View::Add(index, part)).await;
 }
 
-async fn add(index: u32, part: Part, id: u64) {
+async fn add(id: u64) {
+    let view = EDITOR.with_borrow(|editor| editor.as_ref().map(|editor| editor.view));
+    let Some(View::Add(index, part)) = view else {
+        return;
+    };
+    let mut full = false;
     change(index, |keyword| {
-        let list = match part {
-            Part::OnlyTyped | Part::OnlyPicked => &mut keyword.only,
-            _ => &mut keyword.not,
+        let list = if part == Part::AddOnly {
+            &mut keyword.only
+        } else {
+            &mut keyword.not
         };
-        if !list.contains(&id) && list.len() < PLACES {
+        if list.contains(&id) {
+            return;
+        }
+        full = list.len() >= PLACES;
+        if !full {
             list.push(id);
         }
     });
-    redraw().await;
+    if full {
+        toast("That is as many places as fit");
+    }
+    show(View::One(index)).await;
+}
+
+fn offered(at: u32) -> Option<u64> {
+    EDITOR.with_borrow(|editor| {
+        editor
+            .as_ref()?
+            .offered
+            .get(usize::try_from(at).ok()?)
+            .copied()
+    })
 }
 
 async fn add_keyword() {
-    let full = EDITOR.with_borrow_mut(|editor| {
-        editor.as_mut().is_some_and(|editor| {
-            let full = editor.keywords.len() >= MOST_KEYWORDS;
-            if !full {
-                editor.keywords.push(Keyword::default());
-            }
-            full
-        })
+    let added = EDITOR.with_borrow_mut(|editor| {
+        let editor = editor.as_mut()?;
+        if editor.keywords.len() >= MOST_KEYWORDS {
+            return None;
+        }
+        editor.keywords.push(fresh());
+        u32::try_from(editor.keywords.len() - 1).ok()
     });
-    if full {
-        toast("That is as many keywords as fit");
-    } else {
-        redraw().await;
+    match added {
+        Some(index) => show(View::One(index)).await,
+        None => toast("That is as many keywords as fit"),
     }
 }
 
@@ -450,16 +700,28 @@ async fn delete_keyword(index: u32) {
     });
     if let Some(left) = left {
         save(&left);
-        redraw().await;
+        show(View::List).await;
     }
 }
 
 pub async fn event(tag: Hook, event: UiEvent) {
     let Hook::Keyword(index, part) = tag else {
-        if matches!(event, UiEvent::Dismissed) {
-            close();
-        } else if tag == Hook::AddKeyword && matches!(event, UiEvent::Press) {
-            add_keyword().await;
+        match (tag, event) {
+            (Hook::Editor, UiEvent::Dismissed) => close(),
+            (Hook::AddKeyword, UiEvent::Press) => add_keyword().await,
+            (Hook::Back, UiEvent::Press) => back().await,
+            (Hook::PlaceSearch, UiEvent::Input(typed)) => offer(&typed),
+            (Hook::PlaceSearch, UiEvent::Submit(typed)) => {
+                if let Some(id) = pasted_id(&typed) {
+                    add(id).await;
+                }
+            }
+            (Hook::Place(at), UiEvent::Press) => {
+                if let Some(id) = offered(at) {
+                    add(id).await;
+                }
+            }
+            _ => {}
         }
         return;
     };
@@ -470,26 +732,20 @@ pub async fn event(tag: Hook, event: UiEvent) {
             explain(index);
         }
         (Part::Case, UiEvent::Toggled(on)) => {
-            change(index, |keyword| keyword.ignore_case = on);
+            change(index, |keyword| keyword.ignore_case = !on);
         }
         (Part::Whole, UiEvent::Toggled(on)) => {
             change(index, |keyword| keyword.whole_words = on);
         }
         (Part::Bots, UiEvent::Toggled(on)) => {
-            change(index, |keyword| keyword.ignore_bots = on);
+            change(index, |keyword| keyword.ignore_bots = !on);
         }
         (Part::Both, UiEvent::Input(value)) => {
             change(index, |keyword| keyword.only_wins = value == ONLY_WINS);
         }
         (Part::Delete, UiEvent::Press) => delete_keyword(index).await,
-        (Part::OnlyTyped | Part::NotTyped, UiEvent::Submit(typed)) => {
-            if let Ok(id) = typed.trim().parse() {
-                add(index, part, id).await;
-            } else if !typed.trim().is_empty() {
-                toast("An ID has only digits. Turn on Developer Mode to copy one");
-            }
-        }
-        (Part::OnlyPicked | Part::NotPicked, UiEvent::Press) => pick(index, part).await,
+        (Part::Open, UiEvent::Press) => show(View::One(index)).await,
+        (Part::AddOnly | Part::AddNot, UiEvent::Press) => pick(index, part).await,
         (Part::Only(at) | Part::Not(at), UiEvent::Press) => {
             change(index, |keyword| {
                 let list = if matches!(part, Part::Only(_)) {

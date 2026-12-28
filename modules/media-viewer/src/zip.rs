@@ -26,7 +26,7 @@ const PAGE: usize = 100;
 const TOO_LARGE: &str = "This zip is larger than 50 MB";
 const NOT_DOWNLOADED: &str = "This zip could not be downloaded";
 const LOADING: &str = "Loading ZIP preview...";
-const NOT_OPENED: &str = "This file could not be opened";
+const NOT_OPENED: &str = "Couldn't open the file";
 const OWN_PICTURE: &str = "plumecord:picture";
 const OWN_SAVE: &str = "plumecord:save/";
 const KEPT: u16 = 201;
@@ -219,7 +219,7 @@ pub async fn event(tag: Hook, event: &Event) {
         (Hook::ZipCopy, Event::Press) => OPENED.with_borrow(|opened| {
             if let Some(opened) = opened {
                 copy(&String::from_utf8_lossy(&opened.bytes));
-                toast("File contents copied to clipboard!");
+                toast("Copied");
             }
         }),
         (Hook::ZipSave, Event::Press) => save().await,
@@ -278,7 +278,7 @@ async fn save() {
     if let Some((url, bytes)) = file
         && post(url, bytes, ASKING).await.is_none()
     {
-        toast("This file could not be saved");
+        toast("Couldn't save the file");
     }
 }
 

@@ -94,33 +94,25 @@ enum Hook {
     Unignore,
     OpenLog,
     LogMenu,
-    Sort,
-    ClearVisible,
+    Options,
     Window,
     Tabs,
     Search,
     More,
-    ClearLog,
     Ghost,
     Pick(Tab),
     DeletedAt,
     Bind,
     BringBack,
     LookAgain,
-    CopyText(u32),
     MoreOf(u32),
-    Forget(u32),
     Jump(u32),
-    Profile(u32),
-    Version(u32),
-    SaveFile,
-    ReadFile,
     DiffsOff,
     DiffsOn,
     ShowDiff,
 }
 
-const FIXED: [Hook; 52] = [
+const FIXED: [Hook; 48] = [
     Hook::History,
     Hook::Deleted,
     Hook::Create,
@@ -152,13 +144,11 @@ const FIXED: [Hook; 52] = [
     Hook::Unignore,
     Hook::OpenLog,
     Hook::LogMenu,
-    Hook::Sort,
-    Hook::ClearVisible,
+    Hook::Options,
     Hook::Window,
     Hook::Tabs,
     Hook::Search,
     Hook::More,
-    Hook::ClearLog,
     Hook::Ghost,
     Hook::Pick(Tab::All),
     Hook::Pick(Tab::Deleted),
@@ -168,16 +158,13 @@ const FIXED: [Hook; 52] = [
     Hook::Bind,
     Hook::BringBack,
     Hook::LookAgain,
-    Hook::SaveFile,
-    Hook::ReadFile,
     Hook::DiffsOff,
     Hook::DiffsOn,
     Hook::ShowDiff,
 ];
 
-const VERSION_TAGS: u32 = 1 << 15;
 const ROW_TAGS: u32 = 1 << 16;
-const ROW_BUTTONS: u32 = 5;
+const ROW_BUTTONS: u32 = 2;
 
 impl From<Hook> for u32 {
     fn from(hook: Hook) -> Self {
@@ -187,12 +174,8 @@ impl From<Hook> for u32 {
                 .saturating_add(button)
         };
         match hook {
-            Hook::CopyText(index) => row(index, 0),
-            Hook::MoreOf(index) => row(index, 1),
-            Hook::Forget(index) => row(index, 2),
-            Hook::Jump(index) => row(index, 3),
-            Hook::Profile(index) => row(index, 4),
-            Hook::Version(index) => VERSION_TAGS.saturating_add(index).min(ROW_TAGS - 1),
+            Hook::MoreOf(index) => row(index, 0),
+            Hook::Jump(index) => row(index, 1),
             fixed => (0..)
                 .zip(FIXED)
                 .find_map(|(tag, known)| (known == fixed).then_some(tag))
@@ -208,15 +191,9 @@ impl TryFrom<u32> for Hook {
         if let Some(row) = tag.checked_sub(ROW_TAGS) {
             let index = row / ROW_BUTTONS;
             return Ok(match row % ROW_BUTTONS {
-                0 => Self::CopyText(index),
-                1 => Self::MoreOf(index),
-                2 => Self::Forget(index),
-                3 => Self::Jump(index),
-                _ => Self::Profile(index),
+                0 => Self::MoreOf(index),
+                _ => Self::Jump(index),
             });
-        }
-        if let Some(index) = tag.checked_sub(VERSION_TAGS) {
-            return Ok(Self::Version(index));
         }
         usize::try_from(tag)
             .ok()
@@ -476,7 +453,7 @@ module! {
 
         async fn ui_event(tag: Hook, event: UiEvent, _place: Place) {
             match tag {
-                Hook::Versions | Hook::Version(_) | Hook::ShowDiff => {
+                Hook::Versions | Hook::ShowDiff => {
                     versions::event(tag, &event);
                 }
                 _ => window::event(tag, event).await,

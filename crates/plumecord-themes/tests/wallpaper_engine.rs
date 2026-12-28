@@ -2,8 +2,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use plumecord_themes::store::{Dirs, image_path, keep_image};
+use plumecord_themes::video::VideoError;
 use plumecord_themes::wallpaper::{ImageError, moves};
-use plumecord_themes::wallpaper_engine::{APP, Offer, folders, item, scan};
+use plumecord_themes::wallpaper_engine::{APP, Offer, check, folders, item, scan};
 
 const FIXTURES: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -117,7 +118,9 @@ fn a_scene_offers_the_picture_at_its_bottom() {
         &whole[..0],
     ] {
         fs::write(dir.join("scene.pkg"), broken).unwrap();
-        assert_eq!(item(7, &dir, project), None);
+        let found = item(7, &dir, project).unwrap();
+        assert_eq!((found.offer, found.size), (Offer::Live, None));
+        assert_eq!(found.bytes(), Err(ImageError::Missing));
     }
     let dirs = Dirs {
         home: temp.path().join("home"),
@@ -126,6 +129,21 @@ fn a_scene_offers_the_picture_at_its_bottom() {
     fs::write(dir.join("scene.pkg"), whole).unwrap();
     let small = item(7, &dir, project).unwrap().glance(&dirs, &[]).unwrap();
     assert!(small.path.starts_with(dirs.cache()) && small.strip.is_none());
+}
+
+#[test]
+fn an_item_that_became_a_program_is_not_opened() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("431960/7/project.json");
+    fs::create_dir_all(project.parent().unwrap()).unwrap();
+    for (kind, opens) in [
+        ("scene", Ok(())),
+        ("Web", Ok(())),
+        ("application", Err(VideoError::Program)),
+    ] {
+        fs::write(&project, format!("{{\"type\":\"{kind}\"}}")).unwrap();
+        assert_eq!(check(&project), opens, "{kind}");
+    }
 }
 
 #[test]
@@ -168,6 +186,8 @@ fn scan_lists_items_read_only_and_copies_through_intake() {
     assert_eq!(
         listed,
         vec![
+            (201, Offer::Live),
+            (101, Offer::Live),
             (100, Offer::Preview),
             (202, Offer::Preview),
             (200, Offer::Image),
@@ -179,14 +199,14 @@ fn scan_lists_items_read_only_and_copies_through_intake() {
         themes: temp.path().join("themes"),
     };
     fs::create_dir_all(&dirs.home).unwrap();
-    let bytes = items[0].bytes().unwrap();
+    let bytes = items[2].bytes().unwrap();
     assert!(moves(&bytes));
     let sha = keep_image(&bytes, &dirs).unwrap();
     let kept = image_path(&sha, &dirs).unwrap();
     assert!(kept.starts_with(&dirs.home));
     assert_eq!(kept.extension().unwrap(), "gif");
-    assert_eq!(items[1].bytes(), Err(ImageError::Missing));
     assert_eq!(items[3].bytes(), Err(ImageError::Missing));
+    assert_eq!(items[5].bytes(), Err(ImageError::Missing));
     assert_eq!(fs::read(one.join("100/preview.gif")).unwrap(), moving);
 }
 

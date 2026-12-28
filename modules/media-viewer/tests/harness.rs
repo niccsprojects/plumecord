@@ -138,7 +138,7 @@ scenario!(picture_opens_and_is_saved, |app| {
     unfolded(app, &pack(&files));
     follow(app, "a/");
     follow(app, "fake.png");
-    assert_eq!(app.toasts(), ["This file could not be opened"]);
+    assert_eq!(app.toasts(), ["Couldn't open the file"]);
 
     follow(app, "cat.png");
     let page = app.page();
@@ -172,7 +172,7 @@ scenario!(file_larger_than_it_says_does_not_open, |app| {
     };
     unfolded(app, &pack(&[bomb]));
     follow(app, "hello.md");
-    assert_eq!(app.toasts(), ["This file could not be opened"]);
+    assert_eq!(app.toasts(), ["Couldn't open the file"]);
     assert!(app.running());
 });
 

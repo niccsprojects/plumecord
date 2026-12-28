@@ -14,6 +14,7 @@ pub const CONF_KEY: &str = "hold_discord_updates";
 pub const STATE: &str = "hold.json";
 pub const SUPPORT_CHECK_ARG: &str = "--support-check";
 const LOG_TAIL: u64 = 256 << 10;
+const STARTED_MARK: &str = "\"updater: selected\"";
 const EXPIRY_MARKS: [&str; 2] = ["Build expired", "desktop_access_gate_blocked"];
 
 #[must_use]
@@ -54,6 +55,7 @@ pub enum Verdict {
     Off,
     Holding,
     Supported,
+    Open,
     Expired,
     MovedOff,
 }
@@ -75,12 +77,80 @@ pub struct Inputs<'a> {
     pub supported: &'a [Version],
     pub latest: Option<&'a Latest>,
     pub moved_off: Option<&'a Version>,
+    pub door: Option<&'a Door>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
     pub start: Version,
     pub verdict: Verdict,
+    pub door: Option<Door>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Door {
+    pub engine: String,
+    pub seen: Version,
+    pub open: bool,
+    pub fits: Option<Version>,
+    pub unfit: Option<Version>,
+    #[serde(default)]
+    pub expired: bool,
+}
+
+impl Door {
+    #[must_use]
+    pub fn at_start(
+        saved: Option<&HoldState>,
+        engine: &str,
+        next: &Version,
+        expired: bool,
+    ) -> Self {
+        let new = |open, fits: Option<Version>| Self {
+            engine: engine.to_owned(),
+            seen: next.clone(),
+            open: open || expired,
+            fits: fits.filter(|_| !expired),
+            unfit: None,
+            expired,
+        };
+        let Some(saved) = saved else {
+            return new(false, None);
+        };
+        let Some(door) = &saved.door else {
+            let fits = saved.held.then(|| saved.running.clone());
+            return new(*next <= saved.running, fits);
+        };
+        if !engine.is_empty() && door.engine != engine {
+            let moved = *next > saved.running && door.unfit.as_ref() != Some(next);
+            return new(!moved, door.fits.clone());
+        }
+        let moved = door.open && *next > door.seen;
+        Self {
+            seen: if moved || expired { next } else { &door.seen }.clone(),
+            open: expired || door.open && !moved,
+            expired,
+            fits: door.fits.clone().filter(|_| !expired),
+            ..door.clone()
+        }
+    }
+
+    pub fn works(&mut self, build: &Version) {
+        self.fits = (!self.expired).then(|| build.clone());
+    }
+
+    pub fn refuse(&mut self, build: &Version) {
+        if self.fits.as_ref() == Some(build) {
+            self.fits = None;
+        }
+    }
+
+    #[must_use]
+    pub fn older(&self, next: &Version, installed: &[Version]) -> Option<&Version> {
+        self.fits.as_ref().filter(|fits| {
+            self.unfit.as_ref() == Some(next) && *fits < next && installed.contains(fits)
+        })
+    }
 }
 
 fn backstop<'a>(next: &'a Version, installed: &'a [Version], supported: &[Version]) -> &'a Version {
@@ -118,7 +188,10 @@ pub fn moved_off(
 
 #[must_use]
 pub fn plan(inputs: &Inputs<'_>) -> Plan {
-    let held = backstop(inputs.next, inputs.installed, inputs.supported);
+    let held = inputs
+        .door
+        .and_then(|door| door.older(inputs.next, inputs.installed))
+        .unwrap_or_else(|| backstop(inputs.next, inputs.installed, inputs.supported));
     let newer = inputs.latest.filter(|latest| latest.version > *held);
     let verdict = if inputs
         .moved_off
@@ -127,6 +200,12 @@ pub fn plan(inputs: &Inputs<'_>) -> Plan {
         Verdict::MovedOff
     } else if !inputs.enabled {
         Verdict::Off
+    } else if let Some(door) = inputs.door {
+        if door.open {
+            Verdict::Open
+        } else {
+            Verdict::Holding
+        }
     } else if newer.is_some_and(|latest| inputs.supported.contains(&latest.version)) {
         Verdict::Supported
     } else if inputs.expired && (newer.is_some() || inputs.latest.is_none()) {
@@ -135,8 +214,14 @@ pub fn plan(inputs: &Inputs<'_>) -> Plan {
         Verdict::Holding
     };
     Plan {
-        start: if verdict.holds() { held } else { inputs.next }.clone(),
+        start: if verdict.holds() || verdict == Verdict::Open {
+            held
+        } else {
+            inputs.next
+        }
+        .clone(),
         verdict,
+        door: inputs.door.cloned(),
     }
 }
 
@@ -172,6 +257,8 @@ pub struct HoldState {
     pub told: Option<Told>,
     #[serde(default = "listed")]
     pub listed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub door: Option<Door>,
 }
 
 const fn listed() -> bool {
@@ -220,19 +307,45 @@ impl HoldState {
 
 #[must_use]
 pub fn build_expired(channel_root: &Path) -> bool {
+    log_tail(channel_root).is_some_and(|text| marks_expiry(&text))
+}
+
+#[must_use]
+pub fn this_build_expired(channel_root: &Path, build: &Version, ran: bool) -> bool {
+    log_tail(channel_root).is_some_and(|text| expired_in(&text, build, ran))
+}
+
+#[must_use]
+pub fn expired_in(log: &str, build: &Version, ran: bool) -> bool {
+    let mut its = ran;
+    log.lines().any(|line| {
+        if line.contains(STARTED_MARK)
+            && let Some(started) = version_in(line)
+        {
+            its = started == *build;
+        }
+        its && marks_expiry(line)
+    })
+}
+
+fn version_in(line: &str) -> Option<Version> {
+    let (_, rest) = line.split_once("\"version\":\"")?;
+    Version::parse(rest.split_once('"')?.0).ok()
+}
+
+fn marks_expiry(text: &str) -> bool {
+    EXPIRY_MARKS.iter().any(|mark| text.contains(mark))
+}
+
+fn log_tail(channel_root: &Path) -> Option<String> {
     let log = crate::data_dir(channel_root)
         .join("logs")
         .join("discord-desktop.log");
-    let Ok(mut file) = std::fs::File::open(log) else {
-        return false;
-    };
+    let mut file = std::fs::File::open(log).ok()?;
     let len = file.metadata().map_or(0, |meta| meta.len());
     let mut tail = Vec::new();
-    let read = file
-        .seek(SeekFrom::Start(len.saturating_sub(LOG_TAIL)))
-        .and_then(|_| file.take(LOG_TAIL).read_to_end(&mut tail));
-    read.is_ok() && {
-        let text = String::from_utf8_lossy(&tail);
-        EXPIRY_MARKS.iter().any(|mark| text.contains(mark))
-    }
+    file.seek(SeekFrom::Start(len.saturating_sub(LOG_TAIL)))
+        .and_then(|_| file.take(LOG_TAIL).read_to_end(&mut tail))
+        .ok()?;
+    Some(String::from_utf8_lossy(&tail).into_owned())
 }

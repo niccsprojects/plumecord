@@ -157,7 +157,8 @@ pub fn any_blocker(local_app_data: &Path) -> Option<Blocker> {
         .find_map(|(_, root, _)| blocker(&local_app_data.join(root)))
 }
 
-pub(crate) fn newest_app(channel_root: &Path) -> Option<PathBuf> {
+#[must_use]
+pub fn newest_app(channel_root: &Path) -> Option<PathBuf> {
     std::fs::read_dir(channel_root)
         .ok()?
         .flatten()

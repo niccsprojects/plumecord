@@ -1,5 +1,5 @@
 use plumecord_discovery::DiscordChannel;
-use plumecord_discovery::hold::{Inputs, Latest, Plan, Verdict, plan};
+use plumecord_discovery::hold::{Door, HoldState, Inputs, Latest, Plan, Verdict, expired_in, plan};
 use semver::Version;
 
 const NOW: u64 = 1_800_000_000;
@@ -50,6 +50,7 @@ impl Case {
             supported: &self.supported,
             latest: self.latest.as_ref(),
             moved_off: self.moved_off.as_ref(),
+            door: None,
         })
     }
 }
@@ -112,4 +113,113 @@ fn starts_the_newest_supported_build_that_is_still_installed() {
         ..Case::new()
     };
     assert_eq!(supported.plan().start, v(101_700));
+}
+
+#[derive(Default)]
+struct Canary {
+    saved: Option<HoldState>,
+}
+
+impl Canary {
+    fn start(
+        &mut self,
+        plumecord: &str,
+        installed: &[u64],
+        works: &[u64],
+        expired: bool,
+    ) -> (u64, bool) {
+        let installed: Vec<Version> = installed.iter().map(|build| v(*build)).collect();
+        let next = installed.iter().max().unwrap();
+        let works = |build: &Version| works.contains(&build.patch);
+        let planned = plan(&Inputs {
+            channel: DiscordChannel::Canary,
+            enabled: true,
+            expired,
+            next,
+            installed: &installed,
+            supported: &[],
+            latest: None,
+            moved_off: None,
+            door: Some(&Door::at_start(
+                self.saved.as_ref(),
+                plumecord,
+                next,
+                expired,
+            )),
+        });
+        let mut door = planned.door.unwrap();
+        let mut running = planned.start;
+        if !works(&running) {
+            door.unfit = Some(running.clone());
+            door.refuse(&running);
+            if let Some(older) = door.older(&running, &installed) {
+                if works(older) {
+                    running = older.clone();
+                } else {
+                    let older = older.clone();
+                    door.refuse(&older);
+                }
+            }
+        }
+        if works(&running) {
+            door.works(&running);
+        }
+        let held = planned.verdict.holds() && works(&running);
+        let started = (running.patch, held);
+        self.saved = Some(HoldState {
+            channel: "canary".to_owned(),
+            running,
+            verdict: planned.verdict,
+            held,
+            latest: None,
+            moved_off: None,
+            told: None,
+            listed: false,
+            door: Some(door),
+        });
+        started
+    }
+}
+
+#[test]
+fn canary_moves_on_once_with_each_plumecord_update_and_never_gets_stuck() {
+    let mut pc = Canary::default();
+    assert_eq!(pc.start("1", &[10], &[10], false), (10, true));
+    assert_eq!(pc.start("2", &[10], &[10, 12], false), (10, false));
+    assert_eq!(pc.start("2", &[10], &[10, 12], false), (10, false));
+    assert_eq!(pc.start("2", &[10, 12], &[10, 12], false), (12, true));
+    assert_eq!(pc.start("2", &[12], &[10, 12], false), (12, true));
+
+    assert_eq!(pc.start("3", &[12], &[12], false), (12, false));
+    for _ in 0..2 {
+        assert_eq!(pc.start("3", &[12, 15], &[12], false), (12, true));
+    }
+    assert_eq!(pc.start("4", &[12, 15], &[12, 18], false), (12, false));
+    assert_eq!(pc.start("4", &[12, 18], &[12, 18], false), (18, true));
+
+    assert_eq!(pc.start("4", &[18], &[18], true), (18, false));
+    assert_eq!(pc.start("4", &[18, 30], &[18], false), (30, false));
+    assert_eq!(pc.start("4", &[30, 31], &[18, 31], false), (31, true));
+
+    assert_eq!(pc.start("4", &[31, 40], &[31], false), (31, true));
+    for _ in 0..3 {
+        assert_eq!(pc.start("5", &[31, 40], &[], false), (40, false));
+    }
+    assert_eq!(pc.start("5", &[40, 41], &[41], false), (41, true));
+    assert_eq!(pc.start("6", &[41, 50], &[41, 50], false), (50, true));
+
+    let log = |build: u64, more: &str| {
+        format!(r#"{{"message":"updater: selected","fields":{{"version":"2.0.{build}"}}}}{more}"#)
+    };
+    let old = format!("{}\n{}\n", log(50, "\nBuild expired"), log(51, ""));
+    assert!(
+        !expired_in(&old, &v(51), true),
+        "the mark is from the one before"
+    );
+    assert!(expired_in(&format!("{old}Build expired"), &v(51), true));
+    let written_differently = old.replace("version", "build");
+    assert!(expired_in(&written_differently, &v(51), true));
+    assert!(
+        expired_in("Build expired", &v(51), true) && !expired_in("Build expired", &v(51), false)
+    );
 }

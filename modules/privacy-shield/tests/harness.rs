@@ -267,9 +267,9 @@ scenario!(log_never_holds_message_text, |app| {
     let texts = show_blocked(app);
 
     assert!(
-        texts
-            .iter()
-            .any(|text| text.ends_with("  Tracker in a link you sent  x.com: utm_source")),
+        texts.windows(2).any(|two| {
+            two[0] == "x.com: utm_source" && two[1].starts_with("Tracker in a link you sent, ")
+        }),
         "{texts:?}"
     );
     assert!(

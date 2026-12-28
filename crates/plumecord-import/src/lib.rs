@@ -17,8 +17,8 @@ pub use configs::{
 };
 pub use convert::{Chosen, SettingKind, Skip, Specs, convert};
 pub use file::{
-    FileError, LISTS, LeftOut, List, Loading, MAX_FILE, NOTICED, Saved, Themes, load, loaded,
-    log_may_shrink, save,
+    ASKED, FileError, LEFT, LISTS, LOST, LeftOut, List, Loading, MAX_FILE, MISSING, NOTICED, OFF,
+    ON, Saved, TEXTS, THEMED, Themes, load, loaded, log_may_shrink, save,
 };
 pub use locate::{Install, Kind, Roots, find};
 pub use plan::{Change, Pending, Plan, Section, Target, bundled_off, plan, render};

@@ -41,7 +41,7 @@ pub struct PhoenixInstall {
     pub exe: PathBuf,
 }
 
-const CHANNELS: [(DiscordChannel, &str, &str); 3] = [
+pub const CHANNELS: [(DiscordChannel, &str, &str); 3] = [
     (DiscordChannel::Stable, "Discord", "Discord.exe"),
     (DiscordChannel::Ptb, "DiscordPTB", "DiscordPTB.exe"),
     (DiscordChannel::Canary, "DiscordCanary", "DiscordCanary.exe"),
@@ -313,7 +313,8 @@ fn string_value<'a>(text: &'a str, wanted: &str) -> Option<&'a str> {
     })
 }
 
-pub(crate) fn is_phoenix_distribution(root: &Path) -> bool {
+#[must_use]
+pub fn is_phoenix_distribution(root: &Path) -> bool {
     let text = std::fs::read_to_string(root.join("launcher_settings.toml")).unwrap_or_default();
     string_value(&text, "distribution")
         .map_or_else(|| started_phoenix(root), |chosen| chosen == "phoenix")

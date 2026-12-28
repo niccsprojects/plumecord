@@ -468,7 +468,7 @@ pub async fn confirm(title: &str, text: String) -> bool {
 
 pub async fn confirm_clear() {
     let text = "Deletes every message and edit kept for this account, saved ones included";
-    if confirm("Clear the whole message log?", text.to_owned()).await {
+    if confirm("Clear the message log", text.to_owned()).await {
         clear_saved().await;
     }
 }

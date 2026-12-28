@@ -121,7 +121,7 @@ fn show(title: String, subtitle: Option<String>, entries: Vec<Entry>) {
                 Level::Warn,
                 &format!("people: the list is not shown ({err})"),
             );
-            toast("The list could not be opened");
+            toast("Couldn't open the list");
         }
     }
 }
@@ -136,14 +136,15 @@ fn open(title: String, subtitle: Option<String>, entries: Vec<Entry>) -> Result<
             columns: 1,
         }),
     )?;
-    let list = column(Space::Sm, Align::Stretch)?;
+    let list = column(Space::None, Align::Stretch)?;
+    let scroll = hint(scroll, &["row"]);
     scroll.insert(&list, None);
     root.insert(&scroll, None);
     let dialog = open_dialog(
         &Dialog {
             title,
             subtitle,
-            size: DialogSize::Medium,
+            size: DialogSize::Small,
         },
         &root,
         None,
@@ -194,9 +195,9 @@ fn line(entry: &Entry, press: u32) -> Result<Node, String> {
             height: AVATAR,
         }),
     )?;
-    let words = column(Space::None, Align::Start)?;
+    let words = column(Space::Xs, Align::Start)?;
     words.insert(
-        &hint(text(&entry.title, TextStyle::Body, None)?, &["bold"]),
+        &hint(text(&entry.title, TextStyle::Body, None)?, &["row"]),
         None,
     );
     words.insert(
@@ -206,7 +207,7 @@ fn line(entry: &Entry, press: u32) -> Result<Node, String> {
     let line = make(press, &parts::row(Space::Md, false))?;
     line.insert(&hint(picture, &["round"]), None);
     line.insert(&words, None);
-    Ok(hint(line, &["press"]))
+    Ok(hint(line, &["press", "row"]))
 }
 
 pub fn close() {
@@ -239,7 +240,7 @@ pub fn event(tag: u32, event: &Event) -> bool {
             Level::Warn,
             &format!("people: Discord did not open it ({})", err.name()),
         );
-        toast("Discord could not open it");
+        toast("Discord didn't open it");
     }
     true
 }

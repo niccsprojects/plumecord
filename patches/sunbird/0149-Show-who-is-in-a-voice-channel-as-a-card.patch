@@ -1,0 +1,1271 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 00:00:00 +0100
+Subject: [PATCH 149/167] Show who is in a voice channel as a card
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ .../tests/plugins/voice_indicator.rs          |  22 +
+ crates/runtime-desktop/src/accessories.rs     |  30 +-
+ crates/runtime-desktop/src/lib.rs             |   2 +
+ crates/runtime-desktop/src/message_rows.rs    |  14 +-
+ crates/runtime-desktop/src/owner_crown.rs     |   5 +
+ crates/runtime-desktop/src/role_colors/mod.rs |   5 +
+ crates/runtime-desktop/src/tip_card.rs        | 517 ++++++++++++++++++
+ crates/runtime-desktop/src/voice_card.rs      |   9 +-
+ crates/runtime/src/platform.rs                |   1 +
+ crates/runtime/src/voice.rs                   |  40 +-
+ plugins/voice-indicator/src/lib.rs            | 225 ++++++--
+ 11 files changed, 812 insertions(+), 58 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/tip_card.rs
+
+diff --git a/crates/plugin-harness/tests/plugins/voice_indicator.rs b/crates/plugin-harness/tests/plugins/voice_indicator.rs
+index c79938a35c138793ae3404be7d8696dca1652615..be8e45f25bd994c609c8ff43a92c8822205c4ccc 100644
+--- a/crates/plugin-harness/tests/plugins/voice_indicator.rs
++++ b/crates/plugin-harness/tests/plugins/voice_indicator.rs
+@@ -1,5 +1,6 @@
+ use phoenix_runtime::{
+    Decoration,
++   Glyph,
+    MenuTarget,
+ };
+ use plugin_harness::{
+@@ -28,6 +29,16 @@ fn beside(app: &App, spot: Decoration, user: u64) -> Vec<String> {
+       .collect()
+ }
+ 
++fn card(app: &App, user: u64) -> serde_json::Value {
++   let drawn = app.decorations(Decoration::MemberName, user);
++   let card = drawn
++      .iter()
++      .flat_map(phoenix_runtime::Rendered::icons)
++      .find_map(|icon| icon.uri.as_deref()?.strip_prefix(Glyph::CARD))
++      .expect("a card for the tooltip");
++   serde_json::from_str(card).expect("the card is JSON")
++}
++
+ fn in_a_message(app: &App) -> &'static str {
+    if matches!(app.host(), Host::Windows | Host::Linux | Host::Macos) {
+       "In Voice Chat"
+@@ -44,6 +55,12 @@ scenario!(marks_someone_while_they_are_in_voice, |app| {
+       channel: Some(500),
+    });
+    assert_eq!(beside(app, Decoration::MemberName, user), [SPEAKER]);
++   if app.host() == Host::Windows {
++      let card = card(app, user);
++      assert_eq!(card["id"], user.to_string());
++      assert_eq!(card["rows"][0]["voice"], user.to_string());
++      assert_eq!(card["rows"][0]["strong"], true);
++   }
+    if in_a_message(app) != SPEAKER {
+       assert_eq!(beside(app, Decoration::ProfileName, user), [SPEAKER]);
+       app.setting("profiles").switch(false);
+@@ -153,6 +170,11 @@ scenario!(a_login_that_lists_no_server_ends_no_voice, |app| {
+ 
+    assert_eq!(beside(app, Decoration::MemberName, in_server), [SPEAKER]);
+    assert_eq!(beside(app, Decoration::MemberName, in_call), [SPEAKER]);
++   if in_a_message(app) != SPEAKER {
++      let unsure = app.decorations(Decoration::MemberName, in_server);
++      assert_eq!(unsure[0].text(), "In Voice Chat");
++      assert_eq!(unsure[0].icons().count(), 1, "nothing says who is in there");
++   }
+ });
+ 
+ fn room(app: &App, everyone: u64, overwrites: &serde_json::Value) {
+diff --git a/crates/runtime-desktop/src/accessories.rs b/crates/runtime-desktop/src/accessories.rs
+index 78d3b6007b7219f302ecd2e284681cd0496b4f99..b964b99601b3088f9c39a7c88cc0bdc40bf33b51 100644
+--- a/crates/runtime-desktop/src/accessories.rs
++++ b/crates/runtime-desktop/src/accessories.rs
+@@ -184,9 +184,15 @@ impl RenderedAccessory {
+          text_color: None,
+          icons: pieces
+             .iter()
+-            .flat_map(|piece| piece.icons.iter().map(|glyph| (glyph, &*piece.text)))
++            .flat_map(|piece| {
++               let text = tip_of(piece);
++               piece
++                  .icons
++                  .iter()
++                  .map(move |glyph| (glyph, std::borrow::Cow::clone(&text)))
++            })
+             .take(8)
+-            .filter_map(|(glyph, text)| icon_of(glyph, text))
++            .filter_map(|(glyph, text)| icon_of(glyph, &text))
+             .collect(),
+          side,
+          markup: None,
+@@ -286,6 +292,7 @@ impl RenderedAccessory {
+ 
+    /// One piece of what a wasm decorator drew, with its icons registered.
+    pub fn piece_of(piece: &Piece) -> gpui::Piece {
++      let tip = tip_of(piece);
+       gpui::Piece {
+          text:  piece.text.clone(),
+          color: piece.color,
+@@ -293,7 +300,7 @@ impl RenderedAccessory {
+             .icons
+             .iter()
+             .take(8)
+-            .filter_map(|glyph| icon_of(glyph, &piece.text))
++            .filter_map(|glyph| icon_of(glyph, &tip))
+             .collect(),
+          owner: None,
+       }
+@@ -331,11 +338,28 @@ fn note_of(rendered: &Rendered, message_id: u64) -> Option<gpui::note::Note> {
+    })
+ }
+ 
++#[cfg(windows)]
++fn tip_of(piece: &Piece) -> std::borrow::Cow<'_, str> {
++   crate::tip_card::tip(piece).map_or((&*piece.text).into(), Into::into)
++}
++
++#[cfg(not(windows))]
++fn tip_of(piece: &Piece) -> std::borrow::Cow<'_, str> {
++   (&*piece.text).into()
++}
++
+ /// `glyph`'s frames registered for drawing, or `None` when none is drawable.
+ /// The `text` it stands for is its tooltip, unless that is an emoji.
+ fn icon_of(glyph: &Glyph, text: &str) -> Option<gpui::Icon> {
+    /// Frames an animated icon keeps, so one plugin cannot fill the icon store.
+    const MAX_FRAMES: usize = 60;
++   if glyph
++      .uri
++      .as_deref()
++      .is_some_and(|uri| uri.starts_with(Glyph::CARD))
++   {
++      return None;
++   }
+    let tip = text
+       .contains(char::is_alphanumeric)
+       .then(|| Arc::from(text));
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 7b0e3d975a031cc20b3f4a5c9201797e5c8fdaf6..c681add4f6ca4834a1a76007c9eaf529d7666e75 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -287,6 +287,8 @@ mod user_panel;
+ #[cfg(windows)]
+ mod voice_line;
+ #[cfg(windows)]
++mod tip_card;
++#[cfg(windows)]
+ mod voice_card;
+ #[cfg(windows)]
+ mod device_row;
+diff --git a/crates/runtime-desktop/src/message_rows.rs b/crates/runtime-desktop/src/message_rows.rs
+index 71d15568823fa967b72dfe57281dcc6de72c3e22..5bdb683b25892335cae8538dd5445d85ed047071 100644
+--- a/crates/runtime-desktop/src/message_rows.rs
++++ b/crates/runtime-desktop/src/message_rows.rs
+@@ -263,6 +263,7 @@ thread_local! {
+ }
+ 
+ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   install_tooltips(image, ix);
+    let found = crate::located::MESSAGE_DRAW
+       .get(ix)
+       .and_then(|draw| Ok((draw, crate::located::EMBED_CARD.get(ix)?)))
+@@ -310,8 +311,12 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    }
+    log::info!("message rows: found {draw:x?} and {card:x?}");
+    let _ = FOUND.set((draw, card));
++}
++
++fn install_tooltips(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    match crate::located::CHAT_TOOLTIP.get(ix) {
+-      // SAFETY: as above.
++      // SAFETY: runs before Discord's threads. The detour takes its function's
++      // arguments, forwards all of them and returns what Discord returned.
+       Ok(found) => unsafe {
+          if let Some(orig) = crate::hook::<TooltipFn>(
+             image,
+@@ -326,6 +331,10 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    }
+ }
+ 
++pub fn tooltips() -> bool {
++   TOOLTIP.get().is_some()
++}
++
+ pub fn tooltip(text: &str, id: u64) -> String {
+    let bits = (0..u64::BITS).map(|at| ZERO_WIDTH[usize::from(id >> at & 1 == 1)]);
+    text.chars().chain(bits).collect()
+@@ -341,6 +350,9 @@ fn marked(text: &str) -> Option<u64> {
+ }
+ 
+ fn hovered(id: u64, text: &str, window: usize, app: usize) -> Option<RawAnyElement> {
++   if crate::tip_card::is_tip(id) {
++      return bubble(crate::tip_card::draw(id)?);
++   }
+    if crate::accounts::is_tip(id) {
+       let name = text.trim_end_matches(ZERO_WIDTH);
+       return bubble(crate::accounts::tip(name, id)?);
+diff --git a/crates/runtime-desktop/src/owner_crown.rs b/crates/runtime-desktop/src/owner_crown.rs
+index 06a96edac405350d694abd6307f4b0b81002ba24..9b0866b587e6f1161a2ab95fb1065b505fff336c 100644
+--- a/crates/runtime-desktop/src/owner_crown.rs
++++ b/crates/runtime-desktop/src/owner_crown.rs
+@@ -121,6 +121,10 @@ pub fn force(on: bool) {
+    }
+ }
+ 
++pub fn crowns(guild: u64, user: u64) -> bool {
++   ON.load(Ordering::Acquire) && is_owner(guild, user)
++}
++
+ fn is_owner(guild: u64, user: u64) -> bool {
+    let (owner, read) = owners().of(guild, Instant::now());
+    if read {
+@@ -132,6 +136,7 @@ fn is_owner(guild: u64, user: u64) -> bool {
+             if changed && ON.load(Ordering::Acquire) {
+                log::info!("owner crown: read a server's owner");
+                redraw::invalidate_or_fallback(&[Target::Members]);
++               crate::accessories::invalidate_discord_windows();
+             }
+          });
+    }
+diff --git a/crates/runtime-desktop/src/role_colors/mod.rs b/crates/runtime-desktop/src/role_colors/mod.rs
+index 72b0157c94e41a7c4263b7f833816da31c7ac988..94e5976f8ba9dd854eb2c3d42a21bdd1078e4b67 100644
+--- a/crates/runtime-desktop/src/role_colors/mod.rs
++++ b/crates/runtime-desktop/src/role_colors/mod.rs
+@@ -111,6 +111,11 @@ enum Label {
+    Mention(u64, u64),
+ }
+ 
++#[cfg(windows)]
++pub fn listed(place: RoleColorPlace, guild: u64, user: u64) -> Option<u32> {
++   shows(place).then(|| member_color(guild, user)).flatten()
++}
++
+ fn member_color(guild: u64, user: u64) -> Option<u32> {
+    Label::Member(guild, user).color().map(|color| text(color, None))
+ }
+diff --git a/crates/runtime-desktop/src/tip_card.rs b/crates/runtime-desktop/src/tip_card.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ed5bb591c64b4d25437ea08c79953b63d4cf525a
+--- /dev/null
++++ b/crates/runtime-desktop/src/tip_card.rs
+@@ -0,0 +1,517 @@
++use std::{
++   collections::VecDeque,
++   sync::{
++      Arc,
++      Mutex,
++      PoisonError,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++   },
++};
++
++use phoenix_runtime::{
++   Glyph,
++   Piece,
++   RoleColorPlace,
++   voice,
++};
++use phoenix_themes::Color;
++use serde::Deserialize;
++
++use crate::{
++   gpui::{
++      self,
++      RawAnyElement,
++      RawDiv,
++      W_FULL,
++      gpui_px,
++      zoomed,
++   },
++   mana_theme::{
++      self,
++      SunbirdPalette,
++      color_to_hsla,
++   },
++};
++
++const MOST: usize = 256;
++const MOST_ROWS: usize = 16;
++const MOST_SIGNS: usize = 6;
++const CARD: u64 = 1 << 63;
++const CDN: &str = "https://cdn.discordapp.com/";
++const PICTURES: [&str; 4] = ["avatars/", "embed/avatars/", "guilds/", "icons/"];
++
++const NARROWEST_PX: f32 = 132.0;
++const WIDEST_PX: f32 = 216.0;
++const ICON_PX: f32 = 16.0;
++const HEAD_GAP_PX: f32 = 6.0;
++const FACE_PX: f32 = 20.0;
++const ASKED_PX: f32 = 24.0;
++const ASKED: [u16; 14] = [16, 20, 22, 24, 28, 32, 40, 44, 48, 56, 60, 64, 80, 96];
++const ROW_PX: f32 = 28.0;
++const ROW_GAP_PX: f32 = 8.0;
++const SIGN_GAP_PX: f32 = 4.0;
++const MORE_PX: f32 = 22.0;
++const TEXT_PX: f32 = 14.0;
++const SMALL_PX: f32 = 12.0;
++const BADGE_PX: [f32; 2] = [11.0, 14.0];
++const BADGE_PAD_PX: f32 = 5.0;
++const DOTS_PX: f32 = 11.0;
++const MEDIUM: f32 = 500.0;
++const SEMIBOLD: f32 = 600.0;
++const BOLD: f32 = 700.0;
++
++const ALIGN_START: u8 = 0;
++const ALIGN_CENTER: u8 = 4;
++const OVERFLOW_HIDDEN: u8 = 2;
++const NOWRAP: u8 = 1;
++const GOLD: Color = Color::rgb(0xF0, 0xB2, 0x32);
++const WHITE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
++
++#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
++#[serde(default)]
++struct Card {
++   id:    String,
++   icon:  String,
++   title: String,
++   note:  String,
++   guild: String,
++   owner: String,
++   rows:  Vec<Row>,
++   more:  usize,
++}
++
++#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
++#[serde(default)]
++struct Row {
++   name:   String,
++   face:   String,
++   icon:   String,
++   color:  Option<u32>,
++   note:   String,
++   strong: bool,
++   voice:  String,
++   signs:  Vec<Sign>,
++}
++
++#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
++#[serde(rename_all = "snake_case")]
++enum Sign {
++   Icon(String),
++   Red(String),
++   Badge(String),
++}
++
++static BROKEN: AtomicBool = AtomicBool::new(false);
++static KEPT: Mutex<VecDeque<(u64, Arc<Card>)>> = Mutex::new(VecDeque::new());
++
++fn card_of(glyph: &Glyph) -> Option<&str> {
++   glyph.uri.as_deref()?.strip_prefix(Glyph::CARD)
++}
++
++pub fn tip(piece: &Piece) -> Option<String> {
++   let json = piece.icons.iter().find_map(card_of)?;
++   if !crate::message_rows::tooltips() {
++      return None;
++   }
++   let mut card = serde_json::from_str::<Card>(json)
++      .inspect_err(|err| {
++         if !BROKEN.swap(true, Ordering::Relaxed) {
++            log::warn!("tooltip card: {err}, told once");
++         }
++      })
++      .ok()?;
++   card.more = card
++      .more
++      .saturating_add(card.rows.len().saturating_sub(MOST_ROWS));
++   card.rows.truncate(MOST_ROWS);
++   for row in &mut card.rows {
++      row.signs.truncate(MOST_SIGNS);
++   }
++   let mark = CARD | card.id.parse::<u64>().ok()?;
++   let _ = crown(&card);
++   let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
++   kept.retain(|(known, _)| *known != mark);
++   if kept.len() == MOST {
++      kept.pop_front();
++   }
++   kept.push_back((mark, Arc::new(card)));
++   drop(kept);
++   Some(crate::message_rows::tooltip(&piece.text, mark))
++}
++
++pub const fn is_tip(mark: u64) -> bool {
++   mark & CARD != 0
++}
++
++pub fn draw(mark: u64) -> Option<RawAnyElement> {
++   let card = {
++      let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
++      let (_, card) = kept.iter().find(|(known, _)| *known == mark)?;
++      Arc::clone(card)
++   };
++   let look = Look::now();
++   let mut out = gpui::dialog_stack(0.0)?;
++   gpui::style_div(&mut out, |s| {
++      s.length(s.at.min_size[0], zoomed(NARROWEST_PX));
++      s.length(s.at.max_size[0], zoomed(WIDEST_PX));
++   });
++   let headed = !card.title.is_empty();
++   if headed {
++      out = gpui::push_div(out, head(&card, &look)?);
++   }
++   let rows = card.rows.iter().map(live).chain(crown(&card));
++   for (at, row) in rows.enumerate() {
++      let mut row = self::row(&row, &card.guild, &look)?;
++      if at == 0 && headed {
++         gpui::style_div(&mut row, |s| s.length(s.at.margin[0], zoomed(HEAD_GAP_PX)));
++      }
++      out = gpui::push_div(out, row);
++   }
++   if card.more > 0 {
++      out = gpui::push_div(out, more(card.more, &look)?);
++   }
++   if card.rows.iter().any(|row| !row.voice.is_empty()) {
++      crate::voice_card::keep_time();
++   }
++   gpui::div_any(out)
++}
++
++struct Look {
++   strong: [f32; 4],
++   text:   [f32; 4],
++   muted:  [f32; 4],
++   red:    [f32; 4],
++   circle: [f32; 4],
++}
++
++impl Look {
++   fn now() -> Self {
++      let SunbirdPalette {
++         strong,
++         text,
++         text_muted,
++         danger,
++         border,
++         ..
++      } = mana_theme::sunbird_palette();
++      let red = mana_theme::read_token("status-danger").unwrap_or(danger);
++      let [strong, text, muted, red, circle] =
++         [strong, text, text_muted, red, border].map(|color: Color| color_to_hsla(color, None));
++      Self {
++         strong,
++         text,
++         muted,
++         red,
++         circle,
++      }
++   }
++}
++
++fn live(row: &Row) -> Row {
++   let mut row = row.clone();
++   let Some((user, now)) = row
++      .voice
++      .parse()
++      .ok()
++      .and_then(|user| Some((user, voice::person(user)?)))
++   else {
++      return row;
++   };
++   if row.strong && row.note.is_empty() {
++      row.note = crate::voice_card::time(user);
++   }
++   row.signs.extend(signs(now));
++   row
++}
++
++fn crown(card: &Card) -> Option<Row> {
++   let user = card.owner.parse().ok()?;
++   let guild = if card.guild.is_empty() {
++      crate::route::here()?.guild?.parse().ok()?
++   } else {
++      card.guild.parse().ok()?
++   };
++   crate::owner_crown::crowns(guild, user).then(|| {
++      let gold = mana_theme::read_token("text-feedback-warning").unwrap_or(GOLD);
++      Row {
++         name: "Server Owner".to_owned(),
++         icon: "Crown".to_owned(),
++         color: Some(mana_theme::color_to_argb(gold)),
++         ..Row::default()
++      }
++   })
++}
++
++fn signs(now: voice::Person) -> Vec<Sign> {
++   let icon = |name: &str| Sign::Icon(name.to_owned());
++   let red = |name: &str| Sign::Red(name.to_owned());
++   let mut signs = Vec::new();
++   if now.server_muted {
++      signs.push(red("MicrophoneDeny"));
++   } else if now.muted {
++      signs.push(icon("MicrophoneSlash"));
++   }
++   if now.server_deafened {
++      signs.push(red("HeadphonesDeny"));
++   } else if now.deafened {
++      signs.push(icon("HeadphonesSlash"));
++   }
++   if now.camera {
++      signs.push(icon("Video"));
++   }
++   if now.streams {
++      signs.push(Sign::Badge("LIVE".to_owned()));
++   }
++   signs
++}
++
++fn head(card: &Card, look: &Look) -> Option<RawDiv> {
++   let mut head = gpui::dialog_row(HEAD_GAP_PX, false)?;
++   gpui::style_div(&mut head, |s| {
++      s.length(s.at.size[0], W_FULL);
++      s.set(s.at.align_items, ALIGN_START);
++   });
++   let mut wide = WIDEST_PX;
++   if let Some(mut icon) = icon(&card.icon, look.muted) {
++      let mut holder = gpui::raw_div()?;
++      gpui::style_div(&mut holder, |s| {
++         s.float(s.at.flex_shrink, 0.0);
++         s.length(s.at.margin[0], zoomed(1.0));
++      });
++      gpui::push_any(&mut holder, &mut icon);
++      head = gpui::push_div(head, holder);
++      wide -= ICON_PX + HEAD_GAP_PX;
++   }
++   let mut words = gpui::dialog_stack(0.0)?;
++   gpui::style_div(&mut words, |s| s.length(s.at.min_size[0], gpui_px(0.0)));
++   words = gpui::push_div(
++      words,
++      line(&card.title, look.strong, TEXT_PX, SEMIBOLD, wide)?,
++   );
++   if !card.note.is_empty() && !is_here(&card.guild) {
++      words = gpui::push_div(words, line(&card.note, look.muted, SMALL_PX, MEDIUM, wide)?);
++   }
++   Some(gpui::push_div(head, words))
++}
++
++fn is_here(guild: &str) -> bool {
++   !guild.is_empty()
++      && crate::route::here()
++         .and_then(|here| here.guild)
++         .is_some_and(|here| here == guild)
++}
++
++fn row(row: &Row, guild: &str, look: &Look) -> Option<RawDiv> {
++   let mut line_of = gpui::dialog_row(ROW_GAP_PX, false)?;
++   gpui::style_div(&mut line_of, |s| {
++      s.length(s.at.size[0], W_FULL);
++      s.length(s.at.size[1], zoomed(ROW_PX));
++      s.float(s.at.flex_shrink, 0.0);
++   });
++   let mut wide = WIDEST_PX;
++   if !row.face.is_empty() || !row.icon.is_empty() {
++      line_of = gpui::push_div(line_of, lead(row, look)?);
++      wide -= FACE_PX + ROW_GAP_PX;
++   }
++   let (signs, taken) = ends(row, look)?;
++   if taken > 0.0 {
++      wide -= taken + ROW_GAP_PX;
++   }
++   let (color, weight) = if row.strong {
++      (look.strong, SEMIBOLD)
++   } else {
++      (look.text, MEDIUM)
++   };
++   let role = guild
++      .parse()
++      .ok()
++      .zip(row.voice.parse().ok())
++      .and_then(|(guild, user)| crate::role_colors::listed(RoleColorPlace::VoiceUsers, guild, user))
++      .map(|color| color_to_hsla(Color::from_rgba_u32(color), None));
++   let mut name = line(&row.name, role.unwrap_or(color), TEXT_PX, weight, wide)?;
++   gpui::style_div(&mut name, |s| {
++      if let Some(grow) = s.at.flex_grow {
++         s.float(grow, 1.0);
++      }
++   });
++   line_of = gpui::push_div(line_of, name);
++   Some(if taken > 0.0 {
++      gpui::push_div(line_of, signs)
++   } else {
++      line_of
++   })
++}
++
++fn lead(row: &Row, look: &Look) -> Option<RawDiv> {
++   if !row.face.is_empty() {
++      return face(&row.face, look);
++   }
++   let mut holder = gpui::flex(gpui::raw_div()?)?;
++   gpui::style_div(&mut holder, |s| {
++      s.lengths(&s.at.size, zoomed(FACE_PX));
++      s.set(s.at.align_items, ALIGN_CENTER);
++      s.set(s.at.justify_content, ALIGN_CENTER);
++      s.float(s.at.flex_shrink, 0.0);
++   });
++   let color = row.color.map_or(look.muted, gpui::argb_to_hsla);
++   if let Some(mut icon) = icon(&row.icon, color) {
++      gpui::push_any(&mut holder, &mut icon);
++   }
++   Some(holder)
++}
++
++fn face(source: &str, look: &Look) -> Option<RawDiv> {
++   let mut holder = gpui::raw_div()?;
++   let round = zoomed(FACE_PX / 2.0);
++   gpui::style_div(&mut holder, |s| {
++      s.lengths(&s.at.size, zoomed(FACE_PX));
++      s.lengths(&s.at.corner_radii, round);
++      s.float(s.at.flex_shrink, 0.0);
++      s.solid_background(look.circle);
++   });
++   if is_picture(source)
++      && let Some(mut picture) = gpui::dialog_image(&sized(source), FACE_PX, FACE_PX, FACE_PX / 2.0)
++   {
++      gpui::push_any(&mut holder, &mut picture);
++   }
++   Some(holder)
++}
++
++fn sized(source: &str) -> String {
++   if source.ends_with(".webp") {
++      let wanted = crate::headers::chrome_px(ASKED_PX);
++      let size = ASKED
++         .into_iter()
++         .find(|&size| f32::from(size) >= wanted)
++         .unwrap_or(ASKED[ASKED.len() - 1]);
++      format!("{source}?size={size}")
++   } else {
++      source.to_owned()
++   }
++}
++
++fn is_picture(source: &str) -> bool {
++   source.strip_prefix(CDN).is_some_and(|path| {
++      PICTURES.iter().any(|folder| path.starts_with(folder))
++         && !path.contains("..")
++         && path
++            .bytes()
++            .all(|byte| byte.is_ascii_alphanumeric() || b"/_.?=".contains(&byte))
++   })
++}
++
++fn ends(row: &Row, look: &Look) -> Option<(RawDiv, f32)> {
++   let mut ends = gpui::dialog_row(SIGN_GAP_PX, false)?;
++   gpui::style_div(&mut ends, |s| s.float(s.at.flex_shrink, 0.0));
++   let mut widths = Vec::new();
++   if !row.note.is_empty() {
++      ends = gpui::push_div(
++         ends,
++         gpui::dialog_line(&row.note, look.muted, SMALL_PX, Some(MEDIUM))?,
++      );
++      widths.push(width(&row.note, SMALL_PX));
++   }
++   for sign in &row.signs {
++      let (name, color) = match sign {
++         Sign::Icon(name) => (name, look.muted),
++         Sign::Red(name) => (name, look.red),
++         Sign::Badge(text) => {
++            ends = gpui::push_div(ends, badge(text, look.red)?);
++            widths.push(width(text, BADGE_PX[0]) + 2.0 * BADGE_PAD_PX);
++            continue;
++         },
++      };
++      if let Some(mut icon) = icon(name, color) {
++         gpui::push_any(&mut ends, &mut icon);
++         widths.push(ICON_PX);
++      }
++   }
++   let gaps = widths.iter().skip(1).map(|_| SIGN_GAP_PX).sum::<f32>();
++   Some((ends, widths.iter().sum::<f32>() + gaps))
++}
++
++fn icon(name: &str, color: [f32; 4]) -> Option<RawAnyElement> {
++   let path = if name.starts_with("<svg") {
++      crate::icons::register(name)?
++   } else {
++      let name = crate::context_menu::own_icon(name)?;
++      gpui::intern_str(&format!("icons/{name}.svg"))
++   };
++   gpui::svg_any(path, zoomed(ICON_PX), color)
++}
++
++fn badge(text: &str, color: [f32; 4]) -> Option<RawDiv> {
++   let mut badge = gpui::flex(gpui::raw_div()?)?;
++   gpui::style_div(&mut badge, |s| {
++      s.set(s.at.align_items, ALIGN_CENTER);
++      s.float(s.at.flex_shrink, 0.0);
++      s.length(s.at.font_size, zoomed(BADGE_PX[0]));
++      s.length(s.at.line_height, zoomed(BADGE_PX[1]));
++      s.lengths(&[s.at.padding[1], s.at.padding[3]], zoomed(BADGE_PAD_PX));
++      s.lengths(&s.at.corner_radii, zoomed(BADGE_PX[1] / 2.0));
++      s.solid_background(color);
++      s.hsla(s.at.text_color, WHITE);
++      if let Some(weight) = s.at.font_weight {
++         s.float(weight, BOLD);
++      }
++   });
++   gpui::push_any(&mut badge, &mut gpui::str_to_any(text)?).then_some(badge)
++}
++
++fn more(more: usize, look: &Look) -> Option<RawDiv> {
++   let mut line = gpui::dialog_line(&format!("{more} more"), look.muted, SMALL_PX, Some(MEDIUM))?;
++   gpui::style_div(&mut line, |s| {
++      s.length(s.at.size[1], zoomed(MORE_PX));
++      s.length(s.at.padding[0], zoomed(2.0));
++      s.length(s.at.padding[3], zoomed(FACE_PX + ROW_GAP_PX));
++   });
++   Some(line)
++}
++
++fn line(text: &str, color: [f32; 4], px: f32, weight: f32, wide: f32) -> Option<RawDiv> {
++   let mut line = gpui::dialog_line(&fitted(text, px, wide), color, px, Some(weight))?;
++   gpui::style_div(&mut line, |s| {
++      s.length(s.at.min_size[0], gpui_px(0.0));
++      s.float(s.at.flex_shrink, 1.0);
++      s.set(s.at.white_space, NOWRAP);
++      s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
++   });
++   Some(line)
++}
++
++fn fitted(text: &str, px: f32, wide: f32) -> String {
++   if width(text, px) <= wide {
++      return text.to_owned();
++   }
++   let mut used = DOTS_PX;
++   let kept = text
++      .chars()
++      .take_while(|&c| {
++         used += share(c) * px;
++         used <= wide
++      })
++      .collect::<String>();
++   let kept = kept.trim_end_matches(|c: char| c == '\u{200D}' || c.is_whitespace());
++   format!("{kept}\u{2026}")
++}
++
++fn width(text: &str, px: f32) -> f32 {
++   text.chars().map(share).sum::<f32>() * px
++}
++
++const fn share(c: char) -> f32 {
++   match c {
++      'i' | 'j' | 'l' | 'I' | '.' | ',' | ':' | ';' | '\'' | '|' | '!' | ' ' => 0.28,
++      'f' | 'r' | 't' | '(' | ')' | '[' | ']' | '/' | '-' => 0.4,
++      'm' | 'w' | 'M' | 'W' | '@' | '%' => 0.88,
++      'A'..='Z' => 0.68,
++      '\u{300}'..='\u{36F}' | '\u{200B}'..='\u{200F}' | '\u{FE00}'..='\u{FE0F}' => 0.0,
++      '\u{1100}'..='\u{11FF}' | '\u{2E80}'..='\u{9FFF}' | '\u{AC00}'..='\u{D7AF}' => 1.0,
++      '\u{1D400}'..='\u{1D7FF}' => 0.72,
++      '\u{1F000}'..='\u{1FAFF}' | '\u{2600}'..='\u{27BF}' => 1.3,
++      _ => 0.57,
++   }
++}
+diff --git a/crates/runtime-desktop/src/voice_card.rs b/crates/runtime-desktop/src/voice_card.rs
+index ef8d34c301f3e332726ba5737e4e6de9466d6a5a..f6458e41718d9abda66760ff054915634cf4cd46 100644
+--- a/crates/runtime-desktop/src/voice_card.rs
++++ b/crates/runtime-desktop/src/voice_card.rs
+@@ -207,7 +207,14 @@ fn now() -> u64 {
+    u64::try_from(ORIGIN.elapsed().as_millis()).unwrap_or(u64::MAX)
+ }
+ 
+-fn keep_time() {
++pub fn time(user: u64) -> String {
++   text(user)
++      .strip_prefix("In voice for ")
++      .map(str::to_owned)
++      .unwrap_or_default()
++}
++
++pub fn keep_time() {
+    DRAWN.store(now(), Ordering::Release);
+    if TICKING.swap(true, Ordering::AcqRel) {
+       return;
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index 86098cc55a0fe9b8b6dbd392ec99e35d96ca19e9..85927b8c63c696faf5e0ec83dfcacf0a0259cfa3 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -1000,6 +1000,7 @@ impl Glyph {
+    pub const VERIFIED: &'static str = "sunbird:verified";
+    pub const OPENS: &'static str = "sunbird:opens";
+    pub const USERNAME: &'static str = "sunbird:username/";
++   pub const CARD: &'static str = "sunbird:card/";
+ }
+ 
+ /// One run of what a wasm decorator drew. Colors are 32-bit ARGB.
+diff --git a/crates/runtime/src/voice.rs b/crates/runtime/src/voice.rs
+index d7be44e3e387b0e7ebd281e9513ca81515f8c287..7d4db27b61c695fb96f2d7bb2d7920e715541ca6 100644
+--- a/crates/runtime/src/voice.rs
++++ b/crates/runtime/src/voice.rs
+@@ -28,9 +28,17 @@ struct Call {
+    guild:    Option<u64>,
+    channel:  u64,
+    since:    Option<u64>,
+-   streams:  bool,
+-   muted:    bool,
+-   deafened: bool,
++   now:      Person,
++}
++
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct Person {
++   pub muted:           bool,
++   pub server_muted:    bool,
++   pub deafened:        bool,
++   pub server_deafened: bool,
++   pub camera:          bool,
++   pub streams:         bool,
+ }
+ 
+ static CALLS: LazyLock<Mutex<HashMap<u64, Call>>> = LazyLock::new(Mutex::default);
+@@ -41,6 +49,7 @@ struct State<'a> {
+    guild_id:     Option<&'a str>,
+    channel_id:   Option<&'a str>,
+    self_stream:  Option<bool>,
++   self_video:   Option<bool>,
+    self_mute:    Option<bool>,
+    mute:         Option<bool>,
+    self_deaf:    Option<bool>,
+@@ -222,10 +231,15 @@ fn next(
+       since: known
+          .and_then(|call| call.since)
+          .or_else(|| joined(&state.connected_at).filter(|&at| at <= now))
+-         .or(seen),
+-      streams: state.self_stream == Some(true),
+-      muted: state.self_mute == Some(true) || state.mute == Some(true),
+-      deafened: state.self_deaf == Some(true) || state.deaf == Some(true),
++         .or(seen.filter(|_| known.is_none())),
++      now: Person {
++         muted:           state.self_mute == Some(true) || state.mute == Some(true),
++         server_muted:    state.mute == Some(true),
++         deafened:        state.self_deaf == Some(true) || state.deaf == Some(true),
++         server_deafened: state.deaf == Some(true),
++         camera:          state.self_video == Some(true),
++         streams:         state.self_stream == Some(true),
++      },
+    })
+ }
+ 
+@@ -259,7 +273,7 @@ pub fn answer(key: &str) -> Option<Option<String>> {
+    }
+    if let Some(user) = key.strip_prefix(STREAM_KEY) {
+       let call = user.parse().ok().and_then(|user: u64| calls().get(&user).copied());
+-      return Some(call.filter(|call| call.streams).map(stream));
++      return Some(call.filter(|call| call.now.streams).map(stream));
+    }
+    let user = match key.strip_prefix(KEY)? {
+       "" => crate::current_user(),
+@@ -274,6 +288,10 @@ pub fn answer(key: &str) -> Option<Option<String>> {
+    }))
+ }
+ 
++pub fn person(user: u64) -> Option<Person> {
++   calls().get(&user).map(|call| call.now)
++}
++
+ pub fn own_channel() -> Option<u64> {
+    let user = crate::current_user()?;
+    calls().get(&user).map(|call| call.channel)
+@@ -294,10 +312,10 @@ fn room(calls: &HashMap<u64, Call>, channel: u64) -> Option<String> {
+    let mut people = calls
+       .iter()
+       .filter(|(_, call)| call.channel == channel)
+-      .map(|(&user, _)| user)
++      .map(|(&user, call)| (call.since.unwrap_or_default(), user))
+       .collect::<Vec<_>>();
+    people.sort_unstable();
+-   let people = people.iter().map(u64::to_string).collect::<Vec<_>>();
++   let people = people.iter().map(|(_, user)| user.to_string()).collect::<Vec<_>>();
+    (!people.is_empty()).then(|| format!(r#"["{}"]"#, people.join(r#"",""#)))
+ }
+ 
+@@ -317,7 +335,7 @@ fn state(call: Call) -> String {
+       .unwrap_or_default();
+    format!(
+       r#"{{{guild}"channel_id":"{}","muted":{},"deafened":{}}}"#,
+-      call.channel, call.muted, call.deafened
++      call.channel, call.now.muted, call.now.deafened
+    )
+ }
+ 
+diff --git a/plugins/voice-indicator/src/lib.rs b/plugins/voice-indicator/src/lib.rs
+index 5739254ba0222eabf1c81e8e09988cfce83d11c9..ce9d85ceae1a40e831832838594a44d599d43b46 100644
+--- a/plugins/voice-indicator/src/lib.rs
++++ b/plugins/voice-indicator/src/lib.rs
+@@ -100,17 +100,25 @@ enum Hook {
+ const PROFILE_NAME: &str = "profile-name";
+ 
+ const GRAY: u32 = 0xFFA9_ABB3;
+-const PLACE: &str = "SELECT json_extract(CAST(c.v AS TEXT), '$.name'), json_extract(CAST(c.v AS \
+-                     TEXT), '$.permission_overwrites'), json_extract(CAST(g.v AS TEXT), \
+-                     '$.properties.owner_id'), json_extract(CAST(g.v AS TEXT), '$.roles'), \
+-                     json_extract(CAST(m.v AS TEXT), '$.roles') FROM channels c LEFT JOIN guilds \
+-                     g ON g.k = ?2 LEFT JOIN members m ON m.k = ?2 || ':' || ?3 WHERE c.k LIKE ?1 \
+-                     LIMIT 1";
++const PLACE: &str =
++   "SELECT json_extract(CAST(c.v AS TEXT), '$.name'), json_extract(CAST(c.v AS TEXT), \
++    '$.permission_overwrites'), json_extract(CAST(g.v AS TEXT), '$.properties.owner_id'), \
++    json_extract(CAST(g.v AS TEXT), '$.roles'), json_extract(CAST(m.v AS TEXT), '$.roles'), \
++    json_extract(CAST(c.v AS TEXT), '$.type'), json_extract(CAST(g.v AS TEXT), \
++    '$.properties.name'), (SELECT json_extract(CAST(p.v AS TEXT), '$.permission_overwrites') FROM \
++    channels p WHERE p.k = ?2 || ':' || printf('%020d', CAST(json_extract(CAST(c.v AS TEXT), \
++    '$.parent_id') AS INTEGER))) FROM channels c LEFT JOIN guilds g ON g.k = ?2 LEFT JOIN members \
++    m ON m.k = ?2 || ':' || ?3 WHERE c.k LIKE ?1 LIMIT 1";
+ const NAMES: &str = "SELECT u.k, coalesce(nullif(json_extract(CAST(m.v AS TEXT), '$.nick'), ''), \
+                      json_extract(CAST(u.v AS TEXT), '$.global_name'), json_extract(CAST(u.v AS \
+-                     TEXT), '$.username')) FROM users u LEFT JOIN members m ON m.k = ?2 || ':' || \
++                     TEXT), '$.username')), json_extract(CAST(m.v AS TEXT), '$.avatar'), \
++                     json_extract(CAST(u.v AS TEXT), '$.avatar'), json_extract(CAST(u.v AS TEXT), \
++                     '$.discriminator') FROM users u LEFT JOIN members m ON m.k = ?2 || ':' || \
+                      u.k WHERE u.k IN (SELECT printf('%020d', value) FROM json_each(?1))";
+ const MOST_NAMES: usize = 13;
++const MOST_ROWS: usize = 8;
++const STAGE: i64 = 13;
++const CARD: &str = "sunbird:card/";
+ const ADMINISTRATOR: u64 = 1 << 3;
+ const VIEW_CHANNEL: u64 = 1 << 10;
+ const CONNECT: u64 = 1 << 20;
+@@ -147,10 +155,19 @@ const SHAPES: [(&str, &str); 4] = [
+ #[derive(Clone, PartialEq, Eq)]
+ struct Place {
+    name:    String,
++   server:  String,
++   stage:   bool,
+    seen:    bool,
++   unsure:  bool,
+    joined:  bool,
+    read_at: u64,
+-   people:  HashMap<u64, String>,
++   people:  HashMap<u64, Known>,
++}
++
++#[derive(Clone, Default, PartialEq, Eq)]
++struct Known {
++   name: String,
++   face: String,
+ }
+ 
+ /// Phones draw no SVG, so they show these.
+@@ -180,6 +197,7 @@ struct State {
+    places:  HashMap<u64, Place>,
+    drawn:   HashMap<u64, Vec<u64>>,
+    desktop: bool,
++   windows: bool,
+ }
+ 
+ thread_local! {
+@@ -261,13 +279,12 @@ fn room(channel: u64) -> Vec<u64> {
+       .unwrap_or_default()
+ }
+ 
+-fn who(people: &[u64], names: &HashMap<u64, String>) -> Option<String> {
++fn who(people: &[u64], known: &HashMap<u64, Known>) -> Option<String> {
+    let mut lines = people
+       .iter()
+-      .filter_map(|person| names.get(person))
++      .filter_map(|person| Some(known.get(person)?.name.clone()))
+       .filter(|name| !name.is_empty())
+       .take(MOST_NAMES)
+-      .cloned()
+       .collect::<Vec<_>>();
+    if lines.is_empty() {
+       return None;
+@@ -279,7 +296,80 @@ fn who(people: &[u64], names: &HashMap<u64, String>) -> Option<String> {
+    Some(lines.join("\n"))
+ }
+ 
+-async fn names(people: &[u64], guild: Option<u64>) -> HashMap<u64, String> {
++fn quoted(text: &str) -> String {
++   let mut out = String::with_capacity(text.len() + 2);
++   out.push('"');
++   for letter in text.chars() {
++      match letter {
++         '"' | '\\' => out.extend(['\\', letter]),
++         letter if u32::from(letter) < 0x20 => {
++            out.push_str(&format!("\\u{:04x}", u32::from(letter)));
++         },
++         letter => out.push(letter),
++      }
++   }
++   out.push('"');
++   out
++}
++
++fn card(user: u64, call: Call, place: &Place, people: &[u64]) -> String {
++   let rows = std::iter::once(user)
++      .chain(people.iter().copied().filter(|&person| person != user))
++      .filter_map(|person| Some((person, place.people.get(&person)?)))
++      .filter(|(_, known)| !known.name.is_empty())
++      .take(MOST_ROWS)
++      .map(|(person, known)| {
++         format!(
++            r#"{{"name":{},"face":{},"strong":{},"voice":"{person}"}}"#,
++            quoted(&known.name),
++            quoted(&known.face),
++            person == user
++         )
++      })
++      .collect::<Vec<_>>();
++   let icon = match (place.stage, place.joined) {
++      (true, true) => "Stage",
++      (true, false) => "StageLock",
++      (false, true) => "VoiceNormal",
++      (false, false) => "VoiceLock",
++   };
++   let title = if place.name.is_empty() {
++      "Call"
++   } else {
++      &place.name
++   };
++   let guild = call
++      .guild
++      .map(|guild| guild.to_string())
++      .unwrap_or_default();
++   format!(
++      r#"{CARD}{{"id":"{user}","icon":"{icon}","title":{},"note":{},"guild":"{guild}","rows":[{}],"more":{}}}"#,
++      quoted(title),
++      quoted(&place.server),
++      rows.join(","),
++      people.len().saturating_sub(rows.len())
++   )
++}
++
++fn face(user: u64, guild: Option<u64>, own: &Cell, global: &Cell, number: &Cell) -> String {
++   const CDN: &str = "https://cdn.discordapp.com";
++   match (guild, own, global) {
++      (Some(guild), Cell::Text(hash), _) => {
++         format!("{CDN}/guilds/{guild}/users/{user}/avatars/{hash}.webp")
++      },
++      (_, _, Cell::Text(hash)) => format!("{CDN}/avatars/{user}/{hash}.webp"),
++      _ => {
++         let plain = match number {
++            Cell::Text(number) => number.parse::<u64>().ok().filter(|&number| number > 0),
++            _ => None,
++         };
++         let plain = plain.map_or((user >> 22) % 6, |number| number % 5);
++         format!("{CDN}/embed/avatars/{plain}.png")
++      },
++   }
++}
++
++async fn names(people: &[u64], guild: Option<u64>) -> HashMap<u64, Known> {
+    let server = guild
+       .map(|guild| format!("{guild:020}"))
+       .unwrap_or_default();
+@@ -291,10 +381,14 @@ async fn names(people: &[u64], guild: Option<u64>) -> HashMap<u64, String> {
+       .unwrap_or_default()
+       .iter()
+       .filter_map(|row| {
+-         let [Cell::Text(id), Cell::Text(name)] = row.as_slice() else {
++         let [Cell::Text(id), Cell::Text(name), own, global, number] = row.as_slice() else {
+             return None;
+          };
+-         Some((id.parse().ok()?, name.clone()))
++         let user = id.parse().ok()?;
++         Some((user, Known {
++            name: name.clone(),
++            face: face(user, guild, own, global, number),
++         }))
+       })
+       .collect()
+ }
+@@ -348,13 +442,26 @@ fn allowed(base: u64, rules: &[(u64, u64, u64)], guild: u64, mine: &HashSet<u64>
+ async fn place(channel: u64, guild: Option<u64>) -> Option<Place> {
+    let mut place = Place {
+       name:    String::new(),
++      server:  String::new(),
++      stage:   false,
+       seen:    true,
++      unsure:  false,
+       joined:  true,
+       read_at: now(),
+       people:  HashMap::new(),
+    };
++   let unchecked = |mut place: Place| {
++      if guild.is_some() {
++         place.name.clear();
++         place.server.clear();
++         place.seen = false;
++         place.unsure = true;
++         place.read_at = asked_again(now());
++      }
++      Some(place)
++   };
+    let Some(me) = current_user() else {
+-      return Some(place);
++      return unchecked(place);
+    };
+    let server = guild
+       .map(|guild| format!("{guild:020}"))
+@@ -365,7 +472,7 @@ async fn place(channel: u64, guild: Option<u64>) -> Option<Place> {
+       .inspect_err(|err| write(Level::Warn, &format!("reading a voice channel: {err}")))
+       .ok()?;
+    let Some(row) = rows.rows.into_iter().next() else {
+-      return Some(place);
++      return unchecked(place);
+    };
+    let text = |at: usize| {
+       match row.get(at) {
+@@ -374,8 +481,10 @@ async fn place(channel: u64, guild: Option<u64>) -> Option<Place> {
+       }
+    };
+    place.name = text(0).unwrap_or_default().to_owned();
++   place.server = text(6).unwrap_or_default().to_owned();
++   place.stage = matches!(row.get(5), Some(Cell::Integer(STAGE)));
+    let (Some(guild), Some(roles)) = (guild, text(3).and_then(Value::parse)) else {
+-      return Some(place);
++      return unchecked(place);
+    };
+    let mine: HashSet<u64> = text(4)
+       .and_then(Value::parse)
+@@ -393,28 +502,48 @@ async fn place(channel: u64, guild: Option<u64>) -> Option<Place> {
+    if base & ADMINISTRATOR != 0 || text(2).and_then(|owner| owner.parse().ok()) == Some(me) {
+       return Some(place);
+    }
+-   let rules = text(1)
+-      .and_then(Value::parse)
+-      .map(|rules| rules.items())
+-      .unwrap_or_default()
+-      .iter()
+-      .filter_map(|rule| {
+-         let bits = |key| id(rule, key).unwrap_or_default();
+-         Some((id(rule, "id")?, bits("allow"), bits("deny")))
+-      })
+-      .collect::<Vec<_>>();
++   let rules_of = |at: usize| {
++      text(at)
++         .and_then(Value::parse)
++         .map(|rules| rules.items())
++         .unwrap_or_default()
++         .iter()
++         .filter_map(|rule| {
++            let bits = |key| id(rule, key).unwrap_or_default();
++            Some((id(rule, "id")?, bits("allow"), bits("deny")))
++         })
++         .collect::<Vec<_>>()
++   };
++   let rules = rules_of(1);
+    let permissions = allowed(base, &rules, guild, &mine, me);
+    place.seen = permissions & VIEW_CHANNEL != 0;
++   let closed_to_a_role = || {
++      let is_role = |rule: u64| roles.iter().any(|role| id(role, "id") == Some(rule));
++      rules
++         .iter()
++         .chain(&rules_of(7))
++         .any(|&(rule, _, deny)| deny & VIEW_CHANNEL != 0 && is_role(rule))
++   };
++   if place.seen && text(4).is_none() && closed_to_a_role() {
++      return unchecked(place);
++   }
+    place.joined = place.seen && permissions & CONNECT != 0;
+    Some(place)
+ }
+ 
++const fn asked_again(now: u64) -> u64 {
++   now.saturating_sub(FRESH_MS - AGAIN_MS)
++}
++
+ fn unread(known: Option<&Place>, now: u64) -> Place {
+    Place {
+-      read_at: now.saturating_sub(FRESH_MS - AGAIN_MS),
++      read_at: asked_again(now),
+       ..known.cloned().unwrap_or(Place {
+          name:    String::new(),
++         server:  String::new(),
++         stage:   false,
+          seen:    false,
++         unsure:  false,
+          joined:  false,
+          read_at: 0,
+          people:  HashMap::new(),
+@@ -483,10 +612,9 @@ impl Plugin for VoiceIndicator {
+       STATE.with_borrow_mut(|state| {
+          state.hooks = hooks;
+          state.action = action;
+-         state.desktop = matches!(
+-            running_on(),
+-            Platform::Windows | Platform::Linux | Platform::Macos
+-         );
++         let here = running_on();
++         state.windows = matches!(here, Platform::Windows);
++         state.desktop = state.windows || matches!(here, Platform::Linux | Platform::Macos);
+          state.show(Hook::MemberList, options.member_list);
+          state.show(Hook::MessageHeaders, options.message_headers);
+          if state.desktop {
+@@ -506,7 +634,10 @@ impl Plugin for VoiceIndicator {
+                }
+                state.refresh_rooms(&users);
+             },
+-            None => state.invalidate(None),
++            None => {
++               state.places.retain(|_, place| !place.unsure);
++               state.invalidate(None);
++            },
+          }
+       });
+    }
+@@ -535,7 +666,7 @@ impl Plugin for VoiceIndicator {
+          defer(tag.into(), id);
+       }
+       let place = match place {
+-         Some(place) => Some(place.filter(|place| place.seen)?),
++         Some(place) => Some(place.filter(|place| place.seen || place.unsure)?),
+          None => None,
+       };
+       // Discord shows deafened over muted.
+@@ -548,8 +679,17 @@ impl Plugin for VoiceIndicator {
+       } else {
+          (Look::Speaker, "\u{1F50A}")
+       };
++      let mut icons = Vec::with_capacity(2);
+       let (text, uri) = match place {
++         Some(place) if place.unsure => ("In Voice Chat".to_owned(), None),
+          Some(place) => {
++            if STATE.with_borrow(|state| state.windows) {
++               icons.push(Glyph {
++                  art:   GlyphArt::Svg(String::new()),
++                  color: None,
++                  uri:   Some(card(id, call, &place, &people)),
++               });
++            }
+             let text = ["In Voice Chat".to_owned(), place.name]
+                .into_iter()
+                .filter(|line| !line.is_empty())
+@@ -557,19 +697,20 @@ impl Plugin for VoiceIndicator {
+                .collect::<Vec<_>>()
+                .join("\n");
+             STATE.with_borrow_mut(|state| state.drawn.insert(call.channel, people));
+-            (text, link(call))
++            (text, Some(link(call)))
+          },
+-         None => (mark.to_owned(), PNGS[look as usize].clone()),
++         None => (mark.to_owned(), Some(PNGS[look as usize].clone())),
+       };
++      icons.insert(0, Glyph {
++         art: GlyphArt::Svg(drawn(look, message)),
++         color: Some(GRAY),
++         uri,
++      });
+       Some(Rendered {
+          pieces: vec![Piece {
+             text,
+             color: Some(GRAY),
+-            icons: vec![Glyph {
+-               art:   GlyphArt::Svg(drawn(look, message)),
+-               color: Some(GRAY),
+-               uri:   Some(uri),
+-            }],
++            icons,
+          }],
+          tint:   None,
+       })
+@@ -611,7 +752,7 @@ impl Plugin for VoiceIndicator {
+          for &person in &people {
+             place.people.entry(person).or_default();
+          }
+-         let shown = |place: &Place| (place.name.clone(), place.seen, place.joined);
++         let shown = |place: &Place| (place.name.clone(), place.seen, place.unsure, place.joined);
+          let before = state.places.insert(call.channel, place.clone());
+          if before.as_ref().map(shown) != Some(shown(&place)) {
+             state.invalidate(None);

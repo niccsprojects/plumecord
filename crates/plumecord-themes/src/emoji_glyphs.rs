@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use crate::emoji_names::STEMS;
-use crate::wallpaper::{decode_png, png_header};
+use crate::emoji_picture::Picture;
 
 const PICTURE: u32 = 0xfe0f;
 const FRAME: u32 = 0x2b1b;
@@ -219,80 +219,12 @@ fn inked(tile: &[u8], width: usize) -> Option<[usize; 4]> {
     found.map(|[left, top, right, bottom]| [left, top, right + 1 - left, bottom + 1 - top])
 }
 
-#[expect(clippy::cast_precision_loss, reason = "sides of a small picture")]
-fn shares(from: usize, to: usize) -> Vec<Vec<(usize, f32)>> {
-    let step = from as f32 / to as f32;
-    (0..to)
-        .map(|at| {
-            let (start, end) = (at as f32 * step, (at + 1) as f32 * step);
-            (0..from)
-                .filter_map(|pixel| {
-                    let share = end.min((pixel + 1) as f32) - start.max(pixel as f32);
-                    (share > 0.0).then_some((pixel, share / step))
-                })
-                .collect()
-        })
-        .collect()
-}
-
 #[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "rounded and at most 255"
-)]
-pub fn draw(png: &[u8], tile: &mut [u8], width: usize) -> bool {
-    let Some([left, top, wide, high]) = (width > 0).then(|| inked(tile, width)).flatten() else {
+pub fn draw(picture: &Picture, tile: &mut [u8], width: usize) -> bool {
+    let Some(ink) = (width > 0).then(|| inked(tile, width)).flatten() else {
         return false;
     };
-    let Some((picture_width, picture_height)) = png_header(png) else {
-        return false;
-    };
-    let Ok((pixels, channels)) = decode_png(png, picture_width, picture_height) else {
-        return false;
-    };
-    let from = [picture_width as usize, picture_height as usize];
-    let to = if from[0] * high <= from[1] * wide {
-        [(from[0] * high / from[1]).max(1), high]
-    } else {
-        [wide, (from[1] * wide / from[0]).max(1)]
-    };
-    let start = [left + (wide - to[0]) / 2, top + (high - to[1]) / 2];
-    let (columns, rows) = (shares(from[0], to[0]), shares(from[1], to[1]));
     tile.fill(0);
-    for (y, row) in rows.iter().enumerate() {
-        for (x, column) in columns.iter().enumerate() {
-            let mut sum = [0.0_f32; 4];
-            for &(line, down) in row {
-                for &(pixel, across) in column {
-                    let at = (line * from[0] + pixel) * channels;
-                    let color = &pixels[at..at + channels];
-                    let (rgb, alpha) = match *color {
-                        [red, green, blue, alpha] => ([red, green, blue], alpha),
-                        [red, green, blue] => ([red, green, blue], u8::MAX),
-                        [gray, alpha] => ([gray; 3], alpha),
-                        [gray] => ([gray; 3], u8::MAX),
-                        _ => return false,
-                    };
-                    let alpha = f32::from(alpha) * down * across;
-                    for (sum, part) in sum.iter_mut().zip(rgb) {
-                        *sum = f32::from(part).mul_add(alpha, *sum);
-                    }
-                    sum[3] += alpha;
-                }
-            }
-            let [red, green, blue, alpha] = sum;
-            if alpha > 0.0 {
-                let at = ((start[1] + y) * width + start[0] + x) * 4;
-                let part = |sum: f32| (sum / alpha).round().min(255.0) as u8;
-                tile[at..at + 4].copy_from_slice(&[
-                    part(blue),
-                    part(green),
-                    part(red),
-                    alpha.round().min(255.0) as u8,
-                ]);
-            }
-        }
-    }
+    picture.glyph(tile, width, ink);
     true
 }

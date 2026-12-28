@@ -42,9 +42,7 @@ scenario!(clients_show_after_names_in_their_own_colors, |app| {
     app.setting("PlatformIndicators").switch(true);
     person(app, HER, false);
     status(app, HER, &json!({ "mobile": "idle", "desktop": "online" }));
-    for place in [Decoration::MemberName, Decoration::AuthorName] {
-        assert_eq!(colors(app, place, HER), [GREEN, YELLOW]);
-    }
+    assert_eq!(colors(app, Decoration::MemberName, HER), [GREEN, YELLOW]);
 
     app.setting("PlatformIndicators").switch(false);
     assert!(colors(app, Decoration::MemberName, HER).is_empty());

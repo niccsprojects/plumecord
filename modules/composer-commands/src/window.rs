@@ -83,7 +83,8 @@ fn field(tag: Hook, initial: &str, placeholder: &str, multiline: bool) -> Result
 
 fn section(title: &str, inner: &[Node]) -> Result<Node, UiError> {
     let section = column(Space::Sm)?;
-    section.insert(&text(title, TextStyle::Heading, None)?, None);
+    let title = text(title, TextStyle::Body, None)?;
+    section.insert(&parts::hint(title, &["text-sm", "bold"]), None);
     for node in inner {
         section.insert(node, None);
     }
@@ -97,10 +98,13 @@ impl Window {
             message: tag.message.replace("\\n", "\n"),
         });
         let root = column(Space::Md)?;
-        root.insert(
-            &section("Name", &[field(Hook::Name, &draft.name, "greet", false)?])?,
-            None,
-        );
+        let name = field(Hook::Name, &draft.name, "greet", false)?;
+        let name = if tag.is_none() {
+            parts::hint(name, &["focus"])
+        } else {
+            name
+        };
+        root.insert(&section("Name", &[name])?, None);
         root.insert(
             &section(
                 "Response",
@@ -113,7 +117,7 @@ impl Window {
         let guide = column(Space::Sm)?;
         let toggle = row()?;
         toggle.insert(
-            &button(Hook::Guide, "View Arguments guide", ButtonStyle::Secondary)?,
+            &button(Hook::Guide, "How arguments work", ButtonStyle::Secondary)?,
             None,
         );
         guide.insert(&toggle, None);
@@ -125,19 +129,16 @@ impl Window {
         );
         let save = Node::create(Hook::Save.into(), &save_button(tag.is_some(), true))?;
         footer.insert(&save, None);
-        let (title, subtitle) = if tag.is_some() {
-            ("Edit Tag", "Edit your custom command")
+        let title = if tag.is_some() {
+            "Edit Tag"
         } else {
-            (
-                "Create New Tag",
-                "Create a new tag which will be registered as a slash command",
-            )
+            "Create Tag"
         };
         let dialog = open_dialog(
             &Dialog {
                 title: title.to_owned(),
-                subtitle: Some(subtitle.to_owned()),
-                size: DialogSize::Medium,
+                subtitle: None,
+                size: DialogSize::Small,
             },
             &root,
             Some(&footer),

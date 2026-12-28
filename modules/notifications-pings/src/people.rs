@@ -240,7 +240,7 @@ pub async fn show_silenced() {
             choice(&name.unwrap_or_else(|| person.to_string()))
         })
         .collect();
-    let picked = choose(Some("People you silenced".to_owned()), None, rows).await;
+    let picked = choose(Some("Hear pings again from".to_owned()), None, rows).await;
     if let Some(&person) = picked
         .and_then(|at| usize::try_from(at).ok())
         .and_then(|at| people.get(at))

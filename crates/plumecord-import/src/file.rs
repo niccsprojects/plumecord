@@ -16,10 +16,14 @@ const FORMAT: u32 = 1;
 const KEY_LENGTH: usize = 16;
 const ID_DIGITS: std::ops::RangeInclusive<usize> = 17..=20;
 
-const LEFT: &str = "Left as they are";
-const ASKED: &str = "Needs your confirmation";
-const ON: &str = "Turned on";
-const TEXTS: &str = "Texts and addresses in this file";
+pub const LEFT: &str = "Left as they are";
+pub const ASKED: &str = "Needs your confirmation";
+pub const ON: &str = "Turned on";
+pub const OFF: &str = "Turned off";
+pub const LOST: &str = "Can't be undone";
+pub const THEMED: &str = "Themes";
+pub const MISSING: &str = "Not in this version of Plumecord";
+pub const TEXTS: &str = "Texts and addresses in this file";
 pub const NOTICED: &str = "Others can notice this";
 const NOTICES: [(&str, bool, &str); 14] = [
     ("SilentMessageToggle", false, "your messages ping again"),
@@ -764,14 +768,14 @@ pub fn load(
     let section = |title, note, lines| Section { title, note, lines };
     loading.report = [
         section(NOTICED, None, noticed),
-        section("Can't be undone", None, lost),
+        section(LOST, None, lost),
         section(
             ASKED,
             Some("Plumecord asks about each one before it turns on"),
             asked,
         ),
         section(ON, None, on),
-        section("Turned off", None, off),
+        section(OFF, None, off),
         section("Settings that change", None, changed),
         section("Lists that are replaced", None, replaced),
         section(
@@ -779,8 +783,8 @@ pub fn load(
             Some("They can end up in what you send or decide which website opens"),
             texts,
         ),
-        section("Themes", None, themes),
-        section("Not in this version of Plumecord", None, missing),
+        section(THEMED, None, themes),
+        section(MISSING, None, missing),
         section(LEFT, None, left),
     ]
     .into_iter()

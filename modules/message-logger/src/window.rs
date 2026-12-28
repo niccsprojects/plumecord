@@ -43,15 +43,12 @@ const AVATAR: u32 = 40;
 const LARGE_EMOJI: usize = 30;
 const PIECES: usize = 600;
 const LIST_HEIGHT: u32 = 420;
-const COPY_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M8 2h12a2 2 0 0 1 2 2v12h-2.5V4.5H8zM4 6h10a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2z"/></svg>"#;
-const REMOVE_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9 2h6l1 2h5v2.5H3V4h5zM5 8.5h14L18 22H6z"/></svg>"#;
 const JUMP_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 10.7h12.6l-4.4-4.4L13 4.5l7.5 7.5-7.5 7.5-1.8-1.8 4.4-4.4H3z"/></svg>"#;
-const PERSON_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 12a5 5 0 1 0 0-10 5 5 0 0 0 0 10zm0 2c-5 0-9 2.6-9 6v2h18v-2c0-3.4-4-6-9-6z"/></svg>"#;
 const MORE_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5 10a2 2 0 1 1 0 4 2 2 0 0 1 0-4zm7 0a2 2 0 1 1 0 4 2 2 0 0 1 0-4zm7 0a2 2 0 1 1 0 4 2 2 0 0 1 0-4z"/></svg>"#;
 const TABS: [(Tab, &str, &str); 4] = [
     (Tab::Deleted, "deleted", "Deleted"),
     (Tab::Edited, "edited", "Edited"),
-    (Tab::GhostPings, "ghost", "Ghost Pinged"),
+    (Tab::GhostPings, "ghost", "Ghost pings"),
     (Tab::All, "all", "All"),
 ];
 const NEWEST: &str = "newestFirst";
@@ -74,7 +71,6 @@ struct Window {
     root: Node,
     body: Node,
     tabs: Tabs,
-    sort: Node,
     tab: Tab,
     query: Query,
     pages: usize,
@@ -223,15 +219,6 @@ fn tabs(head: &Node) -> Option<Tabs> {
     Some(Tabs::Buttons(nodes))
 }
 
-fn sort_button(newest: bool) -> Component {
-    let label = if newest {
-        "Sort Oldest First"
-    } else {
-        "Sort Newest First"
-    };
-    parts::button(label, ButtonStyle::Secondary)
-}
-
 async fn footer(front: u64) -> String {
     let Kept { count, json, bots } = kept_rows(front, &Options::load()).await;
     let ending = if count == 1 { "" } else { "s" };
@@ -262,23 +249,26 @@ fn build(footer: String, filter: &str) -> Option<Window> {
         Hook::Window,
         &Component::Column(stack(Space::Md, Align::Stretch)),
     )?;
-    let head = line(Space::Md, true)?;
-    root.insert(&head, None);
-    let tabs = tabs(&head)?;
-    let newest = newest_first();
-    let sort = create(Hook::Sort, &sort_button(newest))?;
-    head.insert(&sort, None);
+    let head = line(Space::Sm, false)?;
     let search = create(
         Hook::Search,
         &Component::Input(Input {
             initial: filter.to_owned(),
-            placeholder: "Filter messages, like user: channel: server: has: before: after:"
-                .to_owned(),
+            placeholder: "Search, or user: channel: server: has: before: after:".to_owned(),
             style: InputStyle::Search,
             multiline: false,
         }),
     )?;
-    root.insert(&search, None);
+    head.insert(&search, None);
+    head.insert(
+        &glyph("More", MORE_ICON, Hook::Options, ButtonStyle::Secondary)?,
+        None,
+    );
+    root.insert(&head, None);
+    let bar = line(Space::Md, true)?;
+    let tabs = tabs(&bar)?;
+    root.insert(&bar, None);
+    let newest = newest_first();
     let body = create(
         Hook::Window,
         &Component::Column(stack(Space::Md, Align::Stretch)),
@@ -292,7 +282,6 @@ fn build(footer: String, filter: &str) -> Option<Window> {
         root,
         body,
         tabs,
-        sort,
         tab: TABS[0].0,
         query: parse_query(filter),
         pages: 1,
@@ -411,29 +400,10 @@ pub async fn event(tag: Hook, event: UiEvent) {
             .await;
         }
         (Hook::More, UiEvent::Press) => change(|window| window.pages += 1).await,
-        (Hook::Sort, UiEvent::Press) => {
-            change(|window| {
-                window.newest = !window.newest;
-                let _ = window.sort.update(&sort_button(window.newest));
-                let _ = storage::set(NEWEST, if window.newest { "true" } else { "false" });
-            })
-            .await;
-        }
-        (Hook::ClearVisible, UiEvent::Press) => clear_visible().await,
-        (Hook::SaveFile, UiEvent::Press) => files::save_log().await,
-        (Hook::ReadFile, UiEvent::Press) => files::read_log().await,
-        (Hook::ClearLog, UiEvent::Press) => {
-            confirm_clear().await;
-            refresh().await;
-        }
+        (Hook::Options, UiEvent::Press) => options().await,
         (Hook::Jump(row), UiEvent::Press) => {
             if let Some(link) = row_id(row).and_then(|id| link(id, &entry(id)?)) {
                 go(&link);
-            }
-        }
-        (Hook::Profile(row), UiEvent::Press) => {
-            if let Some(author) = row_id(row).and_then(entry).and_then(|entry| entry.author) {
-                go(&format!("https://discord.com/users/{author}"));
             }
         }
         (Hook::MoreOf(row), press) => {
@@ -444,18 +414,6 @@ pub async fn event(tag: Hook, event: UiEvent) {
             };
             if let Some(id) = row_id(row).filter(|_| asked) {
                 more(id).await;
-            }
-        }
-        (Hook::CopyText(row), UiEvent::Press) => {
-            if let Some(entry) = row_id(row).and_then(entry) {
-                copy(&entry.content);
-                toast("Copied the text");
-            }
-        }
-        (Hook::Forget(row), UiEvent::Press) => {
-            if let Some(id) = row_id(row) {
-                remove(id);
-                refresh().await;
             }
         }
         _ => {}
@@ -470,36 +428,109 @@ fn go(link: &str) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Wish {
+    Sort,
+    Save,
+    Read,
+    ClearVisible,
+    ClearAll,
+}
+
+async fn wished<T: Clone + Sync>(title: &str, rows: &[(&str, bool, T)]) -> Option<T> {
+    let options = rows
+        .iter()
+        .map(|(label, danger, _)| Choice {
+            label: (*label).to_owned(),
+            icon: None,
+            danger: *danger,
+        })
+        .collect();
+    let picked = choose(Some(title.to_owned()), None, options).await?;
+    let (.., wish) = rows.get(usize::try_from(picked).ok()?)?;
+    Some(wish.clone())
+}
+
+async fn options() {
+    let Some((newest, some)) = WINDOW.with_borrow(|window| {
+        window
+            .as_ref()
+            .map(|window| (window.newest, !window.rows.is_empty()))
+    }) else {
+        return;
+    };
+    let order = if newest {
+        "Oldest First"
+    } else {
+        "Newest First"
+    };
+    let mut rows = vec![
+        (order, false, Wish::Sort),
+        ("Save to File", false, Wish::Save),
+        ("Add from File", false, Wish::Read),
+    ];
+    if some {
+        rows.push(("Clear What's Shown", true, Wish::ClearVisible));
+    }
+    rows.push(("Clear Everything", true, Wish::ClearAll));
+    match wished(TITLE, &rows).await {
+        Some(Wish::Sort) => {
+            change(|window| {
+                window.newest = !window.newest;
+                let _ = storage::set(NEWEST, if window.newest { "true" } else { "false" });
+            })
+            .await;
+        }
+        Some(Wish::Save) => files::save_log().await,
+        Some(Wish::Read) => files::read_log().await,
+        Some(Wish::ClearVisible) => clear_visible().await,
+        Some(Wish::ClearAll) => {
+            confirm_clear().await;
+            refresh().await;
+        }
+        None => {}
+    }
+}
+
+#[derive(Clone)]
+enum Of {
+    Profile(u64),
+    Copy(String),
+    Forget,
+}
+
 async fn more(id: u64) {
     let Some(entry) = entry(id) else {
         return;
     };
-    let ids = [
-        ("Copy Message Link", link(id, &entry)),
-        ("Copy User ID", entry.author.map(|id| id.to_string())),
-        ("Copy Message ID", Some(id.to_string())),
-        ("Copy Channel ID", entry.channel.map(|id| id.to_string())),
-        ("Copy Server ID", entry.guild.map(|id| id.to_string())),
-    ];
-    let rows = ids
-        .into_iter()
-        .filter_map(|(label, value)| Some((label, value?)))
-        .collect::<Vec<_>>();
-    let options = rows
-        .iter()
-        .map(|(label, _)| Choice {
-            label: (*label).to_owned(),
-            icon: None,
-            danger: false,
-        })
-        .collect();
-    let picked = choose(Some(author_name(&entry)), None, options).await;
-    if let Some((label, value)) = picked
-        .and_then(|at| usize::try_from(at).ok())
-        .and_then(|at| rows.get(at))
-    {
-        copy(value);
-        toast(&label.replacen("Copy", "Copied", 1));
+    let number = |id: Option<u64>| id.map(|id| Of::Copy(id.to_string()));
+    let rows = [
+        ("Show Profile", entry.author.map(Of::Profile)),
+        ("Copy Text", Some(Of::Copy(entry.content.clone()))),
+        ("Copy Message Link", link(id, &entry).map(Of::Copy)),
+        ("Copy User ID", number(entry.author)),
+        ("Copy Message ID", number(Some(id))),
+        ("Copy Channel ID", number(entry.channel)),
+        ("Copy Server ID", number(entry.guild)),
+        ("Delete from Log", Some(Of::Forget)),
+    ]
+    .into_iter()
+    .filter_map(|(label, of)| {
+        let of = of?;
+        Some((label, matches!(of, Of::Forget), of))
+    })
+    .collect::<Vec<_>>();
+    match wished(&author_name(&entry), &rows).await {
+        Some(Of::Profile(author)) => go(&format!("https://discord.com/users/{author}")),
+        Some(Of::Copy(text)) => {
+            copy(&text);
+            toast("Copied");
+        }
+        Some(Of::Forget) => {
+            remove(id);
+            refresh().await;
+        }
+        None => {}
     }
 }
 
@@ -510,8 +541,9 @@ async fn clear_visible() {
         return;
     }
     let ending = if ids.len() == 1 { "" } else { "s" };
-    let text = format!("Are you sure you want to clear {} log{ending}?", ids.len());
-    if confirm("Clear Logs", text).await {
+    let title = format!("Clear {} message{ending}", ids.len());
+    let text = "They are deleted from the log. The chat stays as it is.".to_owned();
+    if confirm(&title, text).await {
         forget_all(&ids);
         refresh().await;
     }
@@ -681,7 +713,7 @@ fn named(author: Option<&Json>, entry: &Entry) -> String {
         .unwrap_or_else(|| "Someone".to_owned())
 }
 
-fn author_name(entry: &Entry) -> String {
+pub fn author_name(entry: &Entry) -> String {
     named(author_json(entry).as_ref(), entry)
 }
 
@@ -796,7 +828,7 @@ fn place(entry: &Entry, direct: &str) -> String {
     }
 }
 
-pub fn when(at: u64) -> String {
+fn when(at: u64) -> String {
     times::shown_ms(at, times::TimeStyle::DateAndClock)
 }
 
@@ -818,15 +850,8 @@ pub fn pictured_text(entry: &Entry, text: &str) -> String {
     names::within(entry, |names| markup::pictured(text, names, now()))
 }
 
-pub fn drawn_text(text: &str, style: TextStyle, deleted: bool) -> Option<Node> {
-    let said = |text: &str| {
-        let node = hinted(text, style, None, "message-body")?;
-        Some(if deleted {
-            hint(node, &["danger"])
-        } else {
-            node
-        })
-    };
+pub fn drawn_text(text: &str, style: TextStyle) -> Option<Node> {
+    let said = |text: &str| hinted(text, style, None, "message-body");
     let lines = text.lines().map(markup::pieces).collect::<Vec<_>>();
     let all = || lines.iter().flatten();
     let emoji = all()
@@ -895,22 +920,53 @@ fn card_text(entry: &Entry) -> String {
     texts.join("\n")
 }
 
-fn meta(entry: &Entry) -> String {
-    let what = entry.deleted_at.map_or_else(
-        || {
-            let at = entry.changes.last().map_or(0, |change| change.at);
-            format!("Edited {}", when(at))
-        },
-        |at| format!("Deleted {}", when(at)),
-    );
-    let ghost = if entry.ghost { " · Ghost ping" } else { "" };
-    format!("{} · {what}{ghost}", place(entry, "Direct message"))
+fn shown_at(entry: &Entry) -> u64 {
+    entry
+        .deleted_at
+        .unwrap_or_else(|| entry.changes.last().map_or(0, |change| change.at))
+}
+
+pub fn clock(at: u64) -> String {
+    times::shown_ms(at, times::TimeStyle::Clock)
+}
+
+pub fn day(at: u64) -> String {
+    const DAY_MS: u64 = 86_400_000;
+    let date = |at| times::shown_ms(at, times::TimeStyle::Date);
+    let (shown, now) = (date(at), now());
+    if shown == date(now) {
+        "Today".to_owned()
+    } else if shown == date(now.saturating_sub(DAY_MS)) {
+        "Yesterday".to_owned()
+    } else {
+        shown
+    }
+}
+
+fn meta(entry: &Entry, tab: Tab) -> String {
+    let what = match (tab, entry.deleted_at) {
+        (Tab::Deleted | Tab::GhostPings, _) => "",
+        (_, Some(_)) => "Deleted ",
+        (_, None) => "Edited ",
+    };
+    let ghost = if entry.ghost && tab != Tab::GhostPings {
+        ", ghost ping"
+    } else {
+        ""
+    };
+    format!(
+        "{what}{}, {}{ghost}",
+        clock(shown_at(entry)),
+        place(entry, "direct message")
+    )
 }
 
 fn earlier(entry: &Entry) -> impl Iterator<Item = String> {
-    entry.changes.iter().map(|change| {
+    let of = day(shown_at(entry));
+    let at = move |at| if day(at) == of { clock(at) } else { when(at) };
+    entry.changes.iter().map(move |change| {
         if change.removed {
-            return format!("Removed {} ({})", change.text, when(change.at));
+            return format!("Removed {} ({})", change.text, at(change.at));
         }
         let earlier = pictured_text(entry, &change.text);
         let earlier = if earlier.trim().is_empty() {
@@ -918,52 +974,20 @@ fn earlier(entry: &Entry) -> impl Iterator<Item = String> {
         } else {
             &earlier
         };
-        format!("{earlier} (edited {})", when(change.at))
+        format!("{earlier} (edited {})", at(change.at))
     })
 }
 
 fn actions(index: u32, row: &Shown) -> Option<Node> {
     let bar = line(Space::None, false)?;
     let linked = link(row.id, &row.entry).is_some();
-    let buttons = [
-        (
-            linked,
-            "Jump To Message",
-            JUMP_ICON,
-            Hook::Jump(index),
-            ButtonStyle::Secondary,
-        ),
-        (
-            row.entry.author.is_some(),
-            "Open user profile",
-            PERSON_ICON,
-            Hook::Profile(index),
-            ButtonStyle::Secondary,
-        ),
-        (
-            true,
-            "Copy Content",
-            COPY_ICON,
-            Hook::CopyText(index),
-            ButtonStyle::Secondary,
-        ),
-        (
-            true,
-            "More",
-            MORE_ICON,
-            Hook::MoreOf(index),
-            ButtonStyle::Secondary,
-        ),
-        (
-            true,
-            "Delete Log",
-            REMOVE_ICON,
-            Hook::Forget(index),
-            ButtonStyle::Danger,
-        ),
-    ];
-    for (_, label, icon, tag, style) in buttons.into_iter().filter(|(fits, ..)| *fits) {
-        bar.insert(&glyph(label, icon, tag, style)?, None);
+    for (label, icon, tag) in [
+        ("Jump to Message", JUMP_ICON, Hook::Jump(index)),
+        ("More", MORE_ICON, Hook::MoreOf(index)),
+    ] {
+        if linked || matches!(tag, Hook::MoreOf(_)) {
+            bar.insert(&glyph(label, icon, tag, ButtonStyle::Secondary)?, None);
+        }
     }
     Some(hint(bar, &["hover"]))
 }
@@ -1063,7 +1087,7 @@ fn add_media(column: &Node, entry: &Entry) -> Option<()> {
     };
     for text in embed_text(&snapshot) {
         column.insert(
-            &drawn_text(&pictured_text(entry, &text), TextStyle::Muted, false)?,
+            &drawn_text(&pictured_text(entry, &text), TextStyle::Muted)?,
             None,
         );
     }
@@ -1073,7 +1097,7 @@ fn add_media(column: &Node, entry: &Entry) -> Option<()> {
     Some(())
 }
 
-fn draw_row(index: u32, row: &Shown) -> Option<Node> {
+fn draw_row(index: u32, row: &Shown, tab: Tab) -> Option<Node> {
     let entry = &row.entry;
     let author = author_json(entry);
     let message = hint(
@@ -1093,12 +1117,12 @@ fn draw_row(index: u32, row: &Shown) -> Option<Node> {
     ) {
         message.insert(&hint(avatar, &["round"]), None);
     }
-    message.insert(&draw_words(row, author.as_ref())?, None);
+    message.insert(&draw_words(row, author.as_ref(), tab)?, None);
     message.insert(&actions(index, row)?, None);
     Some(message)
 }
 
-fn draw_words(row: &Shown, author: Option<&Json>) -> Option<Node> {
+fn draw_words(row: &Shown, author: Option<&Json>, tab: Tab) -> Option<Node> {
     let entry = &row.entry;
     let column = create(Hook::Window, &parts::column(Space::None, Align::Start))?;
     let head = line(Space::Sm, true)?;
@@ -1107,23 +1131,22 @@ fn draw_words(row: &Shown, author: Option<&Json>) -> Option<Node> {
         None,
     );
     head.insert(
-        &hinted(&meta(entry), TextStyle::Label, None, "message-time")?,
+        &hinted(&meta(entry, tab), TextStyle::Label, None, "message-time")?,
         None,
     );
     column.insert(&head, None);
-    let text = if entry.content.trim().is_empty() {
+    let content = if entry.content.trim().is_empty() {
         card_text(entry)
     } else {
         entry.content.clone()
     };
-    let shown = pictured_text(entry, &text);
-    let body = if shown.trim().is_empty() {
-        "(no text)"
-    } else {
-        &shown
-    };
-    let deleted = entry.deleted_at.is_some();
-    column.insert(&drawn_text(body, TextStyle::Body, deleted)?, None);
+    let shown = pictured_text(entry, &content);
+    let said = !shown.trim().is_empty();
+    if said {
+        column.insert(&drawn_text(&shown, TextStyle::Body)?, None);
+    } else if entry.attachments.is_empty() {
+        column.insert(&text("No text", TextStyle::Muted, None)?, None);
+    }
     if !entry.attachments.is_empty() {
         let files = entry
             .attachments
@@ -1143,21 +1166,26 @@ fn draw_words(row: &Shown, author: Option<&Json>) -> Option<Node> {
     }
     add_media(&column, entry)?;
     for version in earlier(entry) {
-        column.insert(&drawn_text(&version, TextStyle::Muted, false)?, None);
+        column.insert(&drawn_text(&version, TextStyle::Muted)?, None);
     }
     Some(column)
 }
 
 const fn empty_text(tab: Tab, searching: bool) -> &'static str {
     if searching {
-        return "No logged messages match the search.";
+        return "No logged message matches";
     }
     match tab {
-        Tab::All => "No deleted or edited messages yet.",
-        Tab::Deleted => "No deleted messages yet.",
-        Tab::Edited => "No edited messages yet.",
-        Tab::GhostPings => "No ghost pings yet.",
+        Tab::All => "No deleted or edited messages yet",
+        Tab::Deleted => "No deleted messages yet",
+        Tab::Edited => "No edited messages yet",
+        Tab::GhostPings => "No ghost pings yet",
     }
+}
+
+pub fn heading(day: &str) -> Option<Node> {
+    let label = hinted(day, TextStyle::Muted, None, "text-sm")?;
+    Some(hint(label, &["bold"]))
 }
 
 fn draw_list(tab: Tab, searching: bool, rows: &[Shown], more: bool) -> Option<Node> {
@@ -1195,8 +1223,14 @@ fn draw_list(tab: Tab, searching: bool, rows: &[Shown], more: bool) -> Option<No
         Hook::Window,
         &Component::Column(stack(Space::None, Align::Stretch)),
     )?;
+    let mut before = String::new();
     for (index, row) in (0..).zip(rows) {
-        list.insert(&draw_row(index, row)?, None);
+        let day = day(shown_at(&row.entry));
+        if day != before {
+            list.insert(&heading(&day)?, None);
+            before = day;
+        }
+        list.insert(&draw_row(index, row, tab)?, None);
     }
     scroll.insert(&list, None);
     if more {
@@ -1216,30 +1250,7 @@ fn draw_body(tab: Tab, searching: bool, rows: &[Shown], more: bool, footer: &str
         &Component::Column(stack(Space::Md, Align::Stretch)),
     )?;
     body.insert(&draw_list(tab, searching, rows, more)?, None);
-    body.insert(&create(Hook::Window, &Component::Divider)?, None);
-    let foot = line(Space::Sm, true)?;
-    foot.insert(&hinted(footer, TextStyle::Muted, None, "text-sm")?, None);
-    for (label, tag) in [
-        ("Save to File", Hook::SaveFile),
-        ("Add from File", Hook::ReadFile),
-    ] {
-        foot.insert(&button(label, tag, ButtonStyle::Secondary)?, None);
-    }
-    if !rows.is_empty() {
-        foot.insert(
-            &button(
-                "Clear Visible Logs",
-                Hook::ClearVisible,
-                ButtonStyle::Secondary,
-            )?,
-            None,
-        );
-    }
-    foot.insert(
-        &button("Clear All Logs", Hook::ClearLog, ButtonStyle::Danger)?,
-        None,
-    );
-    body.insert(&foot, None);
+    body.insert(&hinted(footer, TextStyle::Muted, None, "text-sm")?, None);
     Some(body)
 }
 

@@ -1,0 +1,880 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 00:00:00 +0100
+Subject: [PATCH 159/167] Blur every wallpaper, also one that plays
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/inject/src/blur.rs                     | 401 ++++++++++++++++++
+ crates/inject/src/main.rs                     |   1 +
+ crates/inject/src/player.rs                   |  68 ++-
+ crates/inject/src/still.rs                    |   6 +
+ crates/inject/tests/player.rs                 |   5 +-
+ crates/runtime-desktop/src/gpui/themes/tab.rs |  54 ++-
+ crates/runtime-desktop/src/video.rs           |  17 +-
+ crates/runtime-desktop/src/video/launch.rs    |   4 +-
+ crates/runtime-desktop/src/video/none.rs      |   2 +
+ crates/runtime-desktop/src/wallpaper.rs       |  17 +-
+ 10 files changed, 537 insertions(+), 38 deletions(-)
+ create mode 100644 crates/inject/src/blur.rs
+
+diff --git a/crates/inject/src/blur.rs b/crates/inject/src/blur.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e3b4a099f520644cb7acc6ebf80b63131f3a46af
+--- /dev/null
++++ b/crates/inject/src/blur.rs
+@@ -0,0 +1,401 @@
++use std::ptr;
++
++use plumecord_themes::player::Report;
++
++use crate::{
++   appid::Guid,
++   player::say,
++   still::{
++      Com,
++      Hr,
++      Raw,
++      export,
++      module,
++      out_com,
++   },
++};
++
++const CODE: &str = "
++cbuffer Plan : register(b0) { float2 stride; float sigma; float level; };
++Texture2D picture : register(t0);
++SamplerState sampling : register(s0);
++void cover(uint id : SV_VertexID, out float4 at : SV_Position, out float2 uv : TEXCOORD) {
++   uv = float2((id << 1) & 2, id & 2);
++   at = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
++}
++float4 soften(float4 at : SV_Position, float2 uv : TEXCOORD) : SV_Target {
++   float3 sum = picture.SampleLevel(sampling, uv, level).rgb;
++   float all = 1;
++   int reach = (int)ceil(sigma * 3);
++   [loop] for (int i = 1; i <= reach; i += 2) {
++      float near = exp(-(i * i) / (2 * sigma * sigma));
++      float far = exp(-((i + 1) * (i + 1)) / (2 * sigma * sigma));
++      float share = near + far;
++      float2 by = (i + far / share) * stride;
++      sum += share * (picture.SampleLevel(sampling, uv + by, level).rgb
++         + picture.SampleLevel(sampling, uv - by, level).rgb);
++      all += share * 2;
++   }
++   return float4(sum / all, 1);
++}";
++const BGRA: u32 = 87;
++const HALVES: u32 = 10;
++const SHADER_RESOURCE: u32 = 8;
++const RENDER_TARGET: u32 = 0x20;
++const CONSTANTS: u32 = 4;
++const MAKES_MIPS: u32 = 1;
++const LINEAR: u32 = 0x15;
++const CLAMP: u32 = 3;
++const NEVER: u32 = 1;
++const TRIANGLES: u32 = 4;
++const MOST_HALVINGS: u32 = 4;
++const ENOUGH: f32 = 2.0;
++const TIGHTEST: f32 = 0.5;
++const WHOLE: f32 = 100_000.0;
++const IID_TEXTURE: Guid = Guid::new(0x6F15_AAF2_D208_4E89_9AB4_4895_35D3_4F9C);
++
++type Compile = unsafe extern "system" fn(
++   *const u8,
++   usize,
++   *const u8,
++   Raw,
++   Raw,
++   *const u8,
++   *const u8,
++   u32,
++   u32,
++   *mut Raw,
++   *mut Raw,
++) -> Hr;
++type Shader = unsafe extern "system" fn(Raw, Raw, usize, Raw, *mut Raw) -> Hr;
++
++#[repr(C)]
++struct TextureDesc {
++   width:  u32,
++   height: u32,
++   mips:   u32,
++   layers: u32,
++   format: u32,
++   sample: [u32; 2],
++   usage:  u32,
++   bind:   u32,
++   access: u32,
++   misc:   u32,
++}
++
++#[repr(C)]
++struct BufferDesc {
++   bytes:  u32,
++   usage:  u32,
++   bind:   u32,
++   access: u32,
++   misc:   u32,
++   stride: u32,
++}
++
++#[repr(C)]
++struct SamplerDesc {
++   filter:  u32,
++   address: [u32; 3],
++   bias:    f32,
++   most:    u32,
++   compare: u32,
++   border:  [f32; 4],
++   levels:  [f32; 2],
++}
++
++#[repr(C)]
++struct Pass {
++   step:  [f32; 2],
++   sigma: f32,
++   level: f32,
++}
++
++struct Sheet {
++   texture: Com,
++   view:    Com,
++   size:    (u32, u32),
++}
++
++struct Room {
++   whole:  Sheet,
++   across: Sheet,
++   down:   Sheet,
++   halved: u32,
++}
++
++struct Blur {
++   device:    Com,
++   context:   Com,
++   cover:     Com,
++   soften:    Com,
++   sampler:   Com,
++   constants: Com,
++   room:      Option<Room>,
++   sigma:     f32,
++}
++
++fn halvings(sigma: f32) -> u32 {
++   (1..=MOST_HALVINGS)
++      .rev()
++      .find(|count| sigma >= f32::from(1_u16 << count) * ENOUGH)
++      .unwrap_or(1)
++}
++
++fn narrowed(sigma: f32, halved: u32) -> f32 {
++   let times = f32::from(1_u16 << halved);
++   let square = times * times;
++   let done = (square - 1.0) / 12.0 + square / 6.0;
++   (sigma.mul_add(sigma, -done).max(0.0).sqrt() / times).max(TIGHTEST)
++}
++
++impl Blur {
++   fn new(device: &Com, context: &Com) -> Option<Self> {
++      let compile: Compile = unsafe { export(module("d3dcompiler_47.dll")?, b"D3DCompile\0")? };
++      let code = |entry: &[u8], target: &[u8]| {
++         out_com(|out| unsafe {
++            compile(
++               CODE.as_ptr(),
++               CODE.len(),
++               ptr::null(),
++               ptr::null_mut(),
++               ptr::null_mut(),
++               entry.as_ptr(),
++               target.as_ptr(),
++               0,
++               0,
++               out,
++               ptr::null_mut(),
++            )
++         })
++      };
++      let shader = |slot: usize, code: &Com| {
++         let bytes: unsafe extern "system" fn(Raw) -> Raw = unsafe { code.slot(3) };
++         let len: unsafe extern "system" fn(Raw) -> usize = unsafe { code.slot(4) };
++         let make: Shader = unsafe { device.slot(slot) };
++         out_com(|out| unsafe { make(device.0, bytes(code.0), len(code.0), ptr::null_mut(), out) })
++      };
++      let cover = shader(12, &code(b"cover\0", b"vs_4_0\0")?)?;
++      let soften = shader(15, &code(b"soften\0", b"ps_4_0\0")?)?;
++      let desc = SamplerDesc {
++         filter:  LINEAR,
++         address: [CLAMP; 3],
++         bias:    0.0,
++         most:    1,
++         compare: NEVER,
++         border:  [0.0; 4],
++         levels:  [0.0, f32::MAX],
++      };
++      let sampler: unsafe extern "system" fn(Raw, *const SamplerDesc, *mut Raw) -> Hr =
++         unsafe { device.slot(23) };
++      let sampler = out_com(|out| unsafe { sampler(device.0, &raw const desc, out) })?;
++      let desc = BufferDesc {
++         bytes:  u32::try_from(size_of::<Pass>()).ok()?,
++         usage:  0,
++         bind:   CONSTANTS,
++         access: 0,
++         misc:   0,
++         stride: 0,
++      };
++      let buffer: unsafe extern "system" fn(Raw, *const BufferDesc, Raw, *mut Raw) -> Hr =
++         unsafe { device.slot(3) };
++      let constants =
++         out_com(|out| unsafe { buffer(device.0, &raw const desc, ptr::null_mut(), out) })?;
++      Some(Self {
++         device: device.again()?,
++         context: context.again()?,
++         cover,
++         soften,
++         sampler,
++         constants,
++         room: None,
++         sigma: 0.0,
++      })
++   }
++
++   fn sheet(&self, size: (u32, u32), format: u32, mips: u32) -> Option<Sheet> {
++      let desc = TextureDesc {
++         width: size.0,
++         height: size.1,
++         mips,
++         layers: 1,
++         format,
++         sample: [1, 0],
++         usage: 0,
++         bind: SHADER_RESOURCE | RENDER_TARGET,
++         access: 0,
++         misc: if mips > 1 { MAKES_MIPS } else { 0 },
++      };
++      let create: unsafe extern "system" fn(Raw, *const TextureDesc, Raw, *mut Raw) -> Hr =
++         unsafe { self.device.slot(5) };
++      let texture =
++         out_com(|out| unsafe { create(self.device.0, &raw const desc, ptr::null_mut(), out) })?;
++      let view: unsafe extern "system" fn(Raw, Raw, Raw, *mut Raw) -> Hr =
++         unsafe { self.device.slot(7) };
++      let view = out_com(|out| unsafe { view(self.device.0, texture.0, ptr::null_mut(), out) })?;
++      Some(Sheet {
++         texture,
++         view,
++         size,
++      })
++   }
++
++   #[expect(
++      clippy::cast_precision_loss,
++      reason = "a share and a side of a picture"
++   )]
++   fn room(&mut self, size: (u32, u32), soft: u32) -> Option<Raw> {
++      let sigma = soft as f32 / WHOLE * size.1 as f32;
++      let halved = halvings(sigma);
++      self.sigma = narrowed(sigma, halved);
++      if self
++         .room
++         .as_ref()
++         .is_none_or(|room| room.whole.size != size || room.halved != halved)
++      {
++         self.room = None;
++         let small = ((size.0 >> halved).max(1), (size.1 >> halved).max(1));
++         self.room = Some(Room {
++            whole: self.sheet(size, BGRA, halved + 1)?,
++            across: self.sheet(small, HALVES, 1)?,
++            down: self.sheet(small, HALVES, 1)?,
++            halved,
++         });
++      }
++      self.room.as_ref().map(|room| room.whole.texture.0)
++   }
++
++   #[expect(clippy::cast_precision_loss, reason = "a side of a picture")]
++   fn pass(&self, from: &Com, into: &Com, size: (u32, u32), pass: &Pass) -> Option<()> {
++      let context = &self.context;
++      let target: unsafe extern "system" fn(Raw, Raw, Raw, *mut Raw) -> Hr =
++         unsafe { self.device.slot(9) };
++      let target = out_com(|out| unsafe { target(self.device.0, into.0, ptr::null_mut(), out) })?;
++      let port = [0.0, 0.0, size.0 as f32, size.1 as f32, 0.0, 1.0];
++      let none: Raw = ptr::null_mut();
++      unsafe {
++         let update: unsafe extern "system" fn(Raw, Raw, u32, *const u32, *const Pass, u32, u32) =
++            context.slot(48);
++         update(context.0, self.constants.0, 0, ptr::null(), pass, 0, 0);
++         let targets: unsafe extern "system" fn(Raw, u32, *const Raw, Raw) = context.slot(33);
++         targets(context.0, 1, &raw const target.0, none);
++         let ports: unsafe extern "system" fn(Raw, u32, *const [f32; 6]) = context.slot(44);
++         ports(context.0, 1, &raw const port);
++         let shape: unsafe extern "system" fn(Raw, u32) = context.slot(24);
++         shape(context.0, TRIANGLES);
++         let vertex: unsafe extern "system" fn(Raw, Raw, *const Raw, u32) = context.slot(11);
++         vertex(context.0, self.cover.0, ptr::null(), 0);
++         let pixel: unsafe extern "system" fn(Raw, Raw, *const Raw, u32) = context.slot(9);
++         pixel(context.0, self.soften.0, ptr::null(), 0);
++         let constants: unsafe extern "system" fn(Raw, u32, u32, *const Raw) = context.slot(16);
++         constants(context.0, 0, 1, &raw const self.constants.0);
++         let samplers: unsafe extern "system" fn(Raw, u32, u32, *const Raw) = context.slot(10);
++         samplers(context.0, 0, 1, &raw const self.sampler.0);
++         let views: unsafe extern "system" fn(Raw, u32, u32, *const Raw) = context.slot(8);
++         views(context.0, 0, 1, &raw const from.0);
++         let draw: unsafe extern "system" fn(Raw, u32, u32) = context.slot(13);
++         draw(context.0, 3, 0);
++         views(context.0, 0, 1, &raw const none);
++         targets(context.0, 0, ptr::null(), none);
++      }
++      Some(())
++   }
++
++   #[expect(clippy::cast_precision_loss, reason = "a side of a picture")]
++   fn finish(&self, into: &Com) -> Option<()> {
++      let room = self.room.as_ref()?;
++      let into = into.query(&IID_TEXTURE)?;
++      let mips: unsafe extern "system" fn(Raw, Raw) = unsafe { self.context.slot(54) };
++      unsafe { mips(self.context.0, room.whole.view.0) };
++      let small = room.across.size;
++      let pass = |step: [f32; 2], sigma: f32, level: u32| {
++         Pass {
++            step,
++            sigma,
++            level: level as f32,
++         }
++      };
++      self.pass(
++         &room.whole.view,
++         &room.across.texture,
++         small,
++         &pass([1.0 / small.0 as f32, 0.0], self.sigma, room.halved),
++      )?;
++      self.pass(
++         &room.across.view,
++         &room.down.texture,
++         small,
++         &pass([0.0, 1.0 / small.1 as f32], self.sigma, 0),
++      )?;
++      self.pass(
++         &room.down.view,
++         &into,
++         room.whole.size,
++         &pass([0.0; 2], 0.0, 0),
++      )
++   }
++}
++
++pub struct Soft {
++   pub amount: u32,
++   blur:       Option<Blur>,
++   sharp:      bool,
++}
++
++impl Soft {
++   pub const fn new(amount: u32) -> Self {
++      Self {
++         amount,
++         blur: None,
++         sharp: false,
++      }
++   }
++
++   pub fn room(&mut self, device: &Com, context: &Com, size: (u32, u32)) -> Option<Raw> {
++      if self.amount == 0 {
++         self.blur = None;
++         return None;
++      }
++      if self.sharp {
++         return None;
++      }
++      if self.blur.is_none() {
++         self.blur = Blur::new(device, context);
++      }
++      let room = self
++         .blur
++         .as_mut()
++         .and_then(|blur| blur.room(size, self.amount));
++      if room.is_none() {
++         self.sharpen();
++      }
++      room
++   }
++
++   fn sharpen(&mut self) {
++      self.sharp = true;
++      self.blur = None;
++      let _ = say(Report::Sharp);
++   }
++
++   pub fn give_up(&mut self) -> bool {
++      let blurred = self.blur.is_some();
++      if blurred {
++         self.sharpen();
++      }
++      blurred
++   }
++
++   pub fn finish(&self, into: &Com) -> bool {
++      self
++         .blur
++         .as_ref()
++         .is_some_and(|blur| blur.finish(into).is_some())
++   }
++
++   pub fn trim(&mut self) {
++      if let Some(blur) = &mut self.blur {
++         blur.room = None;
++      }
++   }
++}
+diff --git a/crates/inject/src/main.rs b/crates/inject/src/main.rs
+index 9b2563e04017a8921cffbfc010db3e5d7bba5486..1e282bdfda509f8e9c45dd8798c4d282a8afc955 100644
+--- a/crates/inject/src/main.rs
++++ b/crates/inject/src/main.rs
+@@ -26,6 +26,7 @@
+ 
+ #[cfg(windows)] mod appid;
+ #[cfg(windows)] mod behind;
++#[cfg(windows)] mod blur;
+ #[cfg(windows)] mod channel;
+ #[cfg(windows)] mod choice;
+ #[cfg(windows)] mod discord;
+diff --git a/crates/inject/src/player.rs b/crates/inject/src/player.rs
+index 56685f3d909e80fa613b8c05dab435b2de37a71c..0859f1487a3e468f3f5fc0f443cb5fa882d2d0a1 100644
+--- a/crates/inject/src/player.rs
++++ b/crates/inject/src/player.rs
+@@ -36,6 +36,7 @@ use std::{
+ use plumecord_themes::{
+    player::{
+       Command,
++      MOST_BLUR,
+       Report,
+       Tally,
+       target,
+@@ -48,6 +49,7 @@ use plumecord_themes::{
+ 
+ use crate::{
+    appid::Guid,
++   blur::Soft,
+    still::{
+       AV01,
+       Api,
+@@ -441,6 +443,10 @@ fn play(args: &[OsString]) -> Result<(), VideoError> {
+          .ok_or(VideoError::Missing)
+    };
+    let (file, surface) = (number(0)?, number(1)?);
++   let soft = args
++      .get(2)
++      .and_then(|arg| arg.to_str()?.parse::<u32>().ok())
++      .map_or(0, |soft| soft.min(MOST_BLUR));
+    let mut file = unsafe { File::from_raw_handle(ptr::with_exposed_provenance_mut(file)) };
+    let len = file.metadata().map_err(|_| VideoError::Missing)?.len();
+    if !video::allowed(video::measure(&mut file, len)?) {
+@@ -487,7 +493,7 @@ fn play(args: &[OsString]) -> Result<(), VideoError> {
+       media,
+       board,
+       manager,
+-      out: Out::new(device, surface)?,
++      out: Out::new(device, surface, soft)?,
+       timer,
+       decoding: None,
+       playing: false,
+@@ -495,6 +501,7 @@ fn play(args: &[OsString]) -> Result<(), VideoError> {
+       next: 0,
+       wanted: None,
+       said: false,
++      redraw: None,
+       tally: Tally::default(),
+    }
+    .run()
+@@ -513,7 +520,7 @@ fn listen(board: Arc<Board>) {
+    });
+ }
+ 
+-fn say(report: Report) -> Result<(), VideoError> {
++pub fn say(report: Report) -> Result<(), VideoError> {
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{report}")
+       .and_then(|()| out.flush())
+@@ -532,6 +539,7 @@ struct Show {
+    next:     i64,
+    wanted:   Option<(u32, u32)>,
+    said:     bool,
++   redraw:   Option<bool>,
+    tally:    Tally,
+ }
+ 
+@@ -557,6 +565,17 @@ impl Show {
+          if told {
+             continue;
+          }
++         if self.playing {
++            self.redraw = None;
++         }
++         if let Some(release) = self.redraw.filter(|_| head.is_some()) {
++            self.redraw = None;
++            self.show_again()?;
++            if release {
++               self.release();
++            }
++            continue;
++         }
+          let first = !self.said;
+          let Some(at) = head
+             .filter(|_| self.playing || first)
+@@ -613,10 +632,32 @@ impl Show {
+             self.release();
+          },
+          Command::Size(size) => self.wanted = Some(size),
++         Command::Blur(soft) => {
++            if self.out.soft.amount != soft {
++               self.out.soft.amount = soft;
++               if !self.playing && self.said {
++                  let released = self.decoding.is_none();
++                  if released {
++                     self.decode()?;
++                  }
++                  self.redraw = Some(released || self.redraw == Some(true));
++               }
++            }
++         },
+       }
+       Ok(())
+    }
+ 
++   fn show_again(&mut self) -> Result<(), VideoError> {
++      let Some(frame) = lock(&self.board.shared).frames.pop_front() else {
++         return Ok(());
++      };
++      let source = frame.shape.shown();
++      self.out.show(&frame, self.wanted.unwrap_or(source))?;
++      lock(&self.board.shared).frames.push_front(frame);
++      Ok(())
++   }
++
+    fn release(&mut self) {
+       let mut shared = lock(&self.board.shared);
+       shared.turn += 1;
+@@ -910,10 +951,11 @@ struct Out {
+    chain:     Option<(Com, (u32, u32))>,
+    engine:    Option<Processor>,
+    told:      Option<(u32, u32)>,
++   soft:      Soft,
+ }
+ 
+ impl Out {
+-   fn new(device: Com, surface: usize) -> Result<Self, VideoError> {
++   fn new(device: Com, surface: usize, soft: u32) -> Result<Self, VideoError> {
+       let immediate: unsafe extern "system" fn(Raw, *mut Raw) = unsafe { device.slot(40) };
+       let immediate = out_com(|out| {
+          unsafe { immediate(device.0, out) };
+@@ -945,11 +987,13 @@ impl Out {
+          chain: None,
+          engine: None,
+          told: None,
++         soft: Soft::new(soft),
+       })
+    }
+ 
+    fn trim(&mut self) {
+       self.engine = None;
++      self.soft.trim();
+       let flush: unsafe extern "system" fn(Raw) = unsafe { self.immediate.slot(111) };
+       unsafe { flush(self.immediate.0) };
+       let trim: unsafe extern "system" fn(Raw) = unsafe { self.dxgi.slot(17) };
+@@ -1071,10 +1115,19 @@ impl Out {
+    }
+ 
+    fn show(&mut self, frame: &Frame, wanted: (u32, u32)) -> Result<(), VideoError> {
++      let drawn = self.draw(frame, wanted);
++      if drawn.is_err() && self.soft.give_up() {
++         return self.draw(frame, wanted);
++      }
++      drawn
++   }
++
++   fn draw(&mut self, frame: &Frame, wanted: (u32, u32)) -> Result<(), VideoError> {
+       let size = target(frame.shape.shown(), wanted);
+       let told = *self.told.get_or_insert(frame.shape.shown());
+       self.chain(size, told)?;
+       self.engine(&frame.shape, size).ok_or(VideoError::Codec)?;
++      let room = self.soft.room(&self.device, &self.immediate, size);
+       let (Some((chain, _)), Some(engine)) = (&self.chain, &self.engine) else {
+          return Err(VideoError::Failed);
+       };
+@@ -1112,7 +1165,13 @@ impl Out {
+       let output: unsafe extern "system" fn(Raw, Raw, Raw, *const OutputView, *mut Raw) -> Hr =
+          unsafe { self.video.slot(9) };
+       let output = out_com(|out| unsafe {
+-         output(self.video.0, back.0, engine.list.0, &raw const into, out)
++         output(
++            self.video.0,
++            room.unwrap_or(back.0),
++            engine.list.0,
++            &raw const into,
++            out,
++         )
+       })
+       .ok_or(VideoError::Codec)?;
+       let lane = Lane {
+@@ -1140,6 +1199,7 @@ impl Out {
+             1,
+             &raw const lane,
+          ) >= 0
++            && (room.is_none() || self.soft.finish(&back))
+             && present(chain.0, 0, 0) >= 0
+       };
+       if done {
+diff --git a/crates/inject/src/still.rs b/crates/inject/src/still.rs
+index 8689441f093a05c970798beaad9f07f0cf667208..622058f86dd54ebc2f72cd56d7c9c5228beb499e 100644
+--- a/crates/inject/src/still.rs
++++ b/crates/inject/src/still.rs
+@@ -315,6 +315,12 @@ impl Com {
+       }
+    }
+ 
++   pub fn again(&self) -> Option<Self> {
++      let hold: unsafe extern "system" fn(Raw) -> u32 = unsafe { self.slot(1) };
++      unsafe { hold(self.0) };
++      Self::new(self.0)
++   }
++
+    pub fn query(&self, iid: &Guid) -> Option<Self> {
+       let mut out = ptr::null_mut();
+       let query: unsafe extern "system" fn(Raw, *const Guid, *mut Raw) -> Hr =
+diff --git a/crates/inject/tests/player.rs b/crates/inject/tests/player.rs
+index 3f17b2dda6264c6720f794193ecc7b74202a561d..bbab65bf656164b7eec46d9ee3bdc4bb9dce01d7 100644
+--- a/crates/inject/tests/player.rs
++++ b/crates/inject/tests/player.rs
+@@ -81,7 +81,7 @@ fn start(video: &str) -> Child {
+    let surface = Owned::new(raw).expect("a surface");
+    let file = File::open(Path::new(env!("CARGO_MANIFEST_DIR")).join(video)).expect("a file");
+    let helper = Path::new(env!("CARGO_BIN_EXE_phoenix-inject"));
+-   launch::start(helper, &file, &surface).expect("a player")
++   launch::start(helper, &file, &surface, 0).expect("a player")
+ }
+ 
+ fn ended(child: &Child) -> i32 {
+@@ -143,8 +143,11 @@ fn the_player_is_confined_plays_and_leaves_with_its_pipe() {
+    for command in [
+       Command::Size((160, 90)),
+       Command::Play,
++      Command::Blur(2_000),
+       Command::Pause,
++      Command::Blur(1_000),
+       Command::Release,
++      Command::Blur(500),
+       Command::Play,
+    ] {
+       writeln!(child.input.as_ref().expect("an input"), "{command}").expect("a pipe");
+diff --git a/crates/runtime-desktop/src/gpui/themes/tab.rs b/crates/runtime-desktop/src/gpui/themes/tab.rs
+index 7aaf4c6dcdc61b16c96055492c1884fbbf9cd7a3..482dc7fbdee4f305f8a44fe96c892d436286f87e 100644
+--- a/crates/runtime-desktop/src/gpui/themes/tab.rs
++++ b/crates/runtime-desktop/src/gpui/themes/tab.rs
+@@ -144,7 +144,7 @@ const PLACES: usize = 41;
+ const ACCENT_NOTE: &str = "First the theme's own accent, then a color you pick yourself";
+ const OFF_STILL: &str = "Off shows a still picture";
+ const MOVING_NOTE: &str = "Pauses when hidden, on battery or with Windows animations off";
+-const STILL_NOTE: &str = "HDR screens show a still picture, and only that can be blurred";
++const STILL_NOTE: &str = "HDR screens show a still picture";
+ const BROKEN_NOTE: &str = "Nothing was deleted, they are still in the themes folder";
+ const HARD: &str = "Some text is hard to read over this picture. Raise Panels over it";
+ const NO_WALLPAPERS: &str = "Wallpapers are off on this Discord version";
+@@ -1383,35 +1383,33 @@ fn wallpaper_controls(
+          |at| live((acts.dim)(at as f32 / (DIMS - 1) as f32 * 0.9)),
+       ),
+    ));
+-   if !wallpaper.plays() {
+-      let blur = step_blur(wallpaper.blur);
+-      let value = if blur == 0 {
+-         "Off".to_owned()
+-      } else {
+-         format!("{blur} px")
+-      };
+-      rows.push(control_row(
++   let blur = step_blur(wallpaper.blur);
++   let value = if blur == 0 {
++      "Off".to_owned()
++   } else {
++      format!("{blur} px")
++   };
++   rows.push(control_row(
++      b,
++      Line {
++         title: "Blur",
++         value: Some(&value),
++         marked: true,
++         ..Line::default()
++      },
++      slider(
+          b,
+-         Line {
+-            title: "Blur",
+-            value: Some(&value),
+-            marked: true,
+-            ..Line::default()
++         &Slider {
++            name:  "blur",
++            unit:  (0.0, 1.0),
++            count: BLURS.len(),
++            at:    BLURS.iter().position(|step| *step == blur).unwrap_or(0),
++            marks: &[(0, "Off"), (BLURS.len() - 1, "40 px")],
++            tint:  None,
+          },
+-         slider(
+-            b,
+-            &Slider {
+-               name:  "blur",
+-               unit:  (0.0, 1.0),
+-               count: BLURS.len(),
+-               at:    BLURS.iter().position(|step| *step == blur).unwrap_or(0),
+-               marks: &[(0, "Off"), (BLURS.len() - 1, "40 px")],
+-               tint:  None,
+-            },
+-            |at| live((acts.blur)(BLURS[at.min(BLURS.len() - 1)])),
+-         ),
+-      ));
+-   }
++         |at| live((acts.blur)(BLURS[at.min(BLURS.len() - 1)])),
++      ),
++   ));
+    if ui.moving || wallpaper.video {
+       rows.push(b.switch_setting(
+          "plumecord-theme-animate",
+diff --git a/crates/runtime-desktop/src/video.rs b/crates/runtime-desktop/src/video.rs
+index cb4704e5d9174fd39f739e0b7069ae7fb94dbc41..83960045a4e7180125840782e75785825a5f2bbc 100644
+--- a/crates/runtime-desktop/src/video.rs
++++ b/crates/runtime-desktop/src/video.rs
+@@ -105,6 +105,7 @@ struct Live {
+ 
+ enum Event {
+    Want,
++   Soft,
+    Report(u64, Report),
+    Ended(u64),
+    Lost(u64, String),
+@@ -127,6 +128,7 @@ static WANTED: AtomicBool = AtomicBool::new(false);
+ static COVERING: AtomicBool = AtomicBool::new(false);
+ static CHILD: AtomicIsize = AtomicIsize::new(0);
+ static PARENT: AtomicIsize = AtomicIsize::new(0);
++static SOFT: AtomicU32 = AtomicU32::new(0);
+ static SHOWN: AtomicU64 = AtomicU64::new(0);
+ static MISSED: AtomicU32 = AtomicU32::new(0);
+ static PAGE: AtomicBool = AtomicBool::new(false);
+@@ -191,6 +193,12 @@ pub fn follow(want: Option<Want>) {
+    }
+ }
+ 
++pub fn soften(soft: u32) {
++   if SOFT.swap(soft, Ordering::AcqRel) != soft && wanted() {
++      send(Event::Soft);
++   }
++}
++
+ fn reason(error: VideoError) -> String {
+    match error {
+       VideoError::Failed => "the player failed".to_owned(),
+@@ -276,6 +284,9 @@ impl Director {
+                self.why = None;
+             }
+          },
++         Event::Soft => {
++            self.act(Step::Tell(Command::Blur(SOFT.load(Ordering::Acquire))));
++         },
+          Event::Report(run, Report::Ready(source)) if run == self.run => {
+             let Some(handle) = self.handle.clone() else {
+                return;
+@@ -298,6 +309,9 @@ impl Director {
+                crate::redraw::invalidate_or_fallback(&[Target::Wallpaper]);
+             }
+          },
++         Event::Report(run, Report::Sharp) if run == self.run => {
++            log::warn!("video wallpaper: the graphics card can't blur it, so it plays sharp");
++         },
+          Event::Report(run, Report::Late(late)) if run == self.run => {
+             log::info!("video wallpaper: {late}");
+          },
+@@ -486,7 +500,8 @@ impl Director {
+          log::warn!("video wallpaper: {error}");
+          VideoError::Failed
+       })?;
+-      let mut child = launch::start(&helper, &file, &handle).map_err(|error| {
++      let soft = SOFT.load(Ordering::Acquire);
++      let mut child = launch::start(&helper, &file, &handle, soft).map_err(|error| {
+          log::warn!("video wallpaper: the player didn't start: {error}");
+          VideoError::Failed
+       })?;
+diff --git a/crates/runtime-desktop/src/video/launch.rs b/crates/runtime-desktop/src/video/launch.rs
+index 702f8a5a38171b207a921ec4cd3cc87a88958b74..ef083aa7c04e03e112916e1bc29c8f029c92b002 100644
+--- a/crates/runtime-desktop/src/video/launch.rs
++++ b/crates/runtime-desktop/src/video/launch.rs
+@@ -254,7 +254,7 @@ impl Drop for Attributes {
+    }
+ }
+ 
+-pub fn start(helper: &Path, file: &File, surface: &Owned) -> io::Result<Child> {
++pub fn start(helper: &Path, file: &File, surface: &Owned, soft: u32) -> io::Result<Child> {
+    let (input, tell) = pipe(true)?;
+    let (output, reports) = pipe(false)?;
+    let file = lent(file.as_raw_handle(), READ_FILE, 0)?;
+@@ -287,7 +287,7 @@ pub fn start(helper: &Path, file: &File, surface: &Owned) -> io::Result<Child> {
+    let name: Vec<u16> = helper.as_os_str().encode_wide().chain([0]).collect();
+    let mut command: Vec<u16> = std::iter::once(u16::from(b'"'))
+       .chain(helper.as_os_str().encode_wide())
+-      .chain(format!("\" {PLAYER_ARG} {} {}\0", file.0, surface.0).encode_utf16())
++      .chain(format!("\" {PLAYER_ARG} {} {} {soft}\0", file.0, surface.0).encode_utf16())
+       .collect();
+    let mut made = Made {
+       handle:    ptr::null_mut(),
+diff --git a/crates/runtime-desktop/src/video/none.rs b/crates/runtime-desktop/src/video/none.rs
+index 40f9d3a835c708a451a94c7e5ae68c44ff5f9af9..44d9a214790569a48f64559e0ffe996e4755cf5b 100644
+--- a/crates/runtime-desktop/src/video/none.rs
++++ b/crates/runtime-desktop/src/video/none.rs
+@@ -14,4 +14,6 @@ pub const fn trouble(_: &str) -> Option<&'static str> {
+    None
+ }
+ 
++pub const fn soften(_: u32) {}
++
+ pub fn follow(_: Option<Want>) {}
+diff --git a/crates/runtime-desktop/src/wallpaper.rs b/crates/runtime-desktop/src/wallpaper.rs
+index 6771c8e8426468557d1d47b6e4487cb5005088f4..c7e62bd712d50c0d35d3ee38e40ad34f91804084 100644
+--- a/crates/runtime-desktop/src/wallpaper.rs
++++ b/crates/runtime-desktop/src/wallpaper.rs
+@@ -576,6 +576,15 @@ impl State {
+       })
+    }
+ 
++   fn soft(&self) -> Option<u32> {
++      let blur = self.want.as_ref()?.painted.blur;
++      if blur == 0 {
++         return Some(0);
++      }
++      let shown = self.shown.as_ref()?;
++      Some(cache::softness(blur, shown.key.size, shown.size))
++   }
++
+    fn play(&mut self) -> Option<(Arc<str>, Arc<Strip>)> {
+       let moving = self
+          .shown
+@@ -809,7 +818,7 @@ pub fn fill(own: &[u8], div: &mut RawDiv, window: usize) {
+    if !wanted() {
+       return;
+    }
+-   let (draw, plan, work, play, main) = {
++   let (draw, plan, work, play, main, soft) = {
+       let mut state = lock(&STATE);
+       if !state.hosts(own) {
+          return;
+@@ -825,8 +834,12 @@ pub fn fill(own: &[u8], div: &mut RawDiv, window: usize) {
+       let (draw, work) = state.frame(measured, Instant::now());
+       let plan = draw.as_ref().and_then(|draw| state.plan(draw));
+       let main = state.holder.is_none_or(|(holder, _)| holder == window);
+-      (draw, plan, work, state.play(), main)
++      let soft = state.soft();
++      (draw, plan, work, state.play(), main, soft)
+    };
++   if let Some(soft) = soft.filter(|_| main) {
++      crate::video::soften(soft);
++   }
+    cover::lay(plan.clone());
+    let playing = main && crate::video::covering();
+    if work {

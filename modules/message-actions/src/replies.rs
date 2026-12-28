@@ -225,7 +225,6 @@ fn page_through(replies: &[Spot]) {
         })
         .collect::<Vec<_>>();
     if pages.len() > 1 {
-        toast("Use the bottom panel to navigate between replies.");
         PAGES.set(pages);
     }
 }
@@ -237,7 +236,7 @@ pub fn row_shown(message: &Message) -> bool {
 pub fn jump(message: &Message) {
     let replies = replies(message);
     let Some(first) = replies.first() else {
-        toast("Couldn't find a reply.");
+        toast("Couldn't find a reply");
         return;
     };
     if let Err(err) = open_url(&first.link()) {

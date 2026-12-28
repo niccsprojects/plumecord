@@ -7,7 +7,7 @@ use sunbird_sdk::Slot;
 use crate::exports::sunbird::plugin::ui_handler::Event as UiEvent;
 use crate::keywords::{self, BUTTON, Match};
 use crate::nodes::{button, column, create, hint, root, row, text};
-use crate::sunbird::plugin::host::current_user;
+use crate::sunbird::plugin::host::{current_user, now};
 use crate::sunbird::plugin::log::{Level, write};
 use crate::sunbird::plugin::stores::{Cell as Field, sql};
 use crate::sunbird::plugin::types::Icon;
@@ -192,14 +192,14 @@ fn draw_match(index: u32, found: &Match, places: &HashMap<u64, String>) -> Optio
         if found.server.is_some() {
             "a server"
         } else {
-            "Direct message"
+            "direct message"
         }
         .to_owned()
     });
-    let at = times::shown_ms(written_at(found.id), times::TimeStyle::DateAndClock);
+    let at = times::shown_ms(written_at(found.id), times::TimeStyle::Clock);
     head.insert(
         &text(
-            &format!("{place} \u{b7} {at}"),
+            &format!("{at}, {place}"),
             TextStyle::Label,
             None,
             &["message-time"],
@@ -209,7 +209,7 @@ fn draw_match(index: u32, found: &Match, places: &HashMap<u64, String>) -> Optio
     head.insert(&word(found)?, None);
     words.insert(&head, None);
     let said = if found.said.trim().is_empty() {
-        "(no text)"
+        "No text"
     } else {
         &found.said
     };
@@ -234,12 +234,25 @@ fn draw_match(index: u32, found: &Match, places: &HashMap<u64, String>) -> Optio
     Some(line)
 }
 
+fn day(at: u64) -> String {
+    const DAY_MS: u64 = 86_400_000;
+    let date = |at| times::shown_ms(at, times::TimeStyle::Date);
+    let (shown, now) = (date(at), now());
+    if shown == date(now) {
+        "Today".to_owned()
+    } else if shown == date(now.saturating_sub(DAY_MS)) {
+        "Yesterday".to_owned()
+    } else {
+        shown
+    }
+}
+
 fn draw(shown: &[Match], places: &HashMap<u64, String>) -> Option<Node> {
     let body = column(Space::Md, Align::Stretch)?;
     if shown.is_empty() {
         body.insert(
             &text(
-                "No matches yet.",
+                "No matches yet",
                 TextStyle::Muted,
                 None,
                 &["text-sm", "center"],
@@ -254,7 +267,16 @@ fn draw(shown: &[Match], places: &HashMap<u64, String>) -> Option<Node> {
                 columns: 1,
             }),
         )?;
+        let mut before = String::new();
         for (index, found) in (0..).zip(shown) {
+            let day = day(written_at(found.id));
+            if day != before {
+                list.insert(
+                    &text(&day, TextStyle::Muted, None, &["text-sm", "bold"])?,
+                    None,
+                );
+                before = day;
+            }
             list.insert(&draw_match(index, found, places)?, None);
         }
         body.insert(&hint(list, &["list"]), None);

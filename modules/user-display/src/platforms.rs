@@ -3,15 +3,16 @@ use std::collections::HashSet;
 
 use crate::host::hold;
 use crate::json::{flag, items, text, unsigned};
-use crate::presence::{Client, Clients, Look, MOST_PEOPLE, People, Sessions};
+use crate::presence::{Client, Clients, Dot, Look, MOST_PEOPLE, People, Sessions};
 use crate::sunbird::plugin::gateway::{Filter, Payload, Subscription, subscribe};
-use crate::sunbird::plugin::host::{current_user, defer, sleep};
+use crate::sunbird::plugin::host::{current_user, defer, running_on, sleep};
 use crate::sunbird::plugin::json::Value as Json;
 use crate::sunbird::plugin::log::{Level, write};
 use crate::sunbird::plugin::settings::{Spec, Value, get as setting};
 use crate::sunbird::plugin::storage;
 use crate::sunbird::plugin::stores::{Cell, sql};
 use crate::sunbird::plugin::tweaks::Held as Switch;
+use crate::sunbird::plugin::types::Platform;
 use crate::sunbird::plugin::ui::{Decorator, Glyph, GlyphArt, Piece, Rendered, decorate};
 use crate::{Hook, ToJson as _, Toggle, fields, follow, is_on};
 use sunbird_sdk::{Decoration, Event};
@@ -38,6 +39,8 @@ const EVENTS: [(Hook, &str); 7] = [
 const OWN: [(Hook, &str); 2] = [(Hook::Ready, "READY"), (Hook::Sessions, "SESSIONS_REPLACE")];
 const STATUSES: &str = "sunbird:statuses:";
 const SETTLED_MS: u32 = 1_000;
+const CARD: &str = "sunbird:card/";
+const OWN_CARD: u64 = 1 << 62;
 
 const fn shape(client: Client) -> (&'static str, &'static str) {
     match client {
@@ -66,17 +69,17 @@ const fn shape(client: Client) -> (&'static str, &'static str) {
 
 const fn name(client: Client) -> &'static str {
     match client {
-        Client::Desktop => "Desktop",
+        Client::Desktop => "PC",
         Client::Web => "Web",
-        Client::Mobile => "Mobile",
+        Client::Mobile => "Phone",
         Client::Embedded => "Console or game",
         Client::Vr => "VR",
     }
 }
 
-fn art(client: Client, message: bool) -> String {
+fn art(client: Client, width: Option<u8>) -> String {
     let (icon, shape) = shape(client);
-    let width = if message { r#" width="20""# } else { "" };
+    let width = width.map_or_default(|width| format!(" width=\"{width}\""));
     format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" data-icon="{icon}"{width} viewBox="0 0 24 24">{shape}</svg>"#
     )
@@ -288,7 +291,12 @@ pub fn sync() {
             if matches!(setting(key), Value::Switch(false)) {
                 *held = None;
             } else if held.is_none() {
-                *held = decorate(hook.into(), place, 1)
+                let rank = if matches!(hook, Hook::Authors) && brief() {
+                    -1
+                } else {
+                    1
+                };
+                *held = decorate(hook.into(), place, rank)
                     .inspect_err(|err| {
                         write(
                             Level::Warn,
@@ -377,6 +385,53 @@ pub async fn settled(reconnect: u64) {
     });
 }
 
+fn brief() -> bool {
+    matches!(running_on(), Platform::Windows)
+}
+
+fn card(user: u64, shown: &[(Client, Dot)]) -> String {
+    let rows = shown
+        .iter()
+        .map(|&(client, dot)| {
+            format!(
+                r#"{{"name":"{}","icon":{},"color":{},"note":"{}"}}"#,
+                name(client),
+                art(client, None).to_json(),
+                dot.argb(),
+                dot.name()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        r#"{CARD}{{"id":"{}","owner":"{user}","rows":[{rows}]}}"#,
+        user | OWN_CARD
+    )
+}
+
+fn one(user: u64, clients: Clients) -> Option<Piece> {
+    let shown = clients.telling();
+    let &(client, dot) = shown.first()?;
+    let text = shown
+        .iter()
+        .map(|&(client, dot)| format!("{}, {}", name(client), dot.name()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let glyph = |art, uri| Glyph {
+        art: GlyphArt::Svg(art),
+        color: Some(dot.argb()),
+        uri,
+    };
+    Some(Piece {
+        text,
+        color: Some(dot.argb()),
+        icons: vec![
+            glyph(art(client, Some(14)), None),
+            glyph(String::new(), Some(card(user, &shown))),
+        ],
+    })
+}
+
 pub fn render(tag: Hook, user: u64) -> Option<Rendered> {
     let message = tag == Hook::Authors;
     let clients = STATE.with_borrow_mut(|state| {
@@ -397,13 +452,19 @@ pub fn render(tag: Hook, user: u64) -> Option<Rendered> {
             Look::Nothing => None,
         }
     })?;
+    if message && brief() {
+        return one(user, clients).map(|piece| Rendered {
+            pieces: vec![piece],
+            tint: None,
+        });
+    }
     let pieces = clients
         .shown()
         .map(|(client, dot)| Piece {
             text: name(client).to_owned(),
             color: Some(dot.argb()),
             icons: vec![Glyph {
-                art: GlyphArt::Svg(art(client, message)),
+                art: GlyphArt::Svg(art(client, message.then_some(20))),
                 color: Some(dot.argb()),
                 uri: None,
             }],

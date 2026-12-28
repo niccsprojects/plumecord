@@ -79,7 +79,11 @@ pub fn hold_notice(
 ) -> Option<String> {
     let expired = state.verdict == Verdict::Expired;
     let updates_come = status.is_some_and(|status| status.update == UpdateOutcome::Current);
-    if !state.waiting() || !(expired || updates_come) || shown.swap(true, Ordering::AcqRel) {
+    if state.door.is_some()
+        || !state.waiting()
+        || !(expired || updates_come)
+        || shown.swap(true, Ordering::AcqRel)
+    {
         return None;
     }
     Some(if expired {
@@ -120,6 +124,24 @@ pub fn hold_line(state: &HoldState) -> String {
         ),
         Verdict::Holding | Verdict::Expired if !state.held => {
             "Discord runs without Plumecord and updates itself this time".to_owned()
+        }
+        Verdict::Open => {
+            "Discord may update itself once now. After that it waits for the next Plumecord update"
+                .to_owned()
+        }
+        Verdict::Holding if state.door.is_some() => {
+            let unfit = state.door.as_ref().and_then(|door| door.unfit.as_ref());
+            match (unfit.filter(|unfit| *unfit > running), state.newer()) {
+                (Some(unfit), _) => format!(
+                    "Staying on Discord {running}, as Plumecord doesn't work with {unfit} yet"
+                ),
+                (None, Some(newest)) => format!(
+                    "Staying on Discord {running}. {newest} waits for the next Plumecord update"
+                ),
+                (None, None) => format!(
+                    "Discord {running} is the newest. Newer ones wait for the next Plumecord update"
+                ),
+            }
         }
         Verdict::Expired => format!("Discord {running} has expired. {waits}"),
         Verdict::Holding if state.latest.is_none() => {
