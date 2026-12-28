@@ -716,17 +716,9 @@ pub fn title(latest: &Latest) -> String {
 }
 
 #[must_use]
-pub fn reported(latest: &Latest, issues: &str) -> bool {
-    let (title, channel) = (title(latest), format!("Discord {} ", latest.channel.name()));
-    issues
-        .lines()
-        .filter_map(|line| line.split_once(' '))
-        .any(|(state, seen)| {
-            seen == title
-                || latest.channel != DiscordChannel::Stable
-                    && state == "OPEN"
-                    && seen.starts_with(&channel)
-        })
+pub fn reported(latest: &Latest, titles: &str) -> bool {
+    let title = title(latest);
+    titles.lines().any(|seen| seen == title)
 }
 
 #[must_use]
@@ -776,26 +768,17 @@ fn look(args: &LookArgs) -> Result<(), XtaskError> {
         }
     }
     if !fresh.is_empty() {
-        let issues = run_gh(
-            &[
-                "issue",
-                "list",
-                "-R",
-                repo_name(),
-                "--app",
-                "github-actions",
-                "--state",
-                "all",
-                "--limit",
-                "200",
-                "--json",
-                "state,title",
-                "--jq",
-                r#".[] | "\(.state) \(.title)""#,
-            ]
-            .map(str::to_owned),
-        )?;
-        fresh.retain(|latest| !reported(latest, &issues));
+        let titles = run_gh(&[
+            "api".to_owned(),
+            "--paginate".to_owned(),
+            format!(
+                "repos/{}/issues?state=all&creator=github-actions%5Bbot%5D&per_page=100",
+                repo_name()
+            ),
+            "--jq".to_owned(),
+            ".[].title".to_owned(),
+        ])?;
+        fresh.retain(|latest| !reported(latest, &titles));
     }
     append_env_file("GITHUB_OUTPUT", &format!("found={}\n", !fresh.is_empty()));
     if fresh.is_empty() {
