@@ -1,0 +1,391 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 00:00:00 +0100
+Subject: [PATCH 171/171] Find the places on Canary 2.0.102267 again
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/builtins.rs  |  44 ++++++++--
+ crates/sigs/src/locate/attach_button.rs |  13 ++-
+ crates/sigs/src/locate/fields.rs        |  37 ++++++--
+ crates/sigs/src/locate/names.rs         | 108 +++++++++++++++++++++++-
+ crates/sigs/src/locate/voice_message.rs |  23 ++---
+ 5 files changed, 191 insertions(+), 34 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/builtins.rs b/crates/runtime-desktop/src/builtins.rs
+index 09d2cca2516d669c74d683cf99bc9cc6e8440e6a..278d1b43c32d97c4d8c83e88e6f8c80acaeda654 100644
+--- a/crates/runtime-desktop/src/builtins.rs
++++ b/crates/runtime-desktop/src/builtins.rs
+@@ -78,6 +78,7 @@ type Word = MaybeUninit<usize>;
+ const WORD: usize = size_of::<usize>();
+ type CollectFn = unsafe extern "C" fn(*mut u8, *mut usize) -> *mut u8;
+ type ConvertFn = unsafe extern "C" fn(*mut u8, Word, *const u8, Word, Word) -> *mut u8;
++type LimitedConvertFn = unsafe extern "C" fn(*mut u8, *const u8, Word, Word, u32, bool) -> *mut u8;
+ type LookupFn = unsafe extern "C" fn(*mut u8, Word, Word, *const u8, usize, Word, Word) -> *mut u8;
+ type MatcherFn =
+    unsafe extern "C" fn(*mut u8, Word, Word, *const u8, usize, Word, Word, Word, Word) -> *mut u8;
+@@ -130,6 +131,7 @@ const MENTIONABLE: usize = INTEGER + 6;
+ /// The most characters Discord takes in a text option.
+ /// <https://docs.discord.com/developers/interactions/application-commands#application-command-object-application-command-option-structure>
+ const MAX_TEXT: usize = 6000;
++const MESSAGE_LIMIT: u32 = 2000;
+ /// A parsed option: a name `String`, then its value.
+ const OPTION_SIZE: usize = 0x30;
+ const OPTION_VALUE: usize = 0x18;
+@@ -188,13 +190,19 @@ enum Done {
+ 
+ const REPLAY_FOR: Duration = Duration::from_secs(2);
+ 
++#[derive(Clone, Copy)]
++enum Convert {
++   Stated(ConvertFn),
++   Limited(LimitedConvertFn),
++}
++
+ struct State {
+    table:    BuiltinTable,
+    code:     BuiltinCode,
+    choices:  Option<BuiltinChoices>,
+    layout:   Option<OptionLayout>,
+    sections: Option<BuiltinSections>,
+-   convert:  ConvertFn,
++   convert:  Convert,
+    clear:    DraftClear,
+    ok_tag:   Option<usize>,
+    /// `/shrug`'s id, which every plugin command's entry starts out with.
+@@ -378,7 +386,13 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+       Ok(convert) => convert,
+       Err(err) => return off(&err),
+    };
+-   if let Err(err) = crate::arity::calls::<ConvertFn>(image, code.make.func) {
++   let limited = crate::arity::differs::<ConvertFn>(image, code.make.func);
++   let called = if limited {
++      crate::arity::calls::<LimitedConvertFn>(image, code.make.func)
++   } else {
++      crate::arity::calls::<ConvertFn>(image, code.make.func)
++   };
++   if let Err(err) = called {
+       return off(&err);
+    }
+    let clear = match DraftClear::new(run.clear) {
+@@ -415,9 +429,15 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+       choices,
+       layout,
+       sections,
+-      // SAFETY: the located convert, which `ConvertFn` spells with its slot
+-      // first.
+-      convert: unsafe { std::mem::transmute::<usize, ConvertFn>(convert) },
++      // SAFETY: the located convert, which both types spell with its slot
++      // first, picked by how many arguments it reads.
++      convert: unsafe {
++         if limited {
++            Convert::Limited(std::mem::transmute::<usize, LimitedConvertFn>(convert))
++         } else {
++            Convert::Stated(std::mem::transmute::<usize, ConvertFn>(convert))
++         }
++      },
+       ok_tag,
+       shrug: format!("-{kind}"),
+    });
+@@ -1398,7 +1418,19 @@ unsafe fn convert(
+    // SAFETY: forwarded from the caller, and `entry` is a plugin command's,
+    // shaped as Discord's.
+    unsafe {
+-      (located.convert)(out, state, entry as *const u8, intl, intl_vtable);
++      match located.convert {
++         Convert::Stated(convert) => convert(out, state, entry as *const u8, intl, intl_vtable),
++         Convert::Limited(convert) => {
++            convert(
++               out,
++               entry as *const u8,
++               intl,
++               intl_vtable,
++               MESSAGE_LIMIT,
++               false,
++            )
++         },
++      };
+       made(located, out, command)
+    }
+ }
+diff --git a/crates/sigs/src/locate/attach_button.rs b/crates/sigs/src/locate/attach_button.rs
+index bfd416fdbef028dfa9782074b16d7a263268b884..90f2dc99ad8a4fec0fc2d5a3082d8acdd67f1438 100644
+--- a/crates/sigs/src/locate/attach_button.rs
++++ b/crates/sigs/src/locate/attach_button.rs
+@@ -22,7 +22,10 @@ use crate::{
+ };
+ 
+ const NAME: &[u8] = b"composer-attach";
+-const NAMED: &[u8] = b"composer-attachattach-inner";
++const NAMED: [&[u8]; 2] = [
++   b"composer-attachattach-inner",
++   b"composer-attachtaattach-inner",
++];
+ const UPLOAD: &[u8] = b"upload-file";
+ const PANE: &[u8] = b"discord_desktop_chat::chat::pane::ChatPaneView";
+ const CALLS: usize = 32;
+@@ -48,9 +51,11 @@ pub fn attach_button(ix: &Index<'_>, push: usize, menu: usize) -> Found<AttachBu
+    }
+    let mut marks = ix.text(NAME);
+    let mut render = ix.literal(NAME);
+-   if render.iter().count() > 1 {
+-      marks = ix.text(NAMED);
+-      render = ix.literal(NAMED);
++   if render.iter().count() > 1
++      && let Some(named) = NAMED.into_iter().find(|named| !ix.text(named).is_empty())
++   {
++      marks = ix.text(named);
++      render = ix.literal(named);
+    }
+    let body = insns(ix, &render.one("message box's render")?);
+    let named = only(
+diff --git a/crates/sigs/src/locate/fields.rs b/crates/sigs/src/locate/fields.rs
+index be6e3d67b78dd591cc0aef1f0186c44cb9694cce..2f11b69c54abb3898ac874a50d58df2df3cbb586 100644
+--- a/crates/sigs/src/locate/fields.rs
++++ b/crates/sigs/src/locate/fields.rs
+@@ -273,7 +273,7 @@ fn find_text_fields(ix: &Index<'_>) -> Found<TextFields> {
+ /// macOS x86-64 from 2.0.101557 first builds a value from `a` and `b`, in a
+ /// call that holds the slots, and then calls `inner(out, &value, multiline,
+ /// a, b)`.
+-fn field_state_new(ix: &Index<'_>) -> Found<(usize, usize, usize, [usize; 3])> {
++fn field_state_new(ix: &Index<'_>) -> Found<(usize, usize, usize, Option<[usize; 3]>)> {
+    // macOS opens with `push rbp; mov rbp, rsp; push rbx; push rax`, and the
+    // 2.0.101557 shape reaches its second call at step 21.
+    const THUNK: usize = 24;
+@@ -385,10 +385,30 @@ fn field_state_new(ix: &Index<'_>) -> Found<(usize, usize, usize, [usize; 3])> {
+          let [Some(single), Some(multi)] = pair else {
+             return None;
+          };
+-         Some((single, multi, inner, slots(inner).or_else(|| slots(value?))?))
++         Some((single, multi, inner, slots(inner).or_else(|| slots(value?))))
+       })
+       .collect::<Vec<_>>();
+-   only(pairs, "FieldState::new thunks")
++   let cleared = pairs
++      .iter()
++      .copied()
++      .filter(|(.., slots)| slots.is_some())
++      .collect::<Vec<_>>();
++   if !cleared.is_empty() {
++      return only(cleared, "FieldState::new thunks");
++   }
++   let named = ix
++      .text(RICH_TEXT_STATE)
++      .into_iter()
++      .flat_map(|hit| ix.flat_loaders(hit..hit + 1))
++      .map(|func| func.start)
++      .collect::<HashSet<usize>>();
++   only(
++      pairs
++         .into_iter()
++         .filter(|(_, _, inner, _)| named.contains(inner))
++         .collect(),
++      "FieldState::new thunks",
++   )
+ }
+ 
+ /// `(base, offset)` of each `0xFF` byte store, an `Option<SharedString>`'s
+@@ -997,15 +1017,16 @@ pub(crate) fn into_any(ix: &Index<'_>, hosted: &str) -> Found<(usize, usize)> {
+ /// `pending_value` alone and `slots` are a callee's.
+ fn placeholders(
+    ix: &Index<'_>,
+-   slots: [usize; 3],
++   slots: Option<[usize; 3]>,
+    pending_value: usize,
+    text_input_size: usize,
+    text_area_size: usize,
+ ) -> Found<Placeholders> {
+-   if let [first, second] = slots
+-      .into_iter()
+-      .filter(|&slot| slot != pending_value)
+-      .collect::<Vec<_>>()[..]
++   if let Some(slots) = slots
++      && let [first, second] = slots
++         .into_iter()
++         .filter(|&slot| slot != pending_value)
++         .collect::<Vec<_>>()[..]
+       && slots.contains(&pending_value)
+    {
+       return Ok(Placeholders::Field([first, second]));
+diff --git a/crates/sigs/src/locate/names.rs b/crates/sigs/src/locate/names.rs
+index 129077a2e243b4f63c786a47b667be6ccc7ade0c..c6956b60991764536b708ed1b24f2694540592d3 100644
+--- a/crates/sigs/src/locate/names.rs
++++ b/crates/sigs/src/locate/names.rs
+@@ -19,6 +19,7 @@ use super::{
+ use crate::{
+    Found,
+    index::{
++      Func,
+       Index,
+       Op,
+    },
+@@ -465,8 +466,19 @@ fn avatar_leaf(ix: &Index<'_>, avatar: &NodeAvatar) -> Found<(usize, usize)> {
+    Ok((crate::one("avatar leaf maker", &leaf)?, held))
+ }
+ 
++fn around_dot<'ix>(ix: &Index<'_>, dot: Func<'ix>) -> Found<Func<'ix>> {
++   if phoenix_hook::x86::stack_arity(ix.image, dot.start)? == 0 {
++      return Ok(dot);
++   }
++   crate::one(
++      "element avatar around its dot",
++      &dot.callers().iter().copied().collect::<Vec<_>>(),
++   )
++}
++
+ fn element_avatar(ix: &Index<'_>) -> Found<ElementAvatar> {
+-   let render = ix.literal(MEMO).one("element avatar")?;
++   let dot = ix.literal(MEMO).one("element avatar")?;
++   let render = around_dot(ix, dot)?;
+    words(ix, render.start, 0)?;
+    let body = insns(ix, &render);
+    let clears = |size: OpKind, value: u64| {
+@@ -553,7 +565,11 @@ fn element_avatar(ix: &Index<'_>) -> Found<ElementAvatar> {
+          looks.push((table, own[0].memory_displacement64()));
+       }
+    }
+-   let (colors, color) = crate::only(looks, "element avatar dot color")?;
++   let (colors, color) = if render.start == dot.start {
++      crate::only(looks, "element avatar dot color")?
++   } else {
++      handed_color(ix, &dot, &body, is_avatar, status)?
++   };
+    let at = |offset: u64| usize::try_from(offset).map_err(|err| err.to_string());
+    Ok(ElementAvatar {
+       render: render.start,
+@@ -564,6 +580,94 @@ fn element_avatar(ix: &Index<'_>) -> Found<ElementAvatar> {
+    })
+ }
+ 
++fn handed_color(
++   ix: &Index<'_>,
++   dot: &Func<'_>,
++   body: &[Instruction],
++   is_avatar: impl Fn(Register, usize) -> bool,
++   status: u64,
++) -> Found<(usize, u64)> {
++   let drawn = insns(ix, dot);
++   let head = &drawn[..drawn.len().min(NEAR)];
++   let set = |insns: &[Instruction], reg: Register| {
++      insns.iter().rposition(|insn| {
++         insn.op0_kind() == OpKind::Register
++            && insn.op0_register().full_register() == reg.full_register()
++            && !matches!(insn.mnemonic(), Mnemonic::Cmp | Mnemonic::Test)
++      })
++   };
++   let given = |before: usize, reg: Register| {
++      let insn = &head[set(&head[..before], reg)?];
++      let first_call = head.iter().position(Instruction::is_call_near)?;
++      (insn.memory_base() == Register::R9
++         && insn.memory_index() == Register::None
++         && matches!(insn.mnemonic(), Mnemonic::Mov | Mnemonic::Movzx)
++         && set(&head[..first_call], Register::R9).is_none()
++         && set(&head[..first_call], reg) == set(&head[..before], reg))
++      .then(|| insn.memory_displacement64())
++   };
++   let looks = head
++      .iter()
++      .enumerate()
++      .filter(|(_, insn)| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.op0_register().is_gpr32()
++            && insn.op1_kind() == OpKind::Memory
++            && insn.memory_index() != Register::None
++            && insn.memory_index_scale() == 4
++            && insn.memory_displacement64() == 0
++      })
++      .filter_map(|(at, insn)| {
++         let table = &head[set(&head[..at], insn.memory_base())?];
++         let table = (table.mnemonic() == Mnemonic::Lea && table.is_ip_rel_memory_operand())
++            .then(|| usize::try_from(table.ip_rel_memory_address()).ok())
++            .flatten()
++            .filter(|&table| opaque(ix, table))?;
++         let own = given(at, insn.op0_register())?.checked_sub(4)?;
++         let tag = head[..at]
++            .iter()
++            .rfind(|insn| insn.mnemonic() == Mnemonic::Test)?
++            .op0_register();
++         (given(at, tag)? == own).then_some((table, own, given(at, insn.memory_index())?))
++      })
++      .collect();
++   let (table, own, shown) = crate::only(looks, "element avatar dot color")?;
++   let call = crate::only(
++      body
++         .iter()
++         .enumerate()
++         .filter(|(_, insn)| insn.is_call_near() && insn.near_branch_target() == dot.start as u64)
++         .map(|(at, _)| at)
++         .collect(),
++      "element avatar dot",
++   )?;
++   let start = call.saturating_sub(NEAR);
++   let before = &body[start..call];
++   let handed = set(before, Register::R9)
++      .map(|at| &before[at])
++      .filter(|insn| insn.mnemonic() == Mnemonic::Lea && insn.memory_base() == Register::RBP)
++      .ok_or("the element avatar's dot is handed nothing of its frame")?
++      .memory_displacement64();
++   let field = |offset: u64| {
++      let at = before.iter().rposition(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && in_frame(insn, 0)
++            && insn.memory_displacement64() == handed.wrapping_add(offset)
++      })?;
++      let from = set(&before[..at], before[at].op1_register())?;
++      let load = &before[from];
++      (load.op1_kind() == OpKind::Memory
++         && load.memory_index() == Register::None
++         && is_avatar(load.memory_base(), start + from))
++      .then(|| load.memory_displacement64())
++   };
++   if field(shown) != Some(status) {
++      return Err("the element avatar's dot takes another status".to_owned());
++   }
++   let color = field(own).ok_or("the element avatar's dot takes no color of its own")?;
++   Ok((table, color))
++}
++
+ fn opaque(ix: &Index<'_>, table: usize) -> bool {
+    ix.image.read(table, 4 * STATUSES).is_some_and(|bytes| {
+       let mut colors = bytes.as_chunks::<4>().0.to_vec();
+diff --git a/crates/sigs/src/locate/voice_message.rs b/crates/sigs/src/locate/voice_message.rs
+index 4d3006b9303261e5a54e602d6e517584c9034c27..1274fb401fd82046172ff315b6a9f8e06a80d187 100644
+--- a/crates/sigs/src/locate/voice_message.rs
++++ b/crates/sigs/src/locate/voice_message.rs
+@@ -10,6 +10,7 @@ use crate::{
+       Index,
+       Op,
+       Reg,
++      flow,
+    },
+ };
+ 
+@@ -201,20 +202,14 @@ pub(super) fn shared_texts(ix: &Index<'_>, func: &Func<'_>) -> Vec<usize> {
+       .enumerate()
+       .filter_map(|(at, step)| {
+          let (reg, offset) = field(step.op)?;
+-         (read.contains(&(offset + 8))
+-            && steps[at + 1..]
+-               .iter()
+-               .take(REACH)
+-               .take_while(|next| next.writes & (1 << reg) == 0)
+-               .any(|next| {
+-                  next.op
+-                     == Op::Atomic {
+-                        base:   reg,
+-                        offset: 0,
+-                     }
+-               }))
+-         .then(|| usize::try_from(offset).ok())
+-         .flatten()
++         let after = &steps[at + 1..steps.len().min(at + 1 + REACH)];
++         let mut shared = false;
++         flow::follow(ix.isa, after, reg, |next, holds| {
++            shared |= matches!(next.op, Op::Atomic { base, offset: 0 } if holds(base));
++         });
++         (read.contains(&(offset + 8)) && shared)
++            .then(|| usize::try_from(offset).ok())
++            .flatten()
+       })
+       .collect::<Vec<_>>();
+    texts.sort_unstable();
