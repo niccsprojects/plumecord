@@ -1,0 +1,384 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 00:00:00 +0100
+Subject: [PATCH 170/170] Start pages at their top, keep hover off below
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/floating_panels.rs |  2 +-
+ crates/runtime-desktop/src/gpui.rs            | 37 +++++++++++++++++--
+ crates/runtime-desktop/src/gpui/page.rs       | 19 ++++++++--
+ .../src/gpui/themes/leaving.rs                |  2 +-
+ crates/runtime-desktop/src/gpui/themes/tab.rs |  4 +-
+ crates/runtime-desktop/src/headers.rs         | 12 +++++-
+ crates/runtime-desktop/src/hidden_channels.rs |  5 +++
+ crates/runtime-desktop/src/modal.rs           | 16 ++++++++
+ crates/runtime-desktop/src/modal/panes.rs     |  4 +-
+ crates/runtime-desktop/src/notices.rs         |  4 +-
+ crates/runtime-desktop/src/settings.rs        |  3 ++
+ 11 files changed, 91 insertions(+), 17 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/floating_panels.rs b/crates/runtime-desktop/src/floating_panels.rs
+index 905d48eb3da856732f4b6476062d82853d58e26a..3a68794e4418534600d29e8e52372d1a44d5bac3 100644
+--- a/crates/runtime-desktop/src/floating_panels.rs
++++ b/crates/runtime-desktop/src/floating_panels.rs
+@@ -751,7 +751,7 @@ unsafe fn panel_card(panel: &Drawn, window: *mut c_void, app: *mut c_void) -> Op
+    });
+    // A press anywhere on a panel stays on it: under it lies the chat, or
+    // Settings' backdrop, which a fallthrough would close.
+-   crate::modal::swallow_presses(&mut card);
++   crate::modal::cover(&mut card);
+    // After the swallow: the bubble phase runs an element's listeners back to
+    // front, so a drag registered before it would never see the press the
+    // swallow stops.
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index b7d49804842522db1eb086913abed10937a32bc8..bbbe8871b55d46ad2fa66fbfe7cec22a860ed10c 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -9,7 +9,10 @@
+ //! dropdowns.
+ 
+ use std::{
+-   cell::Cell,
++   cell::{
++      Cell,
++      RefCell,
++   },
+    collections::HashSet,
+    ffi::c_void,
+    mem::MaybeUninit,
+@@ -638,14 +641,14 @@ pub fn select_tab(tab: Tab) {
+    ui.open = None;
+ }
+ 
+-#[derive(Clone)]
++#[derive(Clone, PartialEq, Eq)]
+ struct UiState {
+    tab:    Tab,
+    module: Option<String>,
+    open:   Option<Open>,
+ }
+ 
+-#[derive(Clone)]
++#[derive(Clone, PartialEq, Eq)]
+ enum Open {
+    Toggle { module: String, toggle: String },
+    Plugin(String),
+@@ -664,6 +667,27 @@ static UI_STATE: Mutex<UiState> = Mutex::new(UiState {
+    open:   None,
+ });
+ 
++const TOP_FRAMES: u8 = 2;
++
++thread_local! {
++   static SHOWN: RefCell<Option<UiState>> = const { RefCell::new(None) };
++   static FROM_TOP: Cell<u8> = const { Cell::new(0) };
++}
++
++pub fn left_page() {
++   SHOWN.take();
++}
++
++fn opens_at_top(ui: &UiState) -> bool {
++   if SHOWN.with_borrow(|shown| shown.as_ref() != Some(ui)) {
++      SHOWN.set(Some(ui.clone()));
++      FROM_TOP.set(TOP_FRAMES);
++   }
++   let left = FROM_TOP.get();
++   FROM_TOP.set(left.saturating_sub(1));
++   left > 0
++}
++
+ fn turn_to(change: impl FnOnce(&mut UiState)) {
+    change(&mut UI_STATE.lock().unwrap_or_else(PoisonError::into_inner));
+    crate::settings::redraw();
+@@ -3673,7 +3697,12 @@ pub fn render_sunbird_page(
+       .unwrap_or_else(PoisonError::into_inner)
+       .clone();
+    let b = Builder::new(sym).zoomed();
+-   with_app(app, || page::render(&b, &ui, sret, window, app));
++   let at_top = opens_at_top(&ui);
++   with_app(app, || page::render(&b, &ui, at_top, sret, window, app));
++   if at_top {
++      crate::modal::schedule_next_frame(window, app);
++      off_thread::later(crate::settings::redraw);
++   }
+    true
+ }
+ 
+diff --git a/crates/runtime-desktop/src/gpui/page.rs b/crates/runtime-desktop/src/gpui/page.rs
+index 2fb7235e318a43a6360ba1a5dc82fcdd07e01091..4c4183eb1bab5d09bae22c4dae532fa4048ed600 100644
+--- a/crates/runtime-desktop/src/gpui/page.rs
++++ b/crates/runtime-desktop/src/gpui/page.rs
+@@ -7,6 +7,7 @@ use super::{
+    BtnSize,
+    BtnVariant,
+    Builder,
++   OVERFLOW_HIDDEN,
+    Open,
+    RawAnyElement,
+    RawDiv,
+@@ -16,18 +17,27 @@ use super::{
+    chrome,
+    configs,
+    general,
++   gpui_px,
+    modules,
+    plugin_page,
+    plugins,
+    themes,
+ };
+ 
+-fn page_out(b: &Builder, column: RawDiv, sret: *mut RawAnyElement) {
++fn page_out(b: &Builder, column: RawDiv, at_top: bool, sret: *mut RawAnyElement) {
+    const ALIGN_CENTER: u8 = 4;
++   const SHORT_PX: f32 = 240.0;
+    let mut page = b.v_stack(0.0);
+    b.style_div(&mut page, |s| {
+       s.length(s.at.size[0], W_FULL);
+       s.set(s.at.align_items, ALIGN_CENTER);
++      if at_top {
++         let short =
++            crate::floating_panels::window_height().map_or(SHORT_PX, |px| (px / 2.0).max(SHORT_PX));
++         s.length(s.at.max_size[1], gpui_px(short));
++         s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
++         s.set(s.at.overflow_y, OVERFLOW_HIDDEN);
++      }
+    });
+    b.write_any(b.push_div(page, column), sret);
+ }
+@@ -36,6 +46,7 @@ fn page_out(b: &Builder, column: RawDiv, sret: *mut RawAnyElement) {
+ pub(super) fn render(
+    b: &Builder,
+    ui: &UiState,
++   at_top: bool,
+    sret: *mut RawAnyElement,
+    window: *mut c_void,
+    app: *mut c_void,
+@@ -53,7 +64,7 @@ pub(super) fn render(
+    }
+ 
+    if matches!(ui.open, Some(Open::Configs)) {
+-      page_out(b, b.push_div(column, configs::render(b)), sret);
++      page_out(b, b.push_div(column, configs::render(b)), at_top, sret);
+       return;
+    }
+ 
+@@ -63,7 +74,7 @@ pub(super) fn render(
+    });
+    if let Some(open) = page {
+       column = b.push_div(column, open);
+-      page_out(b, column, sret);
++      page_out(b, column, at_top, sret);
+       return;
+    }
+ 
+@@ -81,7 +92,7 @@ pub(super) fn render(
+       Tab::Updates => general::updates_tab(b, column),
+    };
+ 
+-   page_out(b, column, sret);
++   page_out(b, column, at_top, sret);
+ }
+ 
+ /// The tab row shown when the native sidebar cannot host Sunbird's pages.
+diff --git a/crates/runtime-desktop/src/gpui/themes/leaving.rs b/crates/runtime-desktop/src/gpui/themes/leaving.rs
+index 1ebc9377dc34bf62f5c0ceaf1eb5f2e9ab5a4a03..bba56339bdc645c617bf787e1b74e619579caac9 100644
+--- a/crates/runtime-desktop/src/gpui/themes/leaving.rs
++++ b/crates/runtime-desktop/src/gpui/themes/leaving.rs
+@@ -299,7 +299,7 @@ pub(in crate::gpui) fn save_bar(b: &Builder) -> Option<RawDiv> {
+       BtnSize::Small,
+       edit(Edit::Save),
+    );
+-   modal::swallow_presses(&mut bar);
++   modal::cover(&mut bar);
+    let holder = styled(b, b.h_row(0.0, false), |s| {
+       s.set(s.at.position, ABSOLUTE);
+       s.lengths(&[s.at.inset[1], s.at.inset[3]], gpui_px(0.0));
+diff --git a/crates/runtime-desktop/src/gpui/themes/tab.rs b/crates/runtime-desktop/src/gpui/themes/tab.rs
+index 9a681108042098612054ac593917b204cca125d1..47ff4fead5a3d5d0fb49589f8c7fedc402679e4c 100644
+--- a/crates/runtime-desktop/src/gpui/themes/tab.rs
++++ b/crates/runtime-desktop/src/gpui/themes/tab.rs
+@@ -1883,7 +1883,7 @@ fn adjust_layer(b: &Builder, framing: Framing) -> RawDiv {
+       s.set(s.at.position, ABSOLUTE);
+       s.lengths(&s.at.inset, gpui_px(0.0));
+    });
+-   modal::swallow_presses(&mut catcher);
++   modal::cover(&mut catcher);
+    catcher = b.on_press(catcher, theme(Act::Adjust(Reframe::Grab)));
+    let step = |row: RawDiv, id: &str, text: &str, step: Reframe| {
+       small_button(b, row, id, text, Act::Adjust(step))
+@@ -1923,7 +1923,7 @@ fn adjust_layer(b: &Builder, framing: Framing) -> RawDiv {
+       BtnSize::Small,
+       theme(Act::Adjust(Reframe::Done)),
+    );
+-   modal::swallow_presses(&mut bar);
++   modal::cover(&mut bar);
+    let root = styled(b, b.raw_div(), |s| {
+       s.set(s.at.position, ABSOLUTE);
+       s.lengths(&s.at.inset, gpui_px(0.0));
+diff --git a/crates/runtime-desktop/src/headers.rs b/crates/runtime-desktop/src/headers.rs
+index b0c2794f97c6fb2c6345f3d27a71563d0a6ca283..17d47c1c5c948c3aec34a6450bc02ffa87861dd6 100644
+--- a/crates/runtime-desktop/src/headers.rs
++++ b/crates/runtime-desktop/src/headers.rs
+@@ -1207,6 +1207,13 @@ fn needs_no_space(drawn: &[RenderedAccessory]) -> bool {
+ 
+ const CENTERED_UNDER: f32 = 18.0;
+ 
++fn is_sign(item: &RenderedAccessory) -> bool {
++   item
++      .icons
++      .iter()
++      .any(|icon| icon.width.is_some_and(|px| f32::from(px) < CENTERED_UNDER))
++}
++
+ fn under_tips(
+    icons: &[Icon],
+    size: f32,
+@@ -1491,6 +1498,7 @@ fn append_drawn(
+    // one. SVG leaves keep none, so icons right after any text get a space first.
+    let mut after_text = matches!(spot, Spot::AfterName { gap: false, .. });
+    let mut after_icons = false;
++   let mut after_sign = false;
+    let mut first = matches!(spot, Spot::Row | Spot::Loose | Spot::AfterName { .. });
+    for item in drawn {
+       let tag = item.tag.as_deref().and_then(|text| tag_node(text, spot));
+@@ -1511,6 +1519,7 @@ fn append_drawn(
+          first = false;
+          after_text = spot != Spot::Row;
+          after_icons = false;
++         after_sign = false;
+       }
+       // A tint-only decoration draws nothing here, so it must not change the
+       // spacing around the items that do.
+@@ -1518,7 +1527,7 @@ fn append_drawn(
+          continue;
+       }
+       if let Some(fns) = &nodes.text
+-         && (first || after_text)
++         && (first || after_text || (after_sign && is_sign(&item)))
+          && (!item.icons.is_empty() || item.text.is_empty())
+       {
+          node = append_text(node, nodes.child_node, fns, " ", None, None, false, None);
+@@ -1527,6 +1536,7 @@ fn append_drawn(
+          }
+       }
+       first = false;
++      after_sign = is_sign(&item);
+       let fill = spot
+          .message()
+          .and_then(|id| crate::double_click::header_icon_fill(id, item.owner));
+diff --git a/crates/runtime-desktop/src/hidden_channels.rs b/crates/runtime-desktop/src/hidden_channels.rs
+index 39db5ec422f5c8535589c1d6779f8b49fe3010c0..ccc1fe91c3b6c96b2b45b49f4f60b4b316d1282c 100644
+--- a/crates/runtime-desktop/src/hidden_channels.rs
++++ b/crates/runtime-desktop/src/hidden_channels.rs
+@@ -191,6 +191,11 @@ struct Teller {
+ }
+ 
+ static FOUND: OnceLock<HiddenChannels> = OnceLock::new();
++
++pub fn hitbox_field() -> Option<usize> {
++   FOUND.get().map(|found| found.blocks).filter(|&at| at != 0)
++}
++
+ static CALLS: Slots = Slots {
+    list:     OnceLock::new(),
+    kept:     OnceLock::new(),
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index f3a76f6cb7f245f8239059c76d7312ee30451747..7580f477f8aaed397a77918e9cccc715ba3c32f3 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -2512,6 +2512,21 @@ pub fn swallow_presses(div: &mut RawDiv) -> bool {
+    on_mouse_down(div, &SWALLOW_PRESS_VTBL)
+ }
+ 
++pub fn cover(div: &mut RawDiv) -> bool {
++   shade(div);
++   swallow_presses(div)
++}
++
++#[cfg(windows)]
++fn shade(div: &mut RawDiv) {
++   if let Some(field) = crate::hidden_channels::hitbox_field() {
++      block_below(div, field);
++   }
++}
++
++#[cfg(not(windows))]
++const fn shade(_: &mut RawDiv) {}
++
+ /// Pushes a zero-sized listener into `div`'s `Interactivity` mouse-down list,
+ /// which also makes GPUI give `div` a hitbox.
+ fn on_mouse_down(div: &mut RawDiv, vtbl: &'static RcFnVtbl) -> bool {
+@@ -8118,6 +8133,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+       card = gpui::push_div(card, line);
+    }
+    if interactive {
++      shade(&mut scrim);
+       on_mouse_down(&mut scrim, &SCRIM_PRESS_VTBL);
+       on_mouse_down(&mut card, &CARD_PRESS_VTBL);
+    }
+diff --git a/crates/runtime-desktop/src/modal/panes.rs b/crates/runtime-desktop/src/modal/panes.rs
+index 4126a255a1b9fea3d964611157bd8fd81fb94f98..c0d5a078e6f9a4b413dd1d42b93687a942699dcb 100644
+--- a/crates/runtime-desktop/src/modal/panes.rs
++++ b/crates/runtime-desktop/src/modal/panes.rs
+@@ -32,6 +32,7 @@ use super::{
+    POSITION_ABSOLUTE,
+    Tree,
+    W_FULL,
++   cover,
+    div_with_id,
+    gpui_px,
+    hovered,
+@@ -43,7 +44,6 @@ use super::{
+    refresh_overlays,
+    register_modal_action,
+    stop_propagation,
+-   swallow_presses,
+    theme_color,
+ };
+ use crate::{
+@@ -407,7 +407,7 @@ impl Tree<'_> {
+             card = gpui::push_div(card, row);
+          }
+       }
+-      swallow_presses(&mut card);
++      cover(&mut card);
+       Some(gpui::push_div(layer, card))
+    }
+ 
+diff --git a/crates/runtime-desktop/src/notices.rs b/crates/runtime-desktop/src/notices.rs
+index 971235e38f4ad50949af6a0134310b06018c0769..df5072c7d77f8b70aadf05c1b918debd019a3ab4 100644
+--- a/crates/runtime-desktop/src/notices.rs
++++ b/crates/runtime-desktop/src/notices.rs
+@@ -592,7 +592,7 @@ fn note(id: u64, notice: &Notice) -> Option<RawDiv> {
+    crate::modal::listen_mouse_down(&mut card, id as *mut u8, &CLOSE_VTBL);
+    let mut held = gpui::raw_div()?;
+    gpui::style_div(&mut held, |s| s.length(s.at.max_size[0], gpui::W_FULL));
+-   crate::modal::swallow_presses(&mut held);
++   crate::modal::cover(&mut held);
+    right_aligned(gpui::push_div(held, card))
+ }
+ 
+@@ -771,7 +771,7 @@ pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+    // A press on a banner stays on it: under Settings lies its backdrop, which
+    // would close Settings, and elsewhere the chat.
+    if up.iter().any(|(_, notice, _)| !notice.note) {
+-      crate::modal::swallow_presses(&mut stack);
++      crate::modal::cover(&mut stack);
+    }
+    if waiting > 0 {
+       stack = gpui::push_div(stack, waiting_pill(waiting)?);
+diff --git a/crates/runtime-desktop/src/settings.rs b/crates/runtime-desktop/src/settings.rs
+index 23e24d25af637c22eb6ce41af1fef184899a3a8f..ac48dba3ff368bb5f46688375b4dcbb2edce8907 100644
+--- a/crates/runtime-desktop/src/settings.rs
++++ b/crates/runtime-desktop/src/settings.rs
+@@ -1466,5 +1466,8 @@ unsafe fn render_section(
+       return std::panic::catch_unwind(|| gpui::render_sunbird_page(sret, window, app))
+          .unwrap_or(false);
+    }
++   if !OPEN.load(Ordering::Acquire) {
++      gpui::left_page();
++   }
+    false
+ }
