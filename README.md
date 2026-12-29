@@ -74,7 +74,7 @@ Most features started as plugins for [Vencord](https://github.com/Vendicated/Ven
 
 Plumecord keeps the messages others delete or edit, puts your own themes and wallpapers into Discord (also videos and Wallpaper Engine items), hides that you're typing and translates messages. X, Instagram and TikTok links you send get working previews again. You find everything in Discord's settings under Plumecord Settings, and almost all of it is off until you turn it on.
 
-In Discord the features sit in other groups than in the lists here. Type a feature's name into the search on the Features page, and it comes up with its switch. Names of Vencord plugins work too.
+In Discord the features sit in other groups than in the lists here. Type a feature's name into the search at the top of Discord's settings and click the result. Names of Vencord plugins work too.
 
 <p align="center"><img src=".github/images/features.png" alt="The page of one feature group, each feature with its own switch" width="800"></p>
 

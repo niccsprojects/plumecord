@@ -20,6 +20,7 @@ const DEFAULT: &str = "default";
 const TEXT: &str = "text";
 const OVERLAY: &str = "overlay";
 const WASH: u32 = 0x26F0_4747;
+const RED_TEXT: u32 = 0x78F2_3F43;
 const FOLDS_LIMIT: usize = 50;
 
 thread_local! {
@@ -80,7 +81,7 @@ pub fn tint(id: u64) -> Option<u32> {
 pub fn render(id: u64) -> Option<Rendered> {
     let color = LOOK.with_borrow(|look| match look {
         Some((style, _)) if style == OVERLAY => Some(WASH),
-        Some(_) => Some(RED),
+        Some(_) => Some(RED_TEXT),
         None => None,
     })?;
     highlighted(id).then_some(Rendered {

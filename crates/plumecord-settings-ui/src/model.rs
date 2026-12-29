@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use plumecord_manifest::{Backend, Grant, Index, Module, Risk, Source, Status, Toggle, Upstream};
 
-use crate::search::{also_called, matches, starts_word};
+use crate::search::{also_called, matches, names, starts_word};
 
 pub const ACCOUNT_RISK_WARNING: &str = "Discord can see that your client is modified, and using this can put your account at risk. Turn it on anyway?";
 
@@ -287,20 +287,9 @@ fn built_in_row(module: &Module, toggle: &Toggle) -> ToggleRow {
 }
 
 fn rank(module: &Module, toggle: &Toggle, query: &str) -> Option<u8> {
-    let mut names = vec![toggle.id.as_str()];
-    names.extend(toggle.vencord.iter().map(String::as_str));
-    names.extend(
-        toggle
-            .upstream
-            .as_ref()
-            .map(|upstream| upstream.plugin.as_str()),
-    );
-    if let Backend::SunbirdPlugin { name, .. } = &toggle.backend {
-        names.push(name);
-    }
     let steps = [
         vec![toggle.title.as_str()],
-        names,
+        names(toggle),
         vec![toggle.description.as_str()],
         vec![also_called(toggle.id.as_str())],
         vec![module.name.as_str(), module.summary.as_str()],

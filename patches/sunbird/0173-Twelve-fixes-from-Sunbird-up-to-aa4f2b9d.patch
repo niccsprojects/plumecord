@@ -1,0 +1,2014 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 00:00:00 +0100
+Subject: [PATCH 173/180] Twelve fixes from Sunbird up to aa4f2b9d
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/plugin-harness/src/app.rs              |   5 +-
+ crates/plugin-harness/src/recorder.rs         |   8 +
+ .../tests/plugins/no_blocked_messages.rs      |  19 ++
+ crates/runtime-desktop/src/accessories.rs     |   6 +-
+ crates/runtime-desktop/src/discord.rs         | 160 +++++++++---
+ crates/runtime-desktop/src/fetch/winhttp.rs   |  19 ++
+ crates/runtime-desktop/src/headers.rs         |  15 ++
+ crates/runtime-desktop/src/lib.rs             |   4 +
+ crates/runtime-desktop/src/modal.rs           |  28 +-
+ crates/runtime-desktop/src/os.rs              |  77 +++---
+ crates/runtime-desktop/src/start_minimized.rs |  71 +++++
+ crates/runtime-mobile/src/discord.rs          |  10 +-
+ crates/runtime/src/discord.rs                 | 243 +++++++++++++-----
+ crates/runtime/src/js/intercept.rs            |  12 +-
+ crates/runtime/src/lib.rs                     |  25 +-
+ crates/runtime/src/wasm/decorations.rs        |  31 ++-
+ crates/runtime/src/wasm/imports.rs            |  44 +++-
+ crates/runtime/src/wasm/pages.rs              |  48 +++-
+ crates/runtime/src/wasm/session.rs            | 113 +++++---
+ crates/sigs/src/fixed.rs                      |   1 +
+ crates/sigs/src/locate/favorite_media.rs      |  31 ++-
+ crates/sigs/src/locate/modal.rs               |  30 +++
+ crates/sigscan/src/main.rs                    |   3 +-
+ crates/ui-desktop/src/windows.rs              |  42 +--
+ plugins/font-changer/src/lib.rs               |   8 +-
+ plugins/send-timestamps/src/lib.rs            |  43 +++-
+ plugins/server-list-indicators/src/lib.rs     |   9 +-
+ 27 files changed, 846 insertions(+), 259 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/start_minimized.rs
+
+diff --git a/crates/plugin-harness/src/app.rs b/crates/plugin-harness/src/app.rs
+index a1735bad047594dc1eb1c5e237bdde92e61a2aeb..32d50256cbb3db4d875c35f51bdc149ebd97cf25 100644
+--- a/crates/plugin-harness/src/app.rs
++++ b/crates/plugin-harness/src/app.rs
+@@ -75,6 +75,7 @@ use crate::{
+       ACCOUNT,
+       Host,
+       RECORDER,
++      on_network,
+    },
+    session::{
+       Paths,
+@@ -2251,7 +2252,9 @@ impl App {
+       };
+       let sent = serde_json::to_vec(answer).expect("the answer is JSON");
+       let got = match discord::watch_response("GET", &url, headers) {
+-         Some(watched) => discord::run_response_hooks(watched, 200, sent).1,
++         Some(watched) => {
++            on_network(|| discord::hook_response(watched, 200, sent)).wait().1
++         },
+          None => sent,
+       };
+       self.settle();
+diff --git a/crates/plugin-harness/src/recorder.rs b/crates/plugin-harness/src/recorder.rs
+index 8d86161e180ca2eae588d2038bc3bec285710a80..0dc776b12a5324aa8ca0b201a53e9bc9a6684199 100644
+--- a/crates/plugin-harness/src/recorder.rs
++++ b/crates/plugin-harness/src/recorder.rs
+@@ -330,6 +330,13 @@ pub struct Recorder(Mutex<Option<State>>);
+ 
+ pub static RECORDER: Recorder = Recorder(Mutex::new(None));
+ 
++static NETWORK: Mutex<()> = Mutex::new(());
++
++pub fn on_network<R>(hand_over: impl FnOnce() -> R) -> R {
++   let _network = NETWORK.lock().unwrap_or_else(PoisonError::into_inner);
++   hand_over()
++}
++
+ pub fn record(line: String) {
+    RECORDER.with(|state| state.trace.push(line));
+ }
+@@ -925,6 +932,7 @@ impl Platform for Recorder {
+          String::from_utf8_lossy(&body)
+       ));
+       let request = Api::parse(method, path, &body).ok_or(DiscordError::Unsupported)?;
++      drop(NETWORK.lock().unwrap_or_else(PoisonError::into_inner));
+       self.with(|state| {
+          state.raw.push(RawRequest {
+             method: method.to_owned(),
+diff --git a/crates/plugin-harness/tests/plugins/no_blocked_messages.rs b/crates/plugin-harness/tests/plugins/no_blocked_messages.rs
+index db775f44cc86348f955040a3a38cfeb01f54644e..9c3c9d35968300095a64d2c3743be47642020b80 100644
+--- a/crates/plugin-harness/tests/plugins/no_blocked_messages.rs
++++ b/crates/plugin-harness/tests/plugins/no_blocked_messages.rs
+@@ -1,8 +1,11 @@
+ use plugin_harness::{
++   Api,
+    App,
+    Change,
+    Event,
+    Message,
++   Read,
++   Received,
+    scenario,
+ };
+ use serde_json::json;
+@@ -201,3 +204,19 @@ scenario!(unblocks_only_the_user_forgiven, |app| {
+          .is_none()
+    );
+ });
++
++scenario!(fills_up_a_page_a_blocked_user_wrote_on, |app| {
++   let (blocked, other) = (app.user().id(), app.user().id());
++   app.change(Change::Blocked { user: blocked });
++   let older = Message::new(849).by(other).saying("older");
++   app.reply_with(Api::Messages { channel: 500 }, 200, &[older]);
++
++   let page = (850..900)
++      .rev()
++      .map(|id| Message::new(id).by(if id == 870 { blocked } else { other }))
++      .collect::<Vec<_>>();
++   let shown: Vec<Received> = app.reads(Read::Messages { channel: 500 }, &page);
++
++   assert_eq!(shown.len(), page.len());
++   assert_eq!(shown[49].content(), "older");
++});
+diff --git a/crates/runtime-desktop/src/accessories.rs b/crates/runtime-desktop/src/accessories.rs
+index b964b99601b3088f9c39a7c88cc0bdc40bf33b51..70102334f4b696a3c17249f743bf867c204fb0cf 100644
+--- a/crates/runtime-desktop/src/accessories.rs
++++ b/crates/runtime-desktop/src/accessories.rs
+@@ -778,7 +778,7 @@ fn lookup_cached(message_id: u64, render: RenderContext) -> Option<Vec<RenderedA
+    if drew(message_id) {
+       ask_again(message_id);
+    }
+-   let in_header = crate::headers::has_header(message_id);
++   let in_header = crate::headers::row_has_header();
+    let cached = || {
+       let items = CACHE
+          .read()
+@@ -1372,6 +1372,7 @@ unsafe extern "C" fn render_row_detour(
+             }
+          }
+          let prev = RENDERING.with(|slot| slot.replace(message_id));
++         let prev_header = crate::headers::set_header(false);
+          // SAFETY: forwards all arguments verbatim to the original
+          // `MessageRow::render`.
+          let out = unsafe {
+@@ -1396,6 +1397,7 @@ unsafe extern "C" fn render_row_detour(
+          if !sret.is_null() {
+             decorate(sret, message_id, render);
+          }
++         crate::headers::set_header(prev_header);
+          out
+       }
+    )
+@@ -1806,6 +1808,7 @@ mod arm64 {
+          crate::double_click::pane::note(id, &[a1, a2, a3]);
+       }
+       let prev = RENDERING.with(|slot| slot.replace(if valid { id } else { 0 }));
++      let prev_header = crate::headers::set_header(false);
+       crate::headers::arm64::clear_last_name_node();
+       // SAFETY: forwards every register and the stack words to the render.
+       let mut out = unsafe {
+@@ -1818,6 +1821,7 @@ mod arm64 {
+       if valid {
+          decorate(&raw mut out, id, render);
+       }
++      crate::headers::set_header(prev_header);
+       out
+    }
+ }
+diff --git a/crates/runtime-desktop/src/discord.rs b/crates/runtime-desktop/src/discord.rs
+index e75acc71da8a1e32d31413f35f68f49a0dca0fb4..d84ee9e7b692b907f8b8fe7b8f2d6d41f7f2f854 100644
+--- a/crates/runtime-desktop/src/discord.rs
++++ b/crates/runtime-desktop/src/discord.rs
+@@ -45,6 +45,7 @@ use phoenix_runtime::{
+       Observed,
+       RequestAction,
+       api_path,
++      hook_response,
+       log_response_headers,
+       observe_request,
+       run_response_hooks,
+@@ -1149,38 +1150,34 @@ unsafe fn streamed_poll_detour(future: *mut c_void, cx: *mut c_void) -> Streamed
+    let status = i32::from(unsafe { ptr::from_ref(&result).byte_add(status).cast::<u16>().read() });
+    if result.body_kind == STREAM_BODY && !result.body.vtable.is_null() {
+       result.body = body_stream::wrap(result.body, in_flight, status);
+-   } else if panic::catch_unwind(AssertUnwindSafe(|| {
+-      run_response_hooks(in_flight, status, Vec::new())
+-   }))
+-   .is_err()
+-   {
+-      log::error!("discord desktop: streamed_poll_detour panicked");
++   } else {
++      drop(hook_response(in_flight, status, Vec::new()));
+    }
+    result
+ }
+ 
+-/// A response body stream that collects Discord's chunks, runs the response
+-/// hooks on the whole body when it ends, and yields that as one chunk. The
+-/// status is already Discord's by then, so hooks change only the body.
++/// A response body stream that collects Discord's chunks, has the response
++/// hooks run on the whole body when it ends, and yields what they leave as one
++/// chunk. It is pending until then, since the thread that polls it also sends
++/// what the hooks ask Discord for. The status is already Discord's by then, so
++/// hooks change only the body.
+ mod body_stream {
+    use std::{
+       ffi::c_void,
+       mem,
+-      panic::{
+-         self,
+-         AssertUnwindSafe,
+-      },
+       ptr,
+       slice,
+       sync::atomic::{
+          AtomicPtr,
+          Ordering,
+       },
++      task::Context,
+    };
+ 
+    use phoenix_runtime::discord::{
++      HookedResponse,
+       InFlight,
+-      run_response_hooks,
++      hook_response,
+    };
+ 
+    use crate::discord::{
+@@ -1214,6 +1211,7 @@ mod body_stream {
+       inner:     RawPinnedFuture,
+       body:      Vec<u8>,
+       in_flight: Option<InFlight>,
++      hooked:    Option<HookedResponse>,
+       status:    i32,
+       done:      bool,
+    }
+@@ -1233,6 +1231,7 @@ mod body_stream {
+          inner,
+          body: Vec::new(),
+          in_flight: Some(in_flight),
++         hooked: None,
+          status,
+          done: false,
+       });
+@@ -1278,29 +1277,38 @@ mod body_stream {
+          return end();
+       }
+       loop {
++         if let Some(hooked) = &mut wrapped.hooked {
++            // SAFETY: `poll_next` gets Discord's `&mut Context`. Discord's std
++            // declares `Context` and `Waker` as ours does, so they're laid out
++            // alike.
++            let waker = unsafe { &*cx.cast::<Context<'_>>() }.waker();
++            let Some((_, body)) = hooked.poll(waker) else {
++               return Item {
++                  tag: PENDING,
++                  ..end()
++               };
++            };
++            wrapped.hooked = None;
++            wrapped.done = true;
++            if body.is_empty() {
++               return end();
++            }
++            return Item {
++               tag:   CHUNK,
++               bytes: make_owned_bytes(body),
++            };
++         }
+          // SAFETY: the inner stream is polled with Discord's own context.
+          let item = unsafe { (inner_vtable(wrapped).poll_next)(wrapped.inner.data, cx) };
+          match item.tag {
+             CHUNK => take_chunk(&item, &mut wrapped.body),
+             END => {
+-               wrapped.done = true;
+-               let original = mem::take(&mut wrapped.body);
+-               let status = wrapped.status;
+-               let hooked = wrapped.in_flight.take().and_then(|in_flight| {
+-                  let body = original.clone();
+-                  panic::catch_unwind(AssertUnwindSafe(|| {
+-                     run_response_hooks(in_flight, status, body).1
+-                  }))
+-                  .ok()
+-               });
+-               let body = hooked.unwrap_or(original);
+-               if body.is_empty() {
++               let Some(in_flight) = wrapped.in_flight.take() else {
++                  wrapped.done = true;
+                   return item;
+-               }
+-               return Item {
+-                  tag:   CHUNK,
+-                  bytes: make_owned_bytes(body),
+                };
++               let body = mem::take(&mut wrapped.body);
++               wrapped.hooked = Some(hook_response(in_flight, wrapped.status, body));
+             },
+             PENDING => return item,
+             _ => {
+@@ -1352,10 +1360,8 @@ mod body_stream {
+       // Discord drops bodies it never reads, like a DELETE's 204, so the hooks
+       // still see the response, with what arrived of its body.
+       if let Some(in_flight) = wrapped.in_flight.take() {
+-         let (status, body) = (wrapped.status, mem::take(&mut wrapped.body));
+-         let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+-            run_response_hooks(in_flight, status, body)
+-         }));
++         let body = mem::take(&mut wrapped.body);
++         mem::drop(hook_response(in_flight, wrapped.status, body));
+       }
+       let vtable = inner_vtable(&wrapped);
+       // SAFETY: drops Discord's stream in place, once.
+@@ -1368,6 +1374,92 @@ mod body_stream {
+          unsafe { dealloc(wrapped.inner.data.cast(), vtable.size, vtable.align) };
+       }
+    }
++
++   #[test]
++   fn a_body_comes_out_whole_once_its_hooks_are_done() {
++      use std::{
++         sync::Arc,
++         task::{
++            Wake,
++            Waker,
++         },
++         thread::{
++            self,
++            Thread,
++         },
++         time::{
++            Duration,
++            Instant,
++         },
++      };
++
++      const LONG: Duration = Duration::from_secs(5);
++
++      struct Unpark(Thread);
++      impl Wake for Unpark {
++         fn wake(self: Arc<Self>) {
++            self.0.unpark();
++         }
++      }
++      unsafe fn next(chunks: *mut c_void, _cx: *mut c_void) -> Item {
++         // SAFETY: the test's own chunks, the last one first.
++         let chunks = unsafe { &mut *chunks.cast::<Vec<Option<&[u8]>>>() };
++         let chunk = chunks.pop().expect("a stream that ended is not polled");
++         chunk.map_or_else(end, |chunk| {
++            Item {
++               tag:   CHUNK,
++               bytes: make_owned_bytes(chunk.to_vec()),
++            }
++         })
++      }
++      unsafe fn drop_nothing(_: *mut c_void) {}
++      static DISCORDS: Vtable = Vtable {
++         drop: drop_nothing,
++         size: 0,
++         align: 1,
++         poll_next: next,
++         size_hint,
++      };
++
++      let _status = phoenix_runtime::discord::await_response("GET", "/test/stream", |_| true);
++      let in_flight = phoenix_runtime::discord::watch_response(
++         "GET",
++         "https://example.org/api/v9/test/stream",
++         &[("authorization".to_owned(), "test".to_owned())],
++      )
++      .expect("the response is watched");
++      let mut chunks: Vec<Option<&[u8]>> = vec![None, Some(b"\"free\"}"), Some(b"{\"product\":")];
++      let inner = RawPinnedFuture {
++         data:   (&raw mut chunks).cast(),
++         vtable: (&raw const DISCORDS).cast(),
++      };
++      let stream = wrap(inner, in_flight, 200);
++      let waker = Waker::from(Arc::new(Unpark(thread::current())));
++      let mut cx = Context::from_waker(&waker);
++      let mut poll = || {
++         let started = Instant::now();
++         loop {
++            // SAFETY: the stream just made, with a context as Discord's.
++            let item = unsafe { poll_next(stream.data, (&raw mut cx).cast()) };
++            if item.tag != PENDING {
++               break item;
++            }
++            thread::park_timeout(LONG);
++            assert!(
++               started.elapsed() < LONG,
++               "the hooks wake the stream's poller"
++            );
++         }
++      };
++
++      let (whole, last) = (poll(), poll());
++      let mut body = Vec::new();
++      take_chunk(&whole, &mut body);
++      assert_eq!(body, b"{\"product\":\"free\"}");
++      assert_eq!(last.tag, END);
++      // SAFETY: made above, dropped once.
++      unsafe { drop(stream.data) };
++   }
+ }
+ 
+ /// Replaces `vec`'s contents with `new_body` while staying 100% compatible
+diff --git a/crates/runtime-desktop/src/fetch/winhttp.rs b/crates/runtime-desktop/src/fetch/winhttp.rs
+index 000d5b13935cd9838c64ee2b4cecbae9ec1dc09f..b1ac04af83aee3298f16117356a79d83dd6896ca 100644
+--- a/crates/runtime-desktop/src/fetch/winhttp.rs
++++ b/crates/runtime-desktop/src/fetch/winhttp.rs
+@@ -512,5 +512,24 @@ pub fn send_into(
+       total += part.len();
+    }
+ 
++   if !moved
++      && !request.method.eq_ignore_ascii_case("HEAD")
++      && !matches!(status, 204 | 304)
++      && !headers.iter().any(|(name, _)| {
++         name.eq_ignore_ascii_case("transfer-encoding")
++            || name.eq_ignore_ascii_case("content-encoding")
++      })
++      && let Some((_, length)) = headers
++         .iter()
++         .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
++      && let Ok(expected) = length.parse::<u64>()
++      && expected != total as u64
++   {
++      return Err(FetchError::Platform {
++         url:     url.to_owned(),
++         message: format!("expected {expected} bytes, received {total}"),
++      });
++   }
++
+    Ok((status, headers, total))
+ }
+diff --git a/crates/runtime-desktop/src/headers.rs b/crates/runtime-desktop/src/headers.rs
+index 17d47c1c5c948c3aec34a6450bc02ffa87861dd6..6e15ce84c0fd94e488f1c6aaff80dfa83f2a0f8d 100644
+--- a/crates/runtime-desktop/src/headers.rs
++++ b/crates/runtime-desktop/src/headers.rs
+@@ -951,6 +951,18 @@ fn resolver() -> &'static mpsc::Sender<u64> {
+ static WITH_HEADER: LazyLock<RwLock<BoundedCache<()>>> =
+    LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_AUTHORS)));
+ 
++std::thread_local! {
++   static ROW_HAS_HEADER: Cell<bool> = const { Cell::new(false) };
++}
++
++pub fn set_header(drawn: bool) -> bool {
++   ROW_HAS_HEADER.replace(drawn)
++}
++
++pub fn row_has_header() -> bool {
++   ROW_HAS_HEADER.get()
++}
++
+ /// Whether anything draws in message headers.
+ fn active() -> bool {
+    HEADERS.active()
+@@ -1011,6 +1023,9 @@ fn drawn_for_message(message_id: u64) -> Vec<RenderedAccessory> {
+    };
+    if decorated() {
+       note_header(message_id);
++      if message_id == accessories::current_rendering_message_id() {
++         set_header(true);
++      }
+       drawn.extend(accessories::header_items(message_id));
+    }
+    drawn.sort_by_key(|item| item.tag.is_none());
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index e0c10ef58a7b55a250db4b11097b71ad01674244..8b4845edca596e6c3665159df32a9158b00ee821 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -265,6 +265,8 @@ mod sound_volume;
+ #[cfg(windows)]
+ mod spam;
+ mod spotify;
++#[cfg(windows)]
++mod start_minimized;
+ mod sticker;
+ mod stream;
+ mod super_reactions;
+@@ -997,6 +999,8 @@ pub fn prepare(home: &Path) -> Result<(usize, usize), Error> {
+    feature("ringtone", || ringtone::install(&image, &ix));
+    #[cfg(windows)]
+    feature("message_alerts", || message_alerts::install(&image, &ix));
++   #[cfg(windows)]
++   feature("start_minimized", start_minimized::install);
+    feature("gpui_font", || gpui_font::install(&image, &ix));
+    feature("mana_theme", || mana_theme::install(&image, &ix));
+    feature("gpui_theme", || gpui_theme::install(&image, &ix));
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index 7580f477f8aaed397a77918e9cccc715ba3c32f3..a2107795befd824a649f62f35ca498d17377380b 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -601,6 +601,8 @@ type ModalChildDivFn =
+    unsafe extern "C" fn(*mut RawModal, *mut RawModal, *mut RawDiv) -> *mut RawModal;
+ type ModalFooterBtnFn =
+    unsafe extern "C" fn(*mut RawModal, *mut RawModal, *mut RawButton) -> *mut RawModal;
++type DeferredIntoAnyFn =
++   unsafe extern "C" fn(*mut RawAnyElement, *mut RawDeferred) -> *mut RawAnyElement;
+ type DivIdFn = unsafe extern "C" fn(*mut RawDiv, *mut RawDiv, *const u8, usize) -> *mut RawDiv;
+ 
+ type CxNewFieldFn =
+@@ -675,6 +677,14 @@ type ScaleFadeIntoAnyFn = unsafe extern "C" fn(
+    *const c_void,
+ ) -> *mut RawAnyElement;
+ 
++#[repr(C)]
++struct RawDeferred {
++   child:    RawAnyElement,
++   priority: usize,
++}
++
++const OVERLAY_PRIORITY: usize = 0x3FF;
++
+ struct ScaleFadeSymbols {
+    into_any:   ScaleFadeIntoAnyFn,
+    caller_loc: *const c_void,
+@@ -688,6 +698,7 @@ struct ModalSymbols {
+    modal_child_div:     ModalChildDivFn,
+    modal_footer_button: ModalFooterBtnFn,
+    div_id:              DivIdFn,
++   deferred_into_any:   Option<DeferredIntoAnyFn>,
+    layout:              ModalLayout,
+ }
+ 
+@@ -3659,6 +3670,7 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+       let modal_footer_button = sret_wrap(found.modal_footer_button)?;
+       DIV_ID.store(found.div_id, Ordering::Release);
+       let div_id = sret_wrap(found.div_id)?;
++      let deferred_into_any = found.deferred_into_any.map(sret_wrap).transpose()?;
+       // SAFETY: resolved and layout-verified against Discord.
+       Ok(unsafe {
+          ModalSymbols {
+@@ -3670,6 +3682,8 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+                modal_footer_button,
+             ),
+             div_id:              std::mem::transmute::<usize, DivIdFn>(div_id),
++            deferred_into_any:   deferred_into_any
++               .map(|func| std::mem::transmute::<usize, DeferredIntoAnyFn>(func)),
+             layout:              found.layout,
+          }
+       })
+@@ -4460,10 +4474,20 @@ fn push_overlay(sret: *mut RawVecAny, div: RawDiv) {
+    };
+    let mut any = MaybeUninit::<RawAnyElement>::uninit();
+    gpui::write_any(div, any.as_mut_ptr());
+-   // SAFETY: `any` was initialized by `div_into_any` and `vec_push_any`
+-   // appends to Discord's `Vec<AnyElement>` the way its own builders do.
++   // SAFETY: `any` was initialized by `div_into_any`, `deferred_into_any` moves
++   // it into the element it initializes, and `vec_push_any` appends to
++   // Discord's `Vec<AnyElement>` the way its own builders do.
+    unsafe {
+       let mut any = any.assume_init();
++      if let Some(deferred_into_any) = msym.deferred_into_any {
++         let mut deferred = RawDeferred {
++            child:    any,
++            priority: OVERLAY_PRIORITY,
++         };
++         let mut out = MaybeUninit::<RawAnyElement>::uninit();
++         deferred_into_any(out.as_mut_ptr(), &raw mut deferred);
++         any = out.assume_init();
++      }
+       msym
+          .vec_push_any
+          .push(sret.cast(), (&raw mut any).cast());
+diff --git a/crates/runtime-desktop/src/os.rs b/crates/runtime-desktop/src/os.rs
+index 4f8bcfb80416e3cbc28be5709656a52234091493..d2fe4afdea8006361de1d90592c9f4ef54187fbc 100644
+--- a/crates/runtime-desktop/src/os.rs
++++ b/crates/runtime-desktop/src/os.rs
+@@ -152,7 +152,26 @@ mod windows {
+ 
+    pub struct Windows;
+ 
++   fn is_zed_window(hwnd: isize) -> bool {
++      let mut class = [0_u16; 32];
++      // SAFETY: Windows checks the handle and writes at most 32 code units.
++      let len = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), 32) };
++      class
++         .get(..len.cast_unsigned() as usize)
++         .is_some_and(|name| name.iter().copied().eq("Zed::Window".encode_utf16()))
++   }
++
+    impl Windows {
++      pub fn hidden_gpui_window(hwnd: isize) -> bool {
++         let mut pid = 0;
++         // SAFETY: Windows checks the handle and writes one DWORD to `pid`.
++         let hidden = unsafe {
++            GetWindowThreadProcessId(hwnd, &raw mut pid);
++            IsWindowVisible(hwnd) == 0
++         };
++         hidden && pid == std::process::id() && is_zed_window(hwnd)
++      }
++
+       pub fn one_window() -> bool {
+          let mut found = (std::process::id(), 0_u32);
+          // SAFETY: `count_window` reads and writes `found` only during this
+@@ -278,19 +297,12 @@ mod windows {
+       // SAFETY: `lparam` is the `(pid, count)` `one_window` passed.
+       let found = unsafe { &mut *(lparam as *mut (u32, u32)) };
+       let mut pid = 0u32;
+-      let mut class = [0u16; 32];
+       // SAFETY: Win32 queries on a window handle EnumWindows passed.
+-      let len = unsafe {
++      let shown = unsafe {
+          GetWindowThreadProcessId(hwnd, &raw mut pid);
+-         if pid != found.0 || IsWindowVisible(hwnd) == 0 {
+-            return 1;
+-         }
+-         GetClassNameW(hwnd, class.as_mut_ptr(), 32).cast_unsigned() as usize
++         pid == found.0 && IsWindowVisible(hwnd) != 0
+       };
+-      let ours = class
+-         .get(..len)
+-         .is_some_and(|name| name.iter().copied().eq("Zed::Window".encode_utf16()));
+-      found.1 += u32::from(ours);
++      found.1 += u32::from(shown && is_zed_window(hwnd));
+       1
+    }
+ 
+@@ -337,33 +349,26 @@ mod windows {
+          if pid != want_pid || IsWindowVisible(hwnd) == 0 {
+             return 1;
+          }
+-         if val_off != 0 {
+-            let mut cls = [0u16; 32];
+-            let n = GetClassNameW(hwnd, cls.as_mut_ptr(), 32).cast_unsigned() as usize;
+-            if cls
+-               .get(..n)
+-               .is_some_and(|name| String::from_utf16_lossy(name) == "Zed::Window")
++         if val_off != 0 && is_zed_window(hwnd) {
++            // This runs off GPUI's thread, which may be freeing the window,
++            // so the words behind the user data are copied, not
++            // dereferenced.
++            let user_data = GetWindowLongPtrW(hwnd, GWLP_USERDATA).cast_unsigned();
++            let word = |at: usize| {
++               x86::read_memory(at, 8)
++                  .and_then(|bytes| bytes.try_into().ok())
++                  .map(usize::from_le_bytes)
++            };
++            let pointer =
++               |at: usize| word(at).filter(|&value| value != 0 && value != usize::MAX);
++            if let Some(rc) = pointer(user_data)
++               && pointer(rc).is_some()
++               && let Some(validation) = rc.checked_add(val_off).and_then(word)
+             {
+-               // This runs off GPUI's thread, which may be freeing the window,
+-               // so the words behind the user data are copied, not
+-               // dereferenced.
+-               let user_data = GetWindowLongPtrW(hwnd, GWLP_USERDATA).cast_unsigned();
+-               let word = |at: usize| {
+-                  x86::read_memory(at, 8)
+-                     .and_then(|bytes| bytes.try_into().ok())
+-                     .map(usize::from_le_bytes)
+-               };
+-               let pointer =
+-                  |at: usize| word(at).filter(|&value| value != 0 && value != usize::MAX);
+-               if let Some(rc) = pointer(user_data)
+-                  && pointer(rc).is_some()
+-                  && let Some(validation) = rc.checked_add(val_off).and_then(word)
+-               {
+-                  let message =
+-                     WM_GPUI_FORCE_UPDATE_WINDOW.load(std::sync::atomic::Ordering::Acquire);
+-                  PostMessageW(hwnd, message, validation, 0);
+-                  return 1;
+-               }
++               let message =
++                  WM_GPUI_FORCE_UPDATE_WINDOW.load(std::sync::atomic::Ordering::Acquire);
++               PostMessageW(hwnd, message, validation, 0);
++               return 1;
+             }
+          }
+          InvalidateRect(hwnd, std::ptr::null(), 0);
+diff --git a/crates/runtime-desktop/src/start_minimized.rs b/crates/runtime-desktop/src/start_minimized.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c8b8bf34ff580d690db93e68ff70e21e72dd8f12
+--- /dev/null
++++ b/crates/runtime-desktop/src/start_minimized.rs
+@@ -0,0 +1,71 @@
++use std::{
++   ffi::c_void,
++   ptr::{
++      NonNull,
++      null_mut,
++   },
++   sync::atomic::{
++      AtomicPtr,
++      Ordering,
++   },
++};
++
++use phoenix_hook::Inline;
++
++static ORIGINAL: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
++
++type SetWindowDisplayAffinity = unsafe extern "system" fn(window: isize, affinity: u32) -> i32;
++
++#[link(name = "kernel32")]
++unsafe extern "system" {
++   fn GetModuleHandleA(name: *const u8) -> *mut c_void;
++   fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
++}
++
++#[link(name = "user32")]
++unsafe extern "system" {
++   fn GetWindowDisplayAffinity(window: isize, affinity: *mut u32) -> i32;
++}
++
++pub fn install() {
++   if !std::env::args_os().any(|arg| arg == "--start-minimized") {
++      return;
++   }
++   // SAFETY: Discord imports user32 and both names are NUL-terminated.
++   let target = NonNull::new(unsafe {
++      GetProcAddress(
++         GetModuleHandleA(c"user32.dll".as_ptr().cast()),
++         c"SetWindowDisplayAffinity".as_ptr().cast(),
++      )
++   });
++   let detour = NonNull::new((detour as *const ()).cast_mut().cast());
++   let (Some(target), Some(detour)) = (target, detour) else {
++      log::warn!("start minimized: no SetWindowDisplayAffinity in user32");
++      return;
++   };
++   // SAFETY: before Discord's threads run; the detour has
++   // SetWindowDisplayAffinity's signature and reads the original from the slot
++   // sunhook fills first.
++   if let Err(err) = unsafe { Inline::attach_into(target, detour, &ORIGINAL) } {
++      log::warn!("start minimized: {err}");
++   }
++}
++
++unsafe extern "system" fn detour(window: isize, affinity: u32) -> i32 {
++   const WDA_NONE: u32 = 0;
++   let mut current = 0;
++   if affinity == WDA_NONE
++      && crate::os::Os::hidden_gpui_window(window)
++      // SAFETY: Windows checks the handle and writes one DWORD to `current`.
++      && unsafe { GetWindowDisplayAffinity(window, &raw mut current) } != 0
++      && current == WDA_NONE
++   {
++      return 1;
++   }
++   // SAFETY: sunhook stores the original before the jump goes in.
++   let original = unsafe {
++      std::mem::transmute::<*mut c_void, SetWindowDisplayAffinity>(ORIGINAL.load(Ordering::Acquire))
++   };
++   // SAFETY: the caller's arguments.
++   unsafe { original(window, affinity) }
++}
+diff --git a/crates/runtime-mobile/src/discord.rs b/crates/runtime-mobile/src/discord.rs
+index 224228f61ddc0df0123ac9e2e560ee87e57cbb54..ebd75063759d1178c4864d5b59505f1144af70d5 100644
+--- a/crates/runtime-mobile/src/discord.rs
++++ b/crates/runtime-mobile/src/discord.rs
+@@ -343,7 +343,7 @@ impl Held {
+    /// on the guest's calls, which [`bridge::invoke`] does not run. Runs off
+    /// the guest's thread.
+    fn send(self, place: &Arc<Place>) {
+-      let action = settled(&self.later, place);
++      let action = settled(self.later, place);
+       place.leave();
+       let sent = match acted(self.call, self.keys, &self.url, action) {
+          Action::Pass => bridge::invoke(&self.frame),
+@@ -369,9 +369,9 @@ impl Wake for Unpark {
+    }
+ }
+ 
+-/// The hooks' action on a held request once they settle, or as the client
+-/// wrote it when they never do.
+-fn settled(later: &Later, place: &Arc<Place>) -> RequestAction {
++/// The hooks' action on a held request once they settle, or what it goes out
++/// as at its deadline when they never do.
++fn settled(later: Later, place: &Arc<Place>) -> RequestAction {
+    let waker = Waker::from(Arc::new(Unpark {
+       thread: thread::current(),
+       place:  Arc::clone(place),
+@@ -382,7 +382,7 @@ fn settled(later: &Later, place: &Arc<Place>) -> RequestAction {
+          return action;
+       }
+       if Instant::now() >= deadline {
+-         return RequestAction::Pass;
++         return later.ended();
+       }
+       thread::park_timeout(Duration::from_secs(1));
+    }
+diff --git a/crates/runtime/src/discord.rs b/crates/runtime/src/discord.rs
+index 0942b5352fb8be6f085b106e2c84a72053d8ec32..80592dafc6f8bfd378c476d217dedba67727aed2 100644
+--- a/crates/runtime/src/discord.rs
++++ b/crates/runtime/src/discord.rs
+@@ -9,10 +9,12 @@
+ 
+ use std::{
+    collections::{
++      BTreeMap,
+       HashMap,
+-      VecDeque,
+    },
++   future::poll_fn,
+    mem,
++   pin::Pin,
+    sync::{
+       Arc,
+       Condvar,
+@@ -21,14 +23,16 @@ use std::{
+       MutexGuard,
+       OnceLock,
+       PoisonError,
+-      Weak,
+       atomic::{
++         AtomicU64,
+          AtomicUsize,
+          Ordering,
+       },
+       mpsc,
+    },
+    task::{
++      Context,
++      Poll,
+       Wake,
+       Waker,
+    },
+@@ -39,6 +43,11 @@ use std::{
+    },
+ };
+ 
++use futures::{
++   channel::oneshot,
++   executor::block_on,
++};
++
+ use crate::{
+    fetch::Response,
+    permissions::{
+@@ -305,6 +314,7 @@ pub fn rewritten_url(url: &str, path: &str) -> Option<String> {
+ 
+ /// How long a request waits for `onRequest` promises before it is dropped.
+ const REQUEST_HOOK_TIMEOUT: Duration = Duration::from_secs(60);
++pub(crate) const RESPONSE_HOOK_TIMEOUT: Duration = Duration::from_secs(4);
+ 
+ /// What [`observe_request`] makes of a request: the hooks' action, or one
+ /// still to come when a hook returned a promise.
+@@ -454,67 +464,75 @@ impl Verdict {
+    /// [`REQUEST_HOOK_TIMEOUT`], false when the thread that would drop it can't
+    /// start.
+    pub(crate) fn expire_later(self: &Arc<Self>) -> bool {
+-      static STARTED: OnceLock<bool> = OnceLock::new();
+-      let started = STARTED.get_or_init(|| {
+-         thread::Builder::new()
+-            .name("sunbird-request-hook".to_owned())
+-            .spawn(expire_pending)
+-            .is_ok()
+-      });
+-      if !started {
+-         return false;
+-      }
+-      PENDING
+-         .queue
+-         .lock()
+-         .unwrap_or_else(PoisonError::into_inner)
+-         .push_back((Instant::now() + REQUEST_HOOK_TIMEOUT, Arc::downgrade(self)));
+-      PENDING.added.notify_one();
+-      true
++      let verdict = Arc::downgrade(self);
++      end_after(REQUEST_HOOK_TIMEOUT, move || {
++         let Some(verdict) = verdict.upgrade().filter(|verdict| verdict.waiting()) else {
++            return;
++         };
++         let expired = verdict.lock().expired.take();
++         if let Some(expired) = expired.filter(|action| !matches!(action, RequestAction::Drop)) {
++            log::warn!("onRequest: a held request waited over 60s, sending it as it was");
++            verdict.settle(expired);
++         } else {
++            log::warn!("onRequest: a hook's promise took over 60s, dropping the request");
++            verdict.settle(RequestAction::Drop);
++         }
++      })
+    }
+ }
+ 
+-/// Requests waiting on `onRequest` promises with their deadlines, oldest
+-/// first. Every one waits the same timeout, so the front always expires first.
++/// What ends the waits on hooks, by when it does.
+ #[derive(Default)]
+ struct Pending {
+-   queue: Mutex<VecDeque<(Instant, Weak<Verdict>)>>,
++   queue: Mutex<BTreeMap<(Instant, u64), crate::wasm::session::Work>>,
+    added: Condvar,
+ }
+ 
+ static PENDING: LazyLock<Pending> = LazyLock::new(Pending::default);
+ 
+-fn expire_pending() {
++fn end_after(wait: Duration, end: impl FnOnce() + Send + 'static) -> bool {
++   static STARTED: Mutex<bool> = Mutex::new(false);
++   static NEXT: AtomicU64 = AtomicU64::new(0);
++   let mut started = STARTED.lock().unwrap_or_else(PoisonError::into_inner);
++   if !*started {
++      *started = thread::Builder::new()
++         .name("sunbird-hook-timeout".to_owned())
++         .spawn(end_waits)
++         .is_ok();
++   }
++   if !*started {
++      return false;
++   }
++   drop(started);
++   let at = (Instant::now() + wait, NEXT.fetch_add(1, Ordering::Relaxed));
++   PENDING
++      .queue
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .insert(at, Box::new(end));
++   PENDING.added.notify_one();
++   true
++}
++
++fn end_waits() {
+    let added = &PENDING.added;
+    let mut queue = PENDING.queue.lock().unwrap_or_else(PoisonError::into_inner);
+    loop {
+-      let Some((deadline, verdict)) = queue.front().map(|(at, verdict)| (*at, verdict.upgrade()))
+-      else {
++      let Some(first) = queue.first_entry() else {
+          queue = added.wait(queue).unwrap_or_else(PoisonError::into_inner);
+          continue;
+       };
+-      let Some(verdict) = verdict.filter(|verdict| verdict.waiting()) else {
+-         queue.pop_front();
+-         continue;
+-      };
+-      let now = Instant::now();
+-      if deadline > now {
++      let left = first.key().0.saturating_duration_since(Instant::now());
++      if !left.is_zero() {
+          queue = added
+-            .wait_timeout(queue, deadline - now)
++            .wait_timeout(queue, left)
+             .unwrap_or_else(PoisonError::into_inner)
+             .0;
+          continue;
+       }
+-      queue.pop_front();
++      let end = first.remove();
+       drop(queue);
+-      let expired = verdict.lock().expired.take();
+-      if let Some(expired) = expired.filter(|action| !matches!(action, RequestAction::Drop)) {
+-         log::warn!("onRequest: a held request waited over 60s, sending it as it was");
+-         verdict.settle(expired);
+-      } else {
+-         log::warn!("onRequest: a hook's promise took over 60s, dropping the request");
+-         verdict.settle(RequestAction::Drop);
+-      }
++      end();
+       queue = PENDING.queue.lock().unwrap_or_else(PoisonError::into_inner);
+    }
+ }
+@@ -1093,18 +1111,17 @@ pub fn take_response(id: u64) -> Option<InFlight> {
+    in_flight
+ }
+ 
+-/// Runs `in_flight`'s `onResponse` hooks on `body` and returns the status and
+-/// body to deliver, the originals when they take longer than 4 seconds. Blocks.
+-#[must_use]
+-pub fn run_response_hooks(in_flight: InFlight, status: i32, body: Vec<u8>) -> (i32, Vec<u8>) {
++/// Takes the status and body a response goes on with.
++pub type Deliver = Box<dyn FnOnce(i32, Vec<u8>) + Send>;
++
++/// Runs `in_flight`'s `onResponse` hooks on `body` and hands `done` the status
++/// and body to deliver, later and on another thread when a hook takes its time.
++fn start_response_hooks(in_flight: InFlight, status: i32, body: Vec<u8>, done: Deliver) {
+    if let Some(id) = in_flight.logged {
+       crate::traffic::finish(id, status, &body, in_flight.at.elapsed());
+    }
+-   for awaited in &in_flight.awaited {
+-      let _ = awaited.send(status);
+-   }
+    if in_flight.hooks.is_empty() || private_edit(&in_flight.path, &body) {
+-      return (status, body);
++      return done(status, body);
+    }
+    let account = (in_flight.discord
+       && crate::wasm::endpoint::messages_of(&in_flight.path)
+@@ -1114,27 +1131,97 @@ pub fn run_response_hooks(in_flight: InFlight, status: i32, body: Vec<u8>) -> (i
+    if in_flight.method == "GET" && (200..300).contains(&status) {
+       crate::vouches::page(account, &in_flight.path, &body);
+    }
+-   let original = body.clone();
+-   let (sender, receiver) = mpsc::channel::<(i32, Vec<u8>)>();
+    crate::intercept_response(
+       in_flight.hooks,
+-      in_flight.method.clone(),
+-      in_flight.path.clone(),
++      in_flight.method,
++      in_flight.path,
+       account,
+       status,
+       body,
+-      sender,
++      done,
+    );
+-   receiver
+-      .recv_timeout(Duration::from_secs(4))
+-      .unwrap_or_else(|_| {
+-         log::warn!(
+-            "discord onResponse: {} {} timed out, delivering original",
++}
++
++#[must_use]
++pub fn run_response_hooks(in_flight: InFlight, status: i32, body: Vec<u8>) -> (i32, Vec<u8>) {
++   let (response, start) = HookedResponse::within(RESPONSE_HOOK_TIMEOUT, in_flight, status, body);
++   start();
++   response.wait()
++}
++
++#[must_use]
++pub fn hook_response(in_flight: InFlight, status: i32, body: Vec<u8>) -> HookedResponse {
++   let hooked = !in_flight.hooks.is_empty();
++   let (response, start) = HookedResponse::within(RESPONSE_HOOK_TIMEOUT, in_flight, status, body);
++   if hooked {
++      crate::wasm::session::response_job(start);
++   } else {
++      start();
++   }
++   response
++}
++
++pub struct HookedResponse {
++   hooked:   oneshot::Receiver<(i32, Vec<u8>)>,
++   deadline: oneshot::Receiver<()>,
++   original: (i32, Vec<u8>),
++   request:  String,
++}
++
++impl HookedResponse {
++   fn within(
++      wait: Duration,
++      in_flight: InFlight,
++      status: i32,
++      body: Vec<u8>,
++   ) -> (Self, impl FnOnce() + Send) {
++      let started = Instant::now();
++      for awaited in &in_flight.awaited {
++         let _ = awaited.send(status);
++      }
++      let (sender, hooked) = oneshot::channel();
++      let (over, deadline) = oneshot::channel::<()>();
++      end_after(wait, move || drop(over));
++      let response = Self {
++         hooked,
++         deadline,
++         original: (status, body.clone()),
++         request: format!(
++            "{} {}",
+             in_flight.method,
+             in_flight.path.split('?').next().unwrap_or_default()
+-         );
+-         (status, original)
+-      })
++         ),
++      };
++      let done = Box::new(move |status, body| {
++         if started.elapsed() < wait {
++            let _ = sender.send((status, body));
++         }
++      });
++      let start = move || start_response_hooks(in_flight, status, body, done);
++      (response, start)
++   }
++
++   #[must_use]
++   pub fn poll(&mut self, waker: &Waker) -> Option<(i32, Vec<u8>)> {
++      let mut cx = Context::from_waker(waker);
++      match Pin::new(&mut self.hooked).poll(&mut cx) {
++         Poll::Ready(Ok(hooked)) => return Some(hooked),
++         Poll::Pending if Pin::new(&mut self.deadline).poll(&mut cx).is_pending() => return None,
++         Poll::Pending | Poll::Ready(Err(oneshot::Canceled)) => {},
++      }
++      log::warn!(
++         "discord onResponse: {} timed out, delivering original",
++         self.request
++      );
++      Some(mem::take(&mut self.original))
++   }
++
++   #[must_use]
++   pub fn wait(mut self) -> (i32, Vec<u8>) {
++      block_on(poll_fn(|cx| {
++         self.poll(cx.waker()).map_or(Poll::Pending, Poll::Ready)
++      }))
++   }
+ }
+ 
+ /// The URL and headers of a plugin's request to `path` as `account`.
+@@ -1525,6 +1612,38 @@ mod tests {
+       ));
+    }
+ 
++   fn signed_in() -> [(String, String); 1] {
++      [("authorization".to_owned(), "test".to_owned())]
++   }
++
++   #[test]
++   fn a_response_goes_on_though_no_thread_starts_its_hooks() {
++      let held = Arc::new(Verdict::default());
++      assert!(held.expire_later());
++      let status = await_response("POST", "/test/ack", |_| true);
++      let in_flight =
++         watch_response("POST", "https://example.org/api/v9/test/ack", &signed_in()).unwrap();
++      let wait = Duration::from_millis(50);
++      let handed_over = Instant::now();
++      let (response, start) = HookedResponse::within(wait, in_flight, 200, b"[]".to_vec());
++      assert_eq!(status.try_recv(), Ok(200));
++      assert_eq!(response.wait(), (200, b"[]".to_vec()));
++      let took = handed_over.elapsed();
++      assert!(took >= wait && took < REQUEST_HOOK_TIMEOUT / 2, "{took:?}");
++      drop(start);
++   }
++
++   #[test]
++   fn a_late_answer_is_discarded_before_the_first_poll() {
++      let _status = await_response("GET", "/test/late", |_| true);
++      let in_flight =
++         watch_response("GET", "https://example.org/api/v9/test/late", &signed_in()).unwrap();
++      let (mut response, start) =
++         HookedResponse::within(Duration::ZERO, in_flight, 200, Vec::new());
++      start();
++      assert!(response.hooked.try_recv().is_err());
++   }
++
+    #[test]
+    fn a_hook_may_send_a_request_to_another_api_path() {
+       let from = "/channels/1/messages/2/reactions/%F0%9F%91%8D/@me";
+diff --git a/crates/runtime/src/js/intercept.rs b/crates/runtime/src/js/intercept.rs
+index c496144e033f872188603107f1fb472ee7c82da7..33db04ad4647e644d97b66826a99b58de023365c 100644
+--- a/crates/runtime/src/js/intercept.rs
++++ b/crates/runtime/src/js/intercept.rs
+@@ -5,7 +5,6 @@ use std::sync::{
+    Arc,
+    Mutex,
+    PoisonError,
+-   mpsc::Sender,
+ };
+ 
+ use rquickjs::{
+@@ -60,7 +59,7 @@ impl Engine {
+    }
+ 
+    /// Runs matching `phoenix.discord.onResponse` hooks (sync or async) on an
+-   /// incoming Discord API reply, sending the final body through `done`.
++   /// incoming Discord API reply, handing the final body to `done`.
+    pub fn intercept_response(
+       &self,
+       matched: Vec<u64>,
+@@ -68,7 +67,7 @@ impl Engine {
+       path: String,
+       status: i32,
+       body: Vec<u8>,
+-      done: Sender<(i32, Vec<u8>)>,
++      done: discord::Deliver,
+    ) {
+       let pending = Pending {
+          remaining: matched,
+@@ -357,7 +356,7 @@ struct Pending {
+    path:      String,
+    status:    i32,
+    body:      Vec<u8>,
+-   done:      Sender<(i32, Vec<u8>)>,
++   done:      discord::Deliver,
+ }
+ 
+ fn take_pending<T>(shared: &Mutex<Option<T>>) -> Option<T> {
+@@ -440,13 +439,12 @@ fn run_response_chain<'js>(ctx: &Ctx<'js>, mut pending: Pending) {
+       })();
+       if let Err(err) = attach.catch(ctx) {
+          log::error!("[{plugin}] onResponse promise: {err}");
+-         // Dropping the sender causes `run_response_hooks` to deliver the
+-         // original frame.
++         // Dropping its `done` delivers the original frame.
+          drop(take_pending(&shared));
+       }
+       return;
+    }
+-   let _ = pending.done.send((pending.status, pending.body));
++   (pending.done)(pending.status, pending.body);
+ }
+ 
+ pub fn add_discord_hooks<'js>(
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index ccfb12304fb2e25e979ae952b90ac2bb26d171ab..1a27681f179e52c5c00721277e98f2f9f1220927 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -693,32 +693,29 @@ pub fn intercept_response(
+    account: Option<u64>,
+    status: i32,
+    body: Vec<u8>,
+-   done: std::sync::mpsc::Sender<(i32, Vec<u8>)>,
++   done: discord::Deliver,
+ ) {
+    let (wasm, matched) = matched
+       .into_iter()
+       .partition::<Vec<u64>, _>(|id| *id & wasm::OWNED != 0);
+-   let done = if wasm.is_empty() {
++   let done: discord::Deliver = if wasm.is_empty() {
+       done
+    } else {
+-      let (js_done, js_result) = std::sync::mpsc::channel::<(i32, Vec<u8>)>();
+       let (method, path) = (method.clone(), path.clone());
+-      wasm::session::detach(move || {
+-         let Ok((status, body)) = js_result.recv() else {
+-            return;
+-         };
+-         let _ = done.send(wasm::imports::intercept_response(
+-            &wasm, &method, &path, account, status, body,
+-         ));
+-      });
+-      js_done
++      Box::new(move |status, body| {
++         wasm::session::response_job(move || {
++            let (status, body) =
++               wasm::imports::intercept_response(&wasm, &method, &path, account, status, body);
++            done(status, body);
++         });
++      })
+    };
+    if matched.is_empty() {
+-      let _ = done.send((status, body));
++      done(status, body);
+    } else if let Some(engine) = engine() {
+       engine.intercept_response(matched, method, path, status, body, done);
+    } else {
+-      let _ = done.send((status, body));
++      done(status, body);
+    }
+ }
+ 
+diff --git a/crates/runtime/src/wasm/decorations.rs b/crates/runtime/src/wasm/decorations.rs
+index 41d54a4d18499095a71071375da1dbbb6ae350c2..44bf8e7f7d42b4850ba5a69049eeb7651e5cc2d3 100644
+--- a/crates/runtime/src/wasm/decorations.rs
++++ b/crates/runtime/src/wasm/decorations.rs
+@@ -25,6 +25,7 @@ use crate::{
+    Piece,
+    Rendered,
+    WasmDecorator,
++   permissions::Permissions,
+    wasm::{
+       Guest,
+       bindings::{
+@@ -405,7 +406,11 @@ fn render_one_with(
+          Piece {
+             text:  piece.text,
+             color: piece.color,
+-            icons: piece.icons.into_iter().map(Glyph::from).collect(),
++            icons: piece
++               .icons
++               .into_iter()
++               .map(|icon| glyph(icon, &session.shared.permissions))
++               .collect(),
+          }
+       })
+       .collect::<Vec<_>>();
+@@ -430,17 +435,17 @@ fn render_one_with(
+    }))
+ }
+ 
+-impl From<ui::Glyph> for Glyph {
+-   fn from(glyph: ui::Glyph) -> Self {
+-      let (frames, frame_ms) = match glyph.art {
+-         ui::GlyphArt::Svg(svg) => (vec![svg], 100),
+-         ui::GlyphArt::Frames(frames) => (frames.svgs, frames.frame_ms),
+-      };
+-      Self {
+-         frames,
+-         frame_ms,
+-         color: glyph.color,
+-         uri: glyph.uri,
+-      }
++fn glyph(icon: ui::Glyph, permissions: &Permissions) -> Glyph {
++   let (frames, frame_ms) = match icon.art {
++      ui::GlyphArt::Svg(svg) => (vec![svg], 100),
++      ui::GlyphArt::Frames(frames) => (frames.svgs, frames.frame_ms),
++   };
++   Glyph {
++      frames,
++      frame_ms,
++      color: icon.color,
++      uri: icon
++         .uri
++         .filter(|uri| uri.starts_with("sunbird:") || permissions.image(uri)),
+    }
+ }
+diff --git a/crates/runtime/src/wasm/imports.rs b/crates/runtime/src/wasm/imports.rs
+index 96a2b9deb66fa2e3926719386fa7c9787327a67e..86ccffd65f9d23f7a1c08eeaa1f208228f317aef 100644
+--- a/crates/runtime/src/wasm/imports.rs
++++ b/crates/runtime/src/wasm/imports.rs
+@@ -2120,6 +2120,19 @@ fn take_held(held: &mut Vec<HeldRequest>, session: &Weak<Session>, token: u64) -
+    Some(held.remove(index))
+ }
+ 
++fn drain_held(held: &mut Vec<HeldRequest>, session: *const Session) -> Vec<HeldRequest> {
++   held
++      .extract_if(.., |held| std::ptr::eq(held.session.as_ptr(), session))
++      .collect()
++}
++
++pub(crate) fn release_held(session: &Session) {
++   let left = drain_held(&mut lock(&HELD), session);
++   for held in left {
++      held.let_go();
++   }
++}
++
+ /// Drops the held requests nothing waits on anymore, and their bodies with
+ /// them.
+ pub(crate) fn forget_ended() {
+@@ -2825,6 +2838,7 @@ pub fn intercept_response(
+    by_place(&mut watches, |(session, ..)| session, order::answer);
+    let watches = lookers_last(watches, |&(.., writes)| writes);
+    let mut draft = Draft::new(status, body);
++   let began = Instant::now();
+    for (session, tag, writes) in watches {
+       let Some(session) = session.upgrade() else {
+          continue;
+@@ -2875,7 +2889,8 @@ pub fn intercept_response(
+       if !writes {
+          continue;
+       }
+-      let replaced = rx.recv_timeout(crate::discord::TIMEOUT);
++      let replaced =
++         rx.recv_timeout(crate::discord::RESPONSE_HOOK_TIMEOUT.saturating_sub(began.elapsed()));
+       // A handler that timed out may still run, and its edits stop here.
+       lease.end();
+       let Ok(replaced) = replaced else {
+@@ -4789,6 +4804,7 @@ mod tests {
+       Vouched,
+       Writer,
+       button_ids,
++      drain_held,
+       lock,
+       remember,
+       take_held,
+@@ -4894,6 +4910,32 @@ mod tests {
+       let _ = std::fs::remove_file(file);
+    }
+ 
++   #[test]
++   fn a_closing_session_lets_go_of_its_requests_as_earlier_hooks_left_them() {
++      let request = |token, changed| {
++         HeldRequest {
++            session: Weak::new(),
++            token,
++            body: b"edited".to_vec(),
++            changed,
++            verdict: Arc::new(Verdict::default()),
++         }
++      };
++      let mut held = vec![request(1, true), request(2, false)];
++      let verdicts = [0, 1].map(|at: usize| Arc::clone(&held[at].verdict));
++      assert!(
++         drain_held(&mut held, std::ptr::null()).is_empty(),
++         "another session's stay"
++      );
++      for left in drain_held(&mut held, Weak::new().as_ptr()) {
++         left.let_go();
++      }
++      assert!(held.is_empty());
++      let [edited, plain] = verdicts.map(|verdict| Later::held(verdict).ended());
++      assert!(matches!(edited, crate::discord::RequestAction::Replace(body) if body == b"edited"));
++      assert!(matches!(plain, crate::discord::RequestAction::Pass));
++   }
++
+    #[test]
+    fn a_response_writer_never_edits_the_tree_an_observer_reads() {
+       let mut draft = Draft::new(200, br#"{"content":"hi"}"#.to_vec());
+diff --git a/crates/runtime/src/wasm/pages.rs b/crates/runtime/src/wasm/pages.rs
+index d9cc72c9df93ec6d825f112c90098da88b8e736e..d0e37c728647491725d8853b250add71b3cc6ea3 100644
+--- a/crates/runtime/src/wasm/pages.rs
++++ b/crates/runtime/src/wasm/pages.rs
+@@ -86,6 +86,15 @@ impl Made {
+       true
+    }
+ 
++   const fn flip(&mut self, on: bool) -> bool {
++      match self {
++         Self::Component(ui::Component::Toggle(toggle)) => toggle.on = on,
++         Self::Checkbox(checkbox) => checkbox.checked = on,
++         _ => return false,
++      }
++      true
++   }
++
+    /// Whether `value` is still one of this choice control's entries.
+    fn offers(&self, value: &str) -> bool {
+       match self {
+@@ -728,19 +737,12 @@ pub fn event(id: u64, event: PageEvent) {
+    };
+    let mut data = lock(&node);
+    let tag = data.tag;
+-   let mut select = data.made.picks();
++   let select = data.made.picks();
+    let mut pick = None;
+    let mut choice = None;
+    let ui_event = match event {
+       PageEvent::Pressed(_) => UiEvent::Press,
+-      PageEvent::Toggled(_, on) => {
+-         // The user's click shows until the plugin sets the box again.
+-         if let Made::Checkbox(checkbox) = &mut data.made {
+-            checkbox.checked = on;
+-            select = true;
+-         }
+-         UiEvent::Toggled(on)
+-      },
++      PageEvent::Toggled(_, on) => UiEvent::Toggled(on),
+       PageEvent::Typed(_, text) => {
+          if select {
+             if !data.made.offers(&text) {
+@@ -784,8 +786,6 @@ pub fn event(id: u64, event: PageEvent) {
+    // once the page draws again. That redraw runs as the plugin's job, which
+    // holds its store like the plugin's own redraws, so an older drawing can't
+    // land after a newer one.
+-   let feedback =
+-      (select && matches!(ui_event, UiEvent::Input(_) | UiEvent::Toggled(_))).then_some(node);
+    let Some(session) = session.upgrade() else {
+       return;
+    };
+@@ -804,7 +804,12 @@ pub fn event(id: u64, event: PageEvent) {
+          {
+             return Ok(());
+          }
+-         if let Some(node) = feedback {
++         let feedback = match &ui_event {
++            UiEvent::Toggled(on) => lock(&node).made.flip(*on),
++            UiEvent::Input(_) => select,
++            _ => false,
++         };
++         if feedback {
+             redraw(&node);
+          }
+          match exports.ui.as_ref() {
+@@ -823,3 +828,22 @@ fn a_queued_pick_cannot_overwrite_a_newer_color() {
+    assert!(made.pick_color(0x12_3456, 2));
+    assert!(matches!(made, Made::ColorPicker(0x12_3456, 2)));
+ }
++
++#[test]
++fn a_click_on_a_toggle_or_a_checkbox_shows() {
++   let mut toggle = Made::Component(ui::Component::Toggle(ui::Toggle {
++      label: String::new(),
++      on:    false,
++   }));
++   assert!(toggle.flip(true));
++   assert!(matches!(&toggle, Made::Component(ui::Component::Toggle(toggle)) if toggle.on));
++   assert!(toggle.flip(false));
++   assert!(matches!(&toggle, Made::Component(ui::Component::Toggle(toggle)) if !toggle.on));
++
++   let mut checkbox = Made::Checkbox(ui::Checkbox {
++      label:   String::new(),
++      checked: true,
++   });
++   assert!(checkbox.flip(false));
++   assert!(matches!(&checkbox, Made::Checkbox(checkbox) if !checkbox.checked));
++}
+diff --git a/crates/runtime/src/wasm/session.rs b/crates/runtime/src/wasm/session.rs
+index a656d87661ba7529fa6e19f206e58b55f208cfff..f6f2fab7f5d3940f1ee31bc6e3a69534cf6fcad9 100644
+--- a/crates/runtime/src/wasm/session.rs
++++ b/crates/runtime/src/wasm/session.rs
+@@ -23,6 +23,10 @@ use std::{
+       Deref,
+       DerefMut,
+    },
++   panic::{
++      self,
++      AssertUnwindSafe,
++   },
+    pin::pin,
+    sync::{
+       Arc,
+@@ -287,6 +291,7 @@ impl Session {
+       *lock(&self.jobs) = Pending::default();
+       let dead = lock(&self.live).take();
+       drop(dead);
++      crate::wasm::imports::release_held(self);
+    }
+ 
+    /// Queues async work, run by the executor.
+@@ -1016,10 +1021,8 @@ fn settled() -> bool {
+          .keys()
+          .next()
+          .is_none_or(|&(at, _)| at > clock())
+-      && {
+-      let pool = lock(&POOL_STATE.work);
+-      pool.queue.is_empty() && pool.starting == 0 && pool.idle == pool.threads
+-   };
++      && IO.idle()
++      && RESPONSES.idle();
+    quiet && WORK.load(Ordering::Acquire) == before
+ }
+ 
+@@ -1094,7 +1097,7 @@ pub fn elapse(time: Duration, limit: Duration) -> bool {
+    }
+ }
+ 
+-type Work = Box<dyn FnOnce() + Send>;
++pub(crate) type Work = Box<dyn FnOnce() + Send>;
+ 
+ /// A plugin's I/O jobs on the pool and those waiting for one of its
+ /// [`IO_PER_PLUGIN`] slots.
+@@ -1119,7 +1122,7 @@ impl Drop for Slot {
+          next
+       };
+       if let Some(next) = next {
+-         submit(next);
++         submit(&IO, next);
+       }
+    }
+ }
+@@ -1146,7 +1149,7 @@ pub(crate) async fn off_thread<R: Send + 'static>(
+       } else {
+          io.running += 1;
+          drop(io);
+-         submit(job);
++         submit(&IO, job);
+       }
+    }
+    rx.await.ok()
+@@ -1155,12 +1158,19 @@ pub(crate) async fn off_thread<R: Send + 'static>(
+ /// Runs `work` on the pool without waiting for it. `work` is dropped unrun
+ /// when no thread starts.
+ pub(crate) fn detach(work: impl FnOnce() + Send + 'static) {
+-   submit(Box::new(work));
++   submit(&IO, Box::new(work));
++}
++
++pub(crate) fn response_job(work: impl FnOnce() + Send + 'static) {
++   submit(&RESPONSES, Box::new(work));
+ }
+ 
+-/// Threads for host work that blocks: HTTP, Discord's API, SQL, fonts. The
+-/// pool grows while jobs outnumber idle and starting threads.
++// Each plugin already limits its own I/O. Response work shares one such budget.
++static IO: Pool = Pool::new(usize::MAX);
++static RESPONSES: Pool = Pool::new(IO_PER_PLUGIN);
++
+ struct Pool {
++   limit:   usize,
+    work:    Mutex<PoolState>,
+    arrived: Condvar,
+ }
+@@ -1172,42 +1182,52 @@ struct PoolState {
+    threads:  usize,
+ }
+ 
+-static POOL_STATE: Pool = Pool {
+-   work:    Mutex::new(PoolState {
+-      queue:    VecDeque::new(),
+-      idle:     0,
+-      starting: 0,
+-      threads:  0,
+-   }),
+-   arrived: Condvar::new(),
+-};
++impl Pool {
++   const fn new(limit: usize) -> Self {
++      Self {
++         limit,
++         work: Mutex::new(PoolState {
++            queue:    VecDeque::new(),
++            idle:     0,
++            starting: 0,
++            threads:  0,
++         }),
++         arrived: Condvar::new(),
++      }
++   }
+ 
+-/// Queues `job` and starts a thread when every thread is busy. When none
+-/// starts and none runs, the queue is dropped, which cancels its waiters.
+-fn submit(job: Work) {
++   fn idle(&self) -> bool {
++      let state = lock(&self.work);
++      state.queue.is_empty() && state.starting == 0 && state.idle == state.threads
++   }
++}
++
++/// Queues `job` and grows the pool up to its limit. When no thread starts
++/// and none runs, dropping the queue cancels its waiters.
++fn submit(pool: &'static Pool, job: Work) {
+    let spawn = {
+-      let mut state = lock(&POOL_STATE.work);
++      let mut state = lock(&pool.work);
+       state.queue.push_back(job);
+-      let spawn = state.queue.len() > state.idle + state.starting;
++      let spawn = state.threads < pool.limit && state.queue.len() > state.idle + state.starting;
+       if spawn {
+          state.starting += 1;
+          state.threads += 1;
+       }
+       spawn
+    };
+-   POOL_STATE.arrived.notify_one();
++   pool.arrived.notify_one();
+    if !spawn {
+       return;
+    }
+    let Err(err) = thread::Builder::new()
+       .name("sunbird-wasm-io".to_owned())
+-      .spawn(serve_pool)
++      .spawn(move || serve_pool(pool))
+    else {
+       return;
+    };
+    log::error!("wasm: no I/O thread: {err}");
+    let stranded = {
+-      let mut state = lock(&POOL_STATE.work);
++      let mut state = lock(&pool.work);
+       state.starting -= 1;
+       state.threads -= 1;
+       if state.threads == 0 {
+@@ -1219,11 +1239,13 @@ fn submit(job: Work) {
+    drop(stranded);
+ }
+ 
+-fn serve_pool() {
++fn serve_pool(pool: &Pool) {
+    let mut started = false;
+-   while let Some(job) = next_job(&mut started) {
++   while let Some(job) = next_job(pool, &mut started) {
+       WORK.fetch_add(1, Ordering::AcqRel);
+-      job();
++      if panic::catch_unwind(AssertUnwindSafe(job)).is_err() {
++         log::error!("wasm: an I/O job panicked");
++      }
+    }
+ }
+ 
+@@ -1232,13 +1254,13 @@ fn serve_pool() {
+    clippy::significant_drop_tightening,
+    reason = "the guard moves into the condvar wait and back"
+ )]
+-fn next_job(started: &mut bool) -> Option<Work> {
+-   let mut state = lock(&POOL_STATE.work);
++fn next_job(pool: &Pool, started: &mut bool) -> Option<Work> {
++   let mut state = lock(&pool.work);
+    if !std::mem::replace(started, true) {
+       state.starting -= 1;
+    }
+    state.idle += 1;
+-   let (mut state, _) = POOL_STATE
++   let (mut state, _) = pool
+       .arrived
+       .wait_timeout_while(state, IDLE, |state| state.queue.is_empty())
+       .unwrap_or_else(PoisonError::into_inner);
+@@ -1326,4 +1348,29 @@ mod tests {
+       assert!(outcome.is_err());
+       assert_eq!(clock.running.load(Ordering::Acquire), 0);
+    }
++
++   #[test]
++   fn a_busy_response_pool_queues_work_but_leaves_io_free() {
++      use std::sync::mpsc;
++
++      static SINGLE: Pool = Pool::new(1);
++      let (release, wait) = mpsc::channel();
++      let (sent, done) = mpsc::channel();
++      submit(
++         &SINGLE,
++         Box::new(move || {
++            let _ = wait.recv();
++         }),
++      );
++      let second = sent.clone();
++      submit(&SINGLE, Box::new(move || second.send("response").unwrap()));
++      assert_eq!(lock(&SINGLE.work).threads, 1);
++      detach(move || sent.send("io").unwrap());
++      assert_eq!(done.recv_timeout(Duration::from_secs(5)).unwrap(), "io");
++      release.send(()).unwrap();
++      assert_eq!(
++         done.recv_timeout(Duration::from_secs(5)).unwrap(),
++         "response"
++      );
++   }
+ }
+diff --git a/crates/sigs/src/fixed.rs b/crates/sigs/src/fixed.rs
+index 80b4ae270a81e0dd3af648794866bcaa9a660438..b695de0f9050d12b318b6ccbc6c57e93839127a7 100644
+--- a/crates/sigs/src/fixed.rs
++++ b/crates/sigs/src/fixed.rs
+@@ -285,6 +285,7 @@ mod tests {
+       ("message_alerts.rs", &["OUTCOME"]),
+       ("message_rows.rs", &["FIRST_EMBEDS"]),
+       ("mobile_theme.rs", &["SLOT"]),
++      ("modal.rs", &["OVERLAY_PRIORITY"]),
+       ("modal/picker.rs", &["SEARCH_FROM"]),
+       ("node_tips.rs", &["VALUE"]),
+       ("notices.rs", &["NOTE_SHORT"]),
+diff --git a/crates/sigs/src/locate/favorite_media.rs b/crates/sigs/src/locate/favorite_media.rs
+index e8eef002cfc5d5ffb5805ef0eaabdf6b8ffce3a4..9d5e5a514c9720458f86553d645f6686a578670e 100644
+--- a/crates/sigs/src/locate/favorite_media.rs
++++ b/crates/sigs/src/locate/favorite_media.rs
+@@ -1128,11 +1128,13 @@ pub const POSTER_CONTEXT_CAP: usize = 0x400;
+ /// Window, &mut App) -> AnyElement>`, into an unplayed video's play cover.
+ #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+ pub struct PosterStar {
+-   /// Where the runtime adds the star to the node the renderer names
+-   /// `attachment-play-cover`, a call returning that node: the last
+-   /// `child(cover, node)` where the renderer adds the poster image and play
+-   /// overlay to the cover after naming it (a star added before them paints
+-   /// under the image), else the naming call `(node, id, len)` itself.
++   /// Where the runtime adds the star to the node over the unplayed video, a
++   /// call returning that node. Where the renderer names it
++   /// `attachment-play-cover`, that is the last `child(cover, node)` where the
++   /// renderer adds the poster image and play overlay to the cover after
++   /// naming it (a star added before them paints under the image), else the
++   /// naming call `(node, id, len)` itself. Where only the play button has
++   /// that name, it is the call adding the button.
+    pub cover:        usize,
+    /// `() -> node`, a fresh node.
+    pub node_new:     usize,
+@@ -1371,8 +1373,9 @@ fn play_cover(ix: &Index<'_>, abi: Abi, body: &Body, flow: &Flow, shared: usize)
+          let body = Body::at(ix, abi, helper)?;
+          let flow = body.flow(ix);
+          let id = cover_id(ix, abi, &flow, shared).ok()?;
+-         let site = cover(&body, &flow, id).ok()?;
+-         Some((site, site as u64 != body.code[flow.calls[id].index].ip()))
++         let own = cover(&body, &flow, id).ok()?;
++         let site = over_video(&body, &flow, id).unwrap_or(own);
++         Some((site, own as u64 != body.code[flow.calls[id].index].ip()))
+       })
+       .collect::<Vec<_>>();
+    if sites.is_empty() {
+@@ -1432,6 +1435,20 @@ fn cover_id(ix: &Index<'_>, abi: Abi, flow: &Flow, shared: usize) -> Found<usize
+    })
+ }
+ 
++fn over_video(body: &Body, flow: &Flow, id: usize) -> Found<usize> {
++   let own = cover(body, flow, id)?;
++   let button = flow.calls[id].int(0);
++   let adds = flow.calls[id + 1..]
++      .iter()
++      .filter(|c| c.int(1) == button && c.int(0) != button && matches!(c.int(0), Some(Val::Ret(_))))
++      .map(|c| body.code[c.index].ip())
++      .collect::<Vec<_>>();
++   if adds.is_empty() {
++      return Ok(own);
++   }
++   at_usize(only(adds, "nodes holding the play button")?)
++}
++
+ /// The cover's last `child(cover, node)`: of the calls on the cover's handle
+ /// after its id that take another node, those to the callee made more than
+ /// once, the image's and the overlay's, else the last of them. Without such
+diff --git a/crates/sigs/src/locate/modal.rs b/crates/sigs/src/locate/modal.rs
+index 399d0f8160a0383dcb4cb432b46701574fafdec1..59b24925cc177d82a1f46ca6f5831477388e8c4b 100644
+--- a/crates/sigs/src/locate/modal.rs
++++ b/crates/sigs/src/locate/modal.rs
+@@ -66,6 +66,7 @@ pub struct Modal {
+    pub modal_child_div:     usize,
+    pub modal_footer_button: usize,
+    pub div_id:              usize,
++   pub deferred_into_any:   Option<usize>,
+    pub dismiss:             Dismiss,
+    pub layout:              ModalLayout,
+ }
+@@ -166,6 +167,11 @@ pub fn modal(ix: &Index<'_>, div_into_any: usize, div: &DivLayout) -> Found<Moda
+       ));
+    }
+    let div_id = div_id(ix)?;
++   let deferred_into_any = deferred_into_any(&overlay).filter(|&func| {
++      Abi::sret(&[Ptr])
++         .check(ix, "Deferred::into_any", func)
++         .is_ok()
++   });
+    Abi::sret(&[Ptr]).check(ix, "Modal::new", modal_new)?;
+    Abi::sret(&[Ptr]).check(ix, "Modal::into_any", modal_into_any)?;
+    Abi::sret(&[Ptr, Ptr]).check(ix, "Modal::child<Div>", modal_child_div)?;
+@@ -182,6 +188,7 @@ pub fn modal(ix: &Index<'_>, div_into_any: usize, div: &DivLayout) -> Found<Moda
+       modal_child_div,
+       modal_footer_button,
+       div_id,
++      deferred_into_any,
+       dismiss: dismiss(ix, div)?,
+       layout: ModalLayout {
+          size,
+@@ -452,6 +459,29 @@ fn overlay_draw<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
+    ix.loaders(text..text + 1).one("overlay draw")
+ }
+ 
++fn deferred_into_any(overlay: &Func<'_>) -> Option<usize> {
++   const TOPMOST: u64 = 0x5000_0000;
++   let steps = overlay.flat_steps();
++   let mut calls = steps
++      .iter()
++      .enumerate()
++      .filter(|(_, step)| matches!(step.op, Op::Imm { value: TOPMOST, .. }))
++      .filter_map(|(at, _)| {
++         steps[at..].iter().find_map(|step| {
++            match step.op {
++               Op::Call(callee) => Some(callee),
++               _ => None,
++            }
++         })
++      })
++      .collect::<Vec<_>>();
++   calls.dedup();
++   match calls[..] {
++      [callee] => Some(callee),
++      _ => None,
++   }
++}
++
+ /// `Modal::new` shares `mana-modal` with the large `Modal::render`. ELF
+ /// builds keep a copy per codegen unit, so the most called one wins.
+ fn modal_new(ix: &Index<'_>) -> Found<usize> {
+diff --git a/crates/sigscan/src/main.rs b/crates/sigscan/src/main.rs
+index 16f02c7c9841c36d870ed1169e4004e5fc2333b4..0f70983a5022de647678ad04788a082a498f704f 100644
+--- a/crates/sigscan/src/main.rs
++++ b/crates/sigscan/src/main.rs
+@@ -1386,7 +1386,7 @@ impl Tools<'_> {
+ fn modal_line(found: &locate::modal::Modal) -> String {
+    format!(
+       "overlay {:#x} ({} args, scope {:x?}, sites {:x?}), push {:x?}, new {:#x}, into_any {:#x}, child {:#x}, \
+-       footer {:#x}, div_id {:#x}, {:x?}, {:x?}",
++       footer {:#x}, div_id {:#x}, deferred {:x?}, {:x?}, {:x?}",
+       found.overlay_render,
+       found.overlay_args,
+       found.overlay_scope,
+@@ -1397,6 +1397,7 @@ fn modal_line(found: &locate::modal::Modal) -> String {
+       found.modal_child_div,
+       found.modal_footer_button,
+       found.div_id,
++      found.deferred_into_any,
+       found.dismiss,
+       found.layout,
+    )
+diff --git a/crates/ui-desktop/src/windows.rs b/crates/ui-desktop/src/windows.rs
+index 34205598e76e516b8550ca1d87fb36052a6477b6..266546987044a030ca5134a7b4a13bda34b37f69 100644
+--- a/crates/ui-desktop/src/windows.rs
++++ b/crates/ui-desktop/src/windows.rs
+@@ -826,44 +826,48 @@ unsafe extern "system" fn tray_wnd_proc(
+ }
+ 
+ fn copy(text: &str) -> Result<(), Error> {
++   const RETRIES: u32 = 5;
+    let units = wide(text);
+    let bytes = units.len() * size_of::<u16>();
+ 
+-   // SAFETY: Win32 clipboard APIs with checked return values; memory is freed
+-   // on any error before SetClipboardData takes ownership.
++   // SAFETY: `mem` holds the NUL-terminated UTF-16 text and stays ours until
++   // SetClipboardData succeeds. No clipboard data is read.
+    unsafe {
+-      if OpenClipboard(ptr::null_mut()) == 0 {
+-         return Err(os_err("OpenClipboard"));
+-      }
+-      if EmptyClipboard() == 0 {
+-         let err = os_err("EmptyClipboard");
+-         CloseClipboard();
+-         return Err(err);
+-      }
+       let mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+       if mem.is_null() {
+-         let err = os_err("GlobalAlloc");
+-         CloseClipboard();
+-         return Err(err);
++         return Err(os_err("GlobalAlloc"));
+       }
+       let locked = GlobalLock(mem);
+       if locked.is_null() {
+          let err = os_err("GlobalLock");
+          GlobalFree(mem);
+-         CloseClipboard();
+          return Err(err);
+       }
+       ptr::copy_nonoverlapping(units.as_ptr(), locked.cast::<u16>(), units.len());
+       GlobalUnlock(mem);
+-      if SetClipboardData(CF_UNICODETEXT, mem).is_null() {
+-         let err = os_err("SetClipboardData");
++      let mut retries = RETRIES;
++      while OpenClipboard(ptr::null_mut()) == 0 {
++         if retries == 0 {
++            let err = os_err("OpenClipboard");
++            GlobalFree(mem);
++            return Err(err);
++         }
++         retries -= 1;
++         thread::sleep(std::time::Duration::from_millis(10));
++      }
++      let result = if EmptyClipboard() == 0 {
++         Err(os_err("EmptyClipboard"))
++      } else if SetClipboardData(CF_UNICODETEXT, mem).is_null() {
++         Err(os_err("SetClipboardData"))
++      } else {
++         Ok(())
++      };
++      if result.is_err() {
+          GlobalFree(mem);
+-         CloseClipboard();
+-         return Err(err);
+       }
+       CloseClipboard();
++      result
+    }
+-   Ok(())
+ }
+ 
+ /// Opens `target` from a thread of its own. `ShellExecuteW` pumps window
+diff --git a/plugins/font-changer/src/lib.rs b/plugins/font-changer/src/lib.rs
+index 26b4e8713033cb89c3489e0a75480a48e2711562..fc7f472b4e3f6b5ed9fdfbb1f4574f436a0f9aea 100644
+--- a/plugins/font-changer/src/lib.rs
++++ b/plugins/font-changer/src/lib.rs
+@@ -76,7 +76,13 @@ fn picked(slot: &str) -> String {
+ }
+ 
+ fn show_fonts() {
+-   let look = set_fonts(&picked("main"), &picked("mono"));
++   let installed = fonts().unwrap_or_default();
++   let shown = |slot: &str| {
++      Some(picked(slot))
++         .filter(|family| installed.is_empty() || installed.contains(family))
++         .unwrap_or_default()
++   };
++   let look = set_fonts(&shown("main"), &shown("mono"));
+    SHOWN.set(None);
+    match look {
+       Ok(look) => SHOWN.set(Some(look)),
+diff --git a/plugins/send-timestamps/src/lib.rs b/plugins/send-timestamps/src/lib.rs
+index 555ca098b3953405581e03f0d67e37ad159b768e..9d7e449e8b0db9396f1d4ba5922457698ccabc1a 100644
+--- a/plugins/send-timestamps/src/lib.rs
++++ b/plugins/send-timestamps/src/lib.rs
+@@ -150,25 +150,52 @@ fn next(minutes: u64) -> Option<u64> {
+    }
+ }
+ 
+-/// `text` with every `` `13:37` `` span as a Discord timestamp.
++fn ticks(text: &str) -> usize {
++   text.bytes().take(3).take_while(|&b| b == b'`').count()
++}
++
++/// A fence takes priority over unfinished inline code. Consume exactly three
++/// backticks so a fourth can open the next inline span.
++fn closing(text: &str, count: usize) -> Option<usize> {
++   if count == 3 {
++      return text.find("```");
++   }
++   let mut at = 0;
++   loop {
++      at += text[at..].find('`')?;
++      match ticks(&text[at..]) {
++         3 => return None,
++         run if run == count => return Some(at),
++         run => at += run,
++      }
++   }
++}
++
++/// Only a time between single backticks becomes a timestamp.
+ fn stamp(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut changed = false;
+    while let Some(open) = rest.find('`') {
+-      let after = &rest[open + 1..];
+-      let Some(close) = after.find('`') else {
+-         break;
++      let count = ticks(&rest[open..]);
++      let (before, after) = rest.split_at(open + count);
++      let Some(close) = closing(after, count) else {
++         out.push_str(before);
++         rest = after;
++         continue;
+       };
+-      if let Some(at) = minutes(&after[..close]).and_then(next) {
++      let end = close + count;
++      if count == 1
++         && let Some(at) = minutes(&after[..close]).and_then(next)
++      {
+          out.push_str(&rest[..open]);
+          out.push_str(&tag(at / 1000, 't'));
+-         rest = &after[close + 1..];
+          changed = true;
+       } else {
+-         out.push_str(&rest[..=open + close]);
+-         rest = &after[close..];
++         out.push_str(before);
++         out.push_str(&after[..end]);
+       }
++      rest = &after[end..];
+    }
+    out.push_str(rest);
+    changed.then_some(out)
+diff --git a/plugins/server-list-indicators/src/lib.rs b/plugins/server-list-indicators/src/lib.rs
+index 6379763f24d1e29c904583badcc90b500503730a..31f6aefcfdb19e35df15e1bc8a47b27425df6030 100644
+--- a/plugins/server-list-indicators/src/lib.rs
++++ b/plugins/server-list-indicators/src/lib.rs
+@@ -69,7 +69,7 @@ struct Options {
+ 
+ thread_local! {
+    static NODE: RefCell<Option<(Node, Mounted)>> = const { RefCell::new(None) };
+-   static HOOK: RefCell<Option<Subscription>> = const { RefCell::new(None) };
++   static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
+ }
+ 
+ fn label(text: String, look: Look) -> Component {
+@@ -157,7 +157,12 @@ impl Plugin for ServerListIndicators {
+          guild:   None,
+          author:  None,
+       };
+-      HOOK.set(subscribe(Hook::Presence.into(), Gateway::PresenceUpdate.name(), all).ok());
++      HOOKS.set(
++         [Gateway::PresenceUpdate, Gateway::ReadySupplemental]
++            .iter()
++            .filter_map(|event| subscribe(Hook::Presence.into(), event.name(), all).ok())
++            .collect(),
++      );
+       let node = Node::create(
+          Hook::Button.into(),
+          &label("Counts".to_owned(), Options::load().look),

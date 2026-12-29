@@ -1,0 +1,318 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 00:00:00 +0100
+Subject: [PATCH 180/180] Find the page builders on Canary 2.0.102276
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/gpui.rs    | 61 +++++++++++++++-----
+ crates/sigs/src/locate/gpui.rs        | 81 ++++++++++++++++++++++++---
+ crates/sigs/src/locate/gpui_layout.rs | 11 +++-
+ 3 files changed, 128 insertions(+), 25 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index 142f50a22a3531c42a32196e013605f9e0f3680e..2606f9b77d3cb9ee995390a16834576f36f973ad 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -513,6 +513,7 @@ type DivMutFn = unsafe extern "C" fn(*mut RawDiv, *mut RawDiv) -> *mut RawDiv;
+ type DivStyleMutFn = unsafe extern "C" fn(*mut RawDiv) -> *mut u8;
+ type DivChildDivFn = unsafe extern "C" fn(*mut RawDiv, *mut RawDiv, *mut RawDiv) -> *mut RawDiv;
+ type DivChildBtnFn = unsafe extern "C" fn(*mut RawDiv, *mut RawDiv, *mut RawButton) -> *mut RawDiv;
++type DivPushBtnFn = unsafe extern "C" fn(*mut c_void, *mut RawButton);
+ type DivIntoAnyFn = unsafe extern "C" fn(*mut RawAnyElement, *mut RawDiv) -> *mut RawAnyElement;
+ type DivPushAnyFn = unsafe extern "C" fn(*mut c_void, *mut RawAnyElement);
+ type StrIntoAnyFn =
+@@ -534,6 +535,12 @@ pub type AllocOrOomFn = unsafe extern "C" fn(usize, usize) -> *mut u8;
+ #[cfg(x86_desktop)]
+ type StyleDefaultFn = unsafe extern "C" fn(*mut u8) -> *mut u8;
+ 
++#[derive(Clone, Copy)]
++enum ChildButton {
++   Call(DivChildBtnFn),
++   Push(DivPushBtnFn),
++}
++
+ struct GpuiSymbols {
+    caller_loc:       *const c_void,
+    div_new:          DivNewFn,
+@@ -541,7 +548,7 @@ struct GpuiSymbols {
+    div_flex_col:     DivMutFn,
+    div_style_mut:    DivStyleMutFn,
+    div_child_div:    DivChildDivFn,
+-   div_child_button: DivChildBtnFn,
++   div_child_button: ChildButton,
+    div_into_any:     DivIntoAnyFn,
+    /// Raw Discord address of `Div::into_any_element` (before `sret_caller`
+    /// wrapping on arm64), for sibling locators like `crate::modal`.
+@@ -1004,7 +1011,7 @@ pub fn locate(ix: &crate::located::LazyIndex<'_>) -> bool {
+          div_flex: sret_wrap(gpui.div_flex)?,
+          div_flex_col: sret_wrap(gpui.div_flex_col)?,
+          div_child_div: sret_wrap(gpui.div_child_div)?,
+-         div_child_button: sret_wrap(gpui.div_child_button)?,
++         div_child_button: some_wrap(gpui.div_child_button)?,
+          div_into_any: sret_wrap(gpui.div_into_any)?,
+          str_into_any: gpui.str_into_any.map(sret_wrap).transpose()?,
+          text_block: some_wrap(gpui.text_block)?,
+@@ -1057,6 +1064,7 @@ pub fn locate(ix: &crate::located::LazyIndex<'_>) -> bool {
+          button_new,
+          action_row,
+          alloc_or_oom,
++         div_push_button,
+          ..
+       },
+       found_layout,
+@@ -1079,7 +1087,14 @@ pub fn locate(ix: &crate::located::LazyIndex<'_>) -> bool {
+          div_flex_col:     std::mem::transmute::<usize, DivMutFn>(div_flex_col),
+          div_style_mut:    std::mem::transmute::<usize, DivStyleMutFn>(div_style_mut),
+          div_child_div:    std::mem::transmute::<usize, DivChildDivFn>(div_child_div),
+-         div_child_button: std::mem::transmute::<usize, DivChildBtnFn>(div_child_button),
++         div_child_button: match div_push_button {
++            Some(push) => ChildButton::Push(std::mem::transmute::<usize, DivPushBtnFn>(push)),
++            None => {
++               ChildButton::Call(std::mem::transmute::<usize, DivChildBtnFn>(
++                  div_child_button,
++               ))
++            },
++         },
+          div_into_any:     std::mem::transmute::<usize, DivIntoAnyFn>(div_into_any),
+          div_into_any_raw,
+          div_push_any:     div_push_any
+@@ -1513,18 +1528,15 @@ impl Builder {
+ 
+    fn push_button(
+       &self,
+-      mut parent: RawDiv,
++      parent: RawDiv,
+       id: &str,
+       label: &str,
+       variant: BtnVariant,
+       size: BtnSize,
+       action: Action,
+    ) -> RawDiv {
+-      let mut btn = self.build_button(id, label, variant, size, action);
+-      let mut out = RawDiv::zeroed();
+-      // SAFETY: appends native Mana `Button` directly into `parent`.
+-      unsafe { (self.sym.div_child_button)(&raw mut out, &raw mut parent, &raw mut btn) };
+-      out
++      let btn = self.build_button(id, label, variant, size, action);
++      child_button(self.sym, parent, btn)
+    }
+ 
+    fn text_block(&self, title: &str, subtitle: &str) -> RawDiv {
+@@ -2439,14 +2451,35 @@ fn new_button(
+    btn
+ }
+ 
+-pub fn push_raw_button(mut parent: RawDiv, mut btn: RawButton) -> RawDiv {
++fn child_button(sym: &GpuiSymbols, mut parent: RawDiv, mut btn: RawButton) -> RawDiv {
++   match sym.div_child_button {
++      ChildButton::Call(child) => {
++         let mut out = RawDiv::zeroed();
++         // SAFETY: appends native Mana `Button` directly into `parent`.
++         unsafe { child(&raw mut out, &raw mut parent, &raw mut btn) };
++         out
++      },
++      ChildButton::Push(push) => {
++         // SAFETY: `children` is the `Div`'s own list, decoded from
++         // `div_child_div` and inside the `Div`. Discord's `push` moves the
++         // `Button` out of `btn`, as its own dialog hands it one.
++         unsafe {
++            let children = parent
++               .as_mut_ptr()
++               .add(sym.layout.div.children)
++               .cast::<c_void>();
++            push(children, &raw mut btn);
++         }
++         parent
++      },
++   }
++}
++
++pub fn push_raw_button(parent: RawDiv, btn: RawButton) -> RawDiv {
+    let Some(sym) = SYMBOLS.get() else {
+       return parent;
+    };
+-   let mut out = RawDiv::zeroed();
+-   // SAFETY: appends native Mana `Button` directly into `parent`.
+-   unsafe { (sym.div_child_button)(&raw mut out, &raw mut parent, &raw mut btn) };
+-   out
++   child_button(sym, parent, btn)
+ }
+ 
+ /// `div` laid out as a flex row.
+diff --git a/crates/sigs/src/locate/gpui.rs b/crates/sigs/src/locate/gpui.rs
+index f0bc747e66af90ddd63f2cf4f7a9876102800a3b..1b7817ddfb0e592d504da23ddc780f754f1a3bce 100644
+--- a/crates/sigs/src/locate/gpui.rs
++++ b/crates/sigs/src/locate/gpui.rs
+@@ -69,6 +69,8 @@ pub struct Gpui {
+    pub alloc_or_oom:     usize,
+    /// A `Button::on_click`, which the layouts are read from.
+    pub button_on_click:  usize,
++   #[serde(default)]
++   pub div_push_button:  Option<usize>,
+ }
+ 
+ #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+@@ -417,6 +419,7 @@ fn row_builders(ix: &Index<'_>) -> Found<Gpui> {
+       action_row,
+       alloc_or_oom,
+       button_on_click,
++      div_push_button: None,
+    })
+ }
+ 
+@@ -551,17 +554,33 @@ fn page_builders(ix: &Index<'_>) -> Found<Gpui> {
+       .calls_at()
+       .into_iter()
+       .filter(|&(site, _)| site > anchor)
+-      .map(|(_, callee)| callee)
+-      .take_while(|&callee| callee != div_into_any)
+-      .collect::<Vec<usize>>();
+-   let [button_new, ref setters @ .., div_child_button] = after[..] else {
++      .take_while(|&(_, callee)| callee != div_into_any)
++      .collect::<Vec<(usize, usize)>>();
++   let [
++      (_, button_new),
++      ref setters @ ..,
++      (push_site, push),
++      (last_site, last),
++   ] = after[..]
++   else {
+       return Err("the captcha dialog adds no button".to_owned());
+    };
+    let (button_on_click, button_size) = setters
+       .iter()
+-      .find_map(|&callee| Some((callee, super::gpui_layout::handler_store(ix, callee)?.1)))
++      .find_map(|&(_, callee)| Some((callee, super::gpui_layout::handler_store(ix, callee)?.1)))
+       .ok_or("the captcha dialog's button takes no click")?;
+-   let pushes = first_call(ix, div_child_button).ok_or("Div::child<Button> makes no calls")?;
++   let (div_child_button, pushes) = if let Some(pushes) = first_call(ix, last) {
++      (last, pushes)
++   } else {
++      pushes_in_place(
++         ix,
++         &captcha,
++         [push_site, last_site],
++         div_child_div,
++         button_size,
++      )?;
++      (0, push)
++   };
+    let steps = ix.func(pushes)?.flat_steps();
+    let regs = regs_of(ix, &steps);
+    if !crate::locate::copies(ix, &steps, &regs)
+@@ -569,7 +588,7 @@ fn page_builders(ix: &Index<'_>) -> Found<Gpui> {
+       .any(|copy| copy.len == button_size)
+    {
+       return Err(format!(
+-         "{div_child_button:#x} takes no Button of {button_size:#x} bytes"
++         "{pushes:#x} takes no Button of {button_size:#x} bytes"
+       ));
+    }
+    Ok(Gpui {
+@@ -589,9 +608,50 @@ fn page_builders(ix: &Index<'_>) -> Found<Gpui> {
+       action_row: 0,
+       alloc_or_oom: alloc_or_oom(ix, button_on_click)?,
+       button_on_click,
++      div_push_button: (div_child_button == 0).then_some(pushes),
+    })
+ }
+ 
++fn pushes_in_place(
++   ix: &Index<'_>,
++   page: &Func<'_>,
++   [push, moved]: [usize; 2],
++   div_child_div: usize,
++   button_size: usize,
++) -> Found<()> {
++   let (children, div_size) = super::gpui_layout::div_children(ix, div_child_div)?;
++   let (Some(first), Some(second)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
++      return Err("no argument registers".to_owned());
++   };
++   let steps = page.steps();
++   let regs = regs_of(ix, &steps);
++   let copies = crate::locate::copies(ix, &steps, &regs);
++   let div = copies
++      .iter()
++      .find(|copy| steps[copy.step].at == moved && copy.len == div_size)
++      .and_then(|copy| {
++         match copy.src {
++            Val::Stack(slot) => Some(slot),
++            _ => None,
++         }
++      })
++      .ok_or("Div::child<Button> makes no calls")?;
++   let at = steps
++      .iter()
++      .position(|step| step.at == push)
++      .ok_or("the captcha dialog's push is gone")?;
++   let button = regs[at][usize::from(second)];
++   if regs[at][usize::from(first)] != Val::Stack(div + children.cast_signed())
++      || !matches!(button, Val::Stack(_))
++      || !copies
++         .iter()
++         .any(|copy| copy.step < at && copy.dest == button && copy.len == button_size)
++   {
++      return Err("the captcha dialog pushes no Button into its Div".to_owned());
++   }
++   Ok(())
++}
++
+ fn finish(ix: &Index<'_>, found: &Gpui) -> Found<Gpui> {
+    let Gpui {
+       div_new,
+@@ -606,6 +666,7 @@ fn finish(ix: &Index<'_>, found: &Gpui) -> Found<Gpui> {
+       button_new,
+       action_row,
+       alloc_or_oom,
++      div_push_button,
+       ..
+    } = *found;
+    let child = ix.func(div_child_div)?;
+@@ -669,7 +730,11 @@ fn finish(ix: &Index<'_>, found: &Gpui) -> Found<Gpui> {
+    Abi::sret(&[Ptr]).check(ix, "Div::flex_col", div_flex_col)?;
+    Abi::plain(&[Ptr]).check(ix, "Div::style_mut", div_style_mut)?;
+    Abi::sret(&[Ptr, Ptr]).check(ix, "Div::child<Div>", div_child_div)?;
+-   Abi::sret(&[Ptr, Ptr]).check(ix, "Div::child<Button>", div_child_button)?;
++   if let Some(push) = div_push_button {
++      Abi::plain(&[Ptr, Ptr]).check(ix, "Vec<Button>::push", push)?;
++   } else {
++      Abi::sret(&[Ptr, Ptr]).check(ix, "Div::child<Button>", div_child_button)?;
++   }
+    Abi::sret(&[Ptr]).check(ix, "Div::into_any", div_into_any)?;
+    if text_block != 0 {
+       Abi::sret(&[Ptr, Ptr]).check(ix, "text block", text_block)?;
+diff --git a/crates/sigs/src/locate/gpui_layout.rs b/crates/sigs/src/locate/gpui_layout.rs
+index 564bf3f3e6cf5cd8cae83a62a5ef290f0cb672e7..408abea1ab6fdfdec8431b06e16286a553eda00d 100644
+--- a/crates/sigs/src/locate/gpui_layout.rs
++++ b/crates/sigs/src/locate/gpui_layout.rs
+@@ -975,9 +975,9 @@ fn style_from_fields(fields: &HashMap<String, usize>, bytes: usize) -> Found<Sty
+ /// on x86, a copy field by field through the return slot on arm64.
+ /// `Div::new` boxes `Interactivity` (`alloc(size, 8)`) and stores the box in
+ /// the `Div`.
+-fn div_layout(ix: &Index<'_>, gpui: &Gpui) -> Found<DivLayout> {
++pub(super) fn div_children(ix: &Index<'_>, div_child_div: usize) -> Found<(usize, usize)> {
+    let first = ix.isa.arg(0).ok_or("ISA has no arg0 register")?;
+-   let child = ix.func(gpui.div_child_div)?.flat_steps();
++   let child = ix.func(div_child_div)?.flat_steps();
+    let regs = regs_of(ix, &child);
+    let children = child
+       .iter()
+@@ -991,11 +991,16 @@ fn div_layout(ix: &Index<'_>, gpui: &Gpui) -> Found<DivLayout> {
+             .then(|| usize::try_from(offset).ok())?
+       })
+       .ok_or("Div children SmallVec offset not found")?;
+-   let copied = slot_stores(ix, gpui.div_child_div, 0)
++   let copied = slot_stores(ix, div_child_div, 0)
+       .into_iter()
+       .map(|(at, len)| at + len)
+       .max();
+    let div_size = fits("Div", copied.ok_or("Div size not found")?, layout::DIV_CAP)?;
++   Ok((children, div_size))
++}
++
++fn div_layout(ix: &Index<'_>, gpui: &Gpui) -> Found<DivLayout> {
++   let (children, div_size) = div_children(ix, gpui.div_child_div)?;
+ 
+    let new = ix.func(gpui.div_new)?.flat_steps();
+    let regs = regs_of(ix, &new);

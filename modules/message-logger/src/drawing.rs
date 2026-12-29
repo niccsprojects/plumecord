@@ -6,7 +6,6 @@ use crate::sunbird::plugin::ui::{Piece, Rendered};
 use crate::{looks, times, versions};
 
 pub const RED: u32 = 0xFFF2_3F43;
-const MUTED_RED: u32 = 0xB3F2_3F43;
 
 const BODY_FIELDS: [&str; 8] = [
     "content",
@@ -94,7 +93,7 @@ pub fn render_history(id: u64, entry: &Entry) -> Option<Rendered> {
     (!text.is_empty()).then(|| Rendered {
         pieces: vec![Piece {
             text,
-            color: entry.deleted_at.is_some().then_some(RED),
+            color: None,
             icons: Vec::new(),
         }],
         tint: None,
@@ -125,7 +124,7 @@ pub fn render_deleted(id: u64, entry: &Entry) -> Option<Rendered> {
     let pieces = if entry.message.as_deref().is_some_and(body_lost) {
         vec![Piece {
             text: NOT_KEPT.to_owned(),
-            color: Some(MUTED_RED),
+            color: None,
             icons: Vec::new(),
         }]
     } else {
@@ -139,7 +138,7 @@ pub fn render_deleted_at(at: u64) -> Rendered {
     Rendered {
         pieces: vec![Piece {
             text: format!("deleted {}", clock(at)),
-            color: Some(MUTED_RED),
+            color: None,
             icons: Vec::new(),
         }],
         tint: None,

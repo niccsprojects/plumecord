@@ -1,0 +1,928 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 00:00:00 +0100
+Subject: [PATCH 175/180] Find our pages and features in Discord's settings
+ search
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/gpui.rs            |  19 ++
+ crates/runtime-desktop/src/gpui/themes.rs     |   1 +
+ .../src/gpui/themes/leaving.rs                |   7 +-
+ crates/runtime-desktop/src/settings.rs        | 119 +++++--
+ crates/runtime-desktop/src/settings/search.rs | 322 ++++++++++++++++++
+ crates/sigs/src/locate.rs                     |  14 +
+ crates/sigs/src/locate/settings.rs            | 258 ++++++++++++++
+ crates/sigs/src/located.rs                    |  11 +
+ 8 files changed, 718 insertions(+), 33 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/settings/search.rs
+
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index bbbe8871b55d46ad2fa66fbfe7cec22a860ed10c..041a6d315e099c7da1391976e5542a85d668a6f9 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -617,6 +617,25 @@ pub fn selected_tab() -> Tab {
+       .tab
+ }
+ 
++pub fn shown() -> (Tab, Option<String>) {
++   let ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
++   let toggle = match &ui.open {
++      Some(Open::Toggle { toggle, .. }) => Some(toggle.clone()),
++      _ => None,
++   };
++   (ui.tab, toggle)
++}
++
++pub fn open_feature(module: &str, toggle: &str) {
++   plugin_page::opened();
++   turn_to(|ui| {
++      ui.open = Some(Open::Toggle {
++         module: module.to_owned(),
++         toggle: toggle.to_owned(),
++      });
++   });
++}
++
+ pub fn select_features_on() {
+    select_tab(Tab::Modules);
+    modules::show_on();
+diff --git a/crates/runtime-desktop/src/gpui/themes.rs b/crates/runtime-desktop/src/gpui/themes.rs
+index 61fef36324b9c597c9e7498fb05d7147f5bc6f2e..ed1c40e37ea476c56c142808af99ebf214cff6de 100644
+--- a/crates/runtime-desktop/src/gpui/themes.rs
++++ b/crates/runtime-desktop/src/gpui/themes.rs
+@@ -30,6 +30,7 @@ pub(crate) use leaving::pressed;
+ pub(super) use leaving::save_bar;
+ pub(crate) use leaving::{
+    Way,
++   go,
+    hold,
+    unsaved,
+ };
+diff --git a/crates/runtime-desktop/src/gpui/themes/leaving.rs b/crates/runtime-desktop/src/gpui/themes/leaving.rs
+index bba56339bdc645c617bf787e1b74e619579caac9..b88046a5471e8716a38dc11d08bf7a05d9502da2 100644
+--- a/crates/runtime-desktop/src/gpui/themes/leaving.rs
++++ b/crates/runtime-desktop/src/gpui/themes/leaving.rs
+@@ -70,6 +70,10 @@ pub(crate) enum Way {
+    List,
+    Tab(Tab),
+    Page(u8),
++   Feature {
++      module: &'static str,
++      toggle: &'static str,
++   },
+    Escape,
+    Away,
+    Closed,
+@@ -201,10 +205,11 @@ pub(crate) fn pressed(press: &OnPress) {
+    }
+ }
+ 
+-pub(super) fn go(way: Way) {
++pub(crate) fn go(way: Way) {
+    match way {
+       Way::Tab(tab) => settings::go_to(tab),
+       Way::Page(page) => settings::go_to_page(page),
++      Way::Feature { module, toggle } => settings::go_to_feature(module, toggle),
+       Way::List | Way::Escape | Way::Away | Way::Closed => {},
+    }
+ }
+diff --git a/crates/runtime-desktop/src/settings.rs b/crates/runtime-desktop/src/settings.rs
+index ac48dba3ff368bb5f46688375b4dcbb2edce8907..3aef2f4a0ecd3e021f9e05d8e42dd401cab57d54 100644
+--- a/crates/runtime-desktop/src/settings.rs
++++ b/crates/runtime-desktop/src/settings.rs
+@@ -68,6 +68,9 @@ use crate::gpui::{
+    VecPusher,
+ };
+ 
++#[cfg(windows)]
++mod search;
++
+ static HOST_PAGE: AtomicU8 = AtomicU8::new(0);
+ 
+ fn host_page() -> u8 {
+@@ -601,7 +604,15 @@ fn install_entry(
+       "desktop settings: sidebar push {:x?}, page changes @ {changed:#x}",
+       rows.push
+    );
+-   if !hook_unselect(image, ix, &rows) {
++   let unselects = hook_unselect(image, ix, &rows);
++   #[cfg(windows)]
++   if unselects
++      && let Some(rows) = ROWS.get()
++      && rows.group.as_ref().is_some_and(|group| group.inline.is_some())
++   {
++      search::install(image, ix, (size, align));
++   }
++   if !unselects {
+       log::warn!("desktop settings: the active page stays selected beside Plumecord");
+    } else if !hook_title(image, ix, page_offset) {
+       log::warn!("desktop settings: the active page's title stays beside Plumecord");
+@@ -985,6 +996,8 @@ unsafe fn draw_sidebar(
+          // SAFETY: the Settings sidebar receives the live Window on GPUI's UI thread.
+          unsafe { crate::redraw::capture(crate::redraw::Target::Settings, window) };
+          AFTER_EXPERIENCE.set(false);
++         #[cfg(windows)]
++         search::begin();
+          NEXT_CATEGORY.set(ptr::null_mut());
+          sidebar_drawn();
+          go_on(host_state, cx);
+@@ -1128,6 +1141,16 @@ unsafe extern "C" fn heading_detour(out: *mut u8, heading: *const Heading) -> *m
+       && let Some(rows) = ROWS.get()
+       && let Some(group) = &rows.group
+    {
++      #[cfg(windows)]
++      if search::searches() {
++         if let Some((push, list)) = group.inline
++            && search::goes_before(heading as usize, group.after)
++         {
++            let list = out.wrapping_offset(list).cast::<c_void>();
++            let _ = std::panic::catch_unwind(|| search::push_before(push, list, rows, group));
++         }
++         return result;
++      }
+       if heading as usize == group.after {
+          AFTER_EXPERIENCE.set(true);
+       } else if AFTER_EXPERIENCE.replace(false) {
+@@ -1179,47 +1202,70 @@ unsafe extern "C" fn push_detour(list: *mut c_void, entry: *mut u8) {
+ /// styling.
+ fn push_sunbird(push: VecPusher, list: *mut c_void, rows: &Rows) {
+    if let Some(group) = &rows.group {
+-      let mut entry = Scratch::<MAX_ENTRY>::zeroed();
+-      let heading = Heading {
+-         kind:     group.kind,
+-         key:      SECTION_KEY.as_ptr().cast(),
+-         key_len:  SECTION_KEY.count_bytes(),
+-         text:     SECTION_TEXT.as_ptr().cast(),
+-         text_len: SECTION_TEXT.count_bytes(),
+-         hash:     0x5355_4E42_4752_4F55,
+-      };
+-      // SAFETY: the native constructor fills an entry-sized slot from static
+-      // label data.
+-      unsafe {
+-         (group.heading)(entry.as_mut_ptr(), &raw const heading);
+-         push.push(list, entry.as_mut_ptr());
+-      }
++      let shown = OPEN.load(Ordering::Acquire).then(gpui::selected_tab);
++      push_heading(push, list, group);
+       for ((tab, icon), click) in Tab::ALL.into_iter().zip(group.icons).zip(&group.clicks) {
+-         push_page(push, list, rows, tab, icon, click);
++         push_page(push, list, rows, (tab, icon, click), shown == Some(tab));
+       }
+-      // The decoded separator variant has only its tag.
+-      let mut separator = Scratch::<MAX_ENTRY>::zeroed();
+-      separator.put(0, group.separator);
+-      // SAFETY: push moves the entry.
+-      unsafe { push.push(list, separator.as_mut_ptr()) };
++      push_separator(push, list, group);
+    } else {
+-      push_page(push, list, rows, Tab::Modules, rows.icon, &rows.click);
++      let open = OPEN.load(Ordering::Acquire);
++      push_page(
++         push,
++         list,
++         rows,
++         (Tab::Modules, rows.icon, &rows.click),
++         open,
++      );
++   }
++}
++
++fn push_heading(push: VecPusher, list: *mut c_void, group: &Group) {
++   let mut entry = Scratch::<MAX_ENTRY>::zeroed();
++   let heading = Heading {
++      kind:     group.kind,
++      key:      SECTION_KEY.as_ptr().cast(),
++      key_len:  SECTION_KEY.count_bytes(),
++      text:     SECTION_TEXT.as_ptr().cast(),
++      text_len: SECTION_TEXT.count_bytes(),
++      hash:     0x5355_4E42_4752_4F55,
++   };
++   // SAFETY: the native constructor fills an entry-sized slot from static
++   // label data.
++   unsafe {
++      (group.heading)(entry.as_mut_ptr(), &raw const heading);
++      push.push(list, entry.as_mut_ptr());
+    }
+ }
+ 
++fn push_separator(push: VecPusher, list: *mut c_void, group: &Group) {
++   // The decoded separator variant has only its tag.
++   let mut separator = Scratch::<MAX_ENTRY>::zeroed();
++   separator.put(0, group.separator);
++   // SAFETY: push moves the entry.
++   unsafe { push.push(list, separator.as_mut_ptr()) };
++}
++
+ fn push_page(
+    push: VecPusher,
+    list: *mut c_void,
+    rows: &Rows,
+-   tab: Tab,
+-   icon: u16,
+-   click: &RcFnVtbl,
++   (tab, icon, click): (Tab, u16, &RcFnVtbl),
++   open: bool,
++) {
++   push_row(push, list, rows, (tab.id(), tab.title(), icon, click), open);
++}
++
++fn push_row(
++   push: VecPusher,
++   list: *mut c_void,
++   rows: &Rows,
++   (id, title, icon, click): (&'static str, &'static str, u16, &RcFnVtbl),
++   open: bool,
+ ) {
+-   let id = tab.id();
+    let mut entry = Scratch::<MAX_ENTRY>::zeroed();
+    let closure = Scratch::<MAX_CLOSURE>::zeroed();
+-   let label = SharedString::from_static(tab.title());
+-   let open = OPEN.load(Ordering::Acquire) && (rows.group.is_none() || gpui::selected_tab() == tab);
++   let label = SharedString::from_static(title);
+    // SAFETY: the constructor fills the entry (at most `MAX_ENTRY` bytes) and
+    // moves in the static label and the closure's `size` zero bytes, boxed with
+    // Log Out's layout. Sunbird's vtable keeps that layout and drops nothing,
+@@ -1246,12 +1292,15 @@ unsafe extern "C" fn page_clicked<const PAGE: usize>(
+    _window: *mut c_void,
+    _app: *mut c_void,
+ ) {
+-   let tab = Tab::ALL[PAGE];
+-   if tab != Tab::Themes && on_page(Tab::Themes) && gpui::themes::hold(gpui::themes::Way::Tab(tab))
++   pick(gpui::themes::Way::Tab(Tab::ALL[PAGE]));
++}
++
++fn pick(way: gpui::themes::Way) {
++   if way != gpui::themes::Way::Tab(Tab::Themes) && on_page(Tab::Themes) && gpui::themes::hold(way)
+    {
+       return;
+    }
+-   go_to(tab);
++   gpui::themes::go(way);
+    // The Settings redraw target is the page body's view, and the header
+    // showing the tab's title is Discord's own.
+    crate::modal::force_redraw();
+@@ -1360,6 +1409,12 @@ pub fn go_to(tab: Tab) {
+    open();
+ }
+ 
++pub fn go_to_feature(module: &str, toggle: &str) {
++   gpui::select_tab(Tab::Modules);
++   gpui::open_feature(module, toggle);
++   open();
++}
++
+ pub fn go_to_page(page: u8) {
+    GOING.store(u16::from(page), Ordering::Release);
+    refresh();
+diff --git a/crates/runtime-desktop/src/settings/search.rs b/crates/runtime-desktop/src/settings/search.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..0e328d1969271115a6d2ddf8f5486b7082a0fb27
+--- /dev/null
++++ b/crates/runtime-desktop/src/settings/search.rs
+@@ -0,0 +1,322 @@
++use std::{
++   cell::{
++      Cell,
++      RefCell,
++   },
++   ffi::c_void,
++   sync::OnceLock,
++};
++
++use phoenix_hook::image::Image;
++use plumecord_settings_ui::search::{
++   Named,
++   Names,
++   starts_word,
++};
++
++use super::{
++   Group,
++   Rows,
++   Tab,
++   found,
++   gpui,
++   pick,
++   push_heading,
++   push_page,
++   push_row,
++   push_separator,
++};
++use crate::gpui::{
++   RcFnVtbl,
++   SharedString,
++   VecPusher,
++   themes::Way,
++};
++
++const MOST: usize = 8;
++const LEAST_LETTERS: usize = 2;
++const WHAT: &str = "desktop settings: search hook failed";
++
++type AsksFn = unsafe extern "C" fn(*mut u8, *const u8, *mut c_void) -> *mut u8;
++type HasFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> bool;
++
++struct Search {
++   text:   usize,
++   typed:  usize,
++   none:   usize,
++   list:   isize,
++   clicks: [RcFnVtbl; MOST],
++}
++
++static SEARCH: OnceLock<Search> = OnceLock::new();
++static ORIG_ASKS: OnceLock<AsksFn> = OnceLock::new();
++static ORIG_ENDS: OnceLock<HasFn> = OnceLock::new();
++static NAMES: OnceLock<Names<'static>> = OnceLock::new();
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Hit {
++   Page(Tab),
++   Feature(Named<'static>),
++}
++
++thread_local! {
++   static SEARCHES: Cell<bool> = const { Cell::new(false) };
++   static PLACED: Cell<bool> = const { Cell::new(false) };
++   static HITS: RefCell<Vec<Hit>> = const { RefCell::new(Vec::new()) };
++}
++
++pub(super) fn install(
++   image: &Image<'static>,
++   ix: &crate::located::LazyIndex<'_>,
++   (size, align): (usize, usize),
++) {
++   let Some(places) = found(crate::located::SETTINGS_SEARCH.get(ix)) else {
++      return;
++   };
++   let _ = SEARCH.set(Search {
++      text:   places.text,
++      typed:  places.typed,
++      none:   places.none,
++      list:   places.list,
++      clicks: [
++         clicked::<0> as *const c_void,
++         clicked::<1> as *const c_void,
++         clicked::<2> as *const c_void,
++         clicked::<3> as *const c_void,
++         clicked::<4> as *const c_void,
++         clicked::<5> as *const c_void,
++         clicked::<6> as *const c_void,
++         clicked::<7> as *const c_void,
++      ]
++      .map(|callback| RcFnVtbl::sized(callback, size, align)),
++   });
++   // SAFETY: runs from `prepare` before Discord's threads; the call asks the
++   // search results for one id, `fn(results, id, len) -> bool`.
++   let Some(ends) = (unsafe {
++      crate::hook_call::<HasFn>(image, places.ends, ends_detour as *const () as usize, WHAT)
++   }) else {
++      return;
++   };
++   let _ = ORIG_ENDS.set(ends);
++   // SAFETY: as above; the call fills the results, `fn(results, state, cx)`.
++   let Some(asks) = (unsafe {
++      crate::hook_call::<AsksFn>(image, places.asks, asks_detour as *const () as usize, WHAT)
++   }) else {
++      return;
++   };
++   let _ = ORIG_ASKS.set(asks);
++   log::info!(
++      "desktop settings: Discord's search finds Plumecord, calls @ {:#x} and {:#x}",
++      places.asks,
++      places.ends
++   );
++}
++
++pub(super) fn begin() {
++   SEARCHES.set(false);
++}
++
++pub(super) fn searches() -> bool {
++   SEARCHES.get()
++}
++
++unsafe extern "C" fn asks_detour(results: *mut u8, state: *const u8, cx: *mut c_void) -> *mut u8 {
++   phoenix_runtime::guard_around!(
++      "settings::search_asks",
++      ORIG_ASKS
++         .get()
++         .map_or(results, |orig| unsafe { orig(results, state, cx) }),
++      |kept| {
++         let Some(orig) = ORIG_ASKS.get().copied() else {
++            return results;
++         };
++         // SAFETY: forwards the arguments to the original search.
++         let out = unsafe { kept.keep(orig(results, state, cx)) };
++         if let Some(search) = SEARCH.get()
++            && !results.is_null()
++            && !state.is_null()
++         {
++            // SAFETY: the search has just filled the results in the sidebar's
++            // frame, both flags are bytes of them, and `state` is the live
++            // settings state whose text the search read at this offset.
++            unsafe {
++               if *results.add(search.typed) == 1
++                  && let Some(hits) = typed(state.add(search.text)).map(|text| look_up(&text))
++               {
++                  if !hits.is_empty() {
++                     *results.add(search.none) = 0;
++                  }
++                  HITS.set(hits);
++                  PLACED.set(false);
++                  SEARCHES.set(true);
++               }
++            }
++         }
++         out
++      }
++   )
++}
++
++unsafe fn typed(at: *const u8) -> Option<String> {
++   // SAFETY: the caller's live `SharedString`, copied before anything else
++   // runs.
++   unsafe {
++      let (text, len) = SharedString::text_at(at)?;
++      String::from_utf8(std::slice::from_raw_parts(text, len).to_vec()).ok()
++   }
++}
++
++fn look_up(typed: &str) -> Vec<Hit> {
++   let typed = typed.trim().to_lowercase();
++   let query = typed
++      .strip_suffix(" settings")
++      .map_or(typed.as_str(), str::trim_end);
++   if query.chars().filter(|sign| sign.is_alphanumeric()).count() < LEAST_LETTERS {
++      return Vec::new();
++   }
++   let mut pages = Tab::ALL
++      .into_iter()
++      .filter(|tab| starts_word(query, &format!("{} {}", tab.title(), words(*tab))))
++      .collect::<Vec<_>>();
++   pages.sort_by_key(|tab| !starts_word(query, tab.title()));
++   let left = MOST - pages.len();
++   let mut hits = pages.iter().copied().map(Hit::Page).collect::<Vec<_>>();
++   if let Some(index) = crate::managed::module_index() {
++      hits.extend(
++         NAMES
++            .get_or_init(|| Names::of(index))
++            .find(query, MOST)
++            .into_iter()
++            .filter(|named| !pages.iter().any(|tab| tab.title() == named.title))
++            .take(left)
++            .map(Hit::Feature),
++      );
++   }
++   hits
++}
++
++const fn words(tab: Tab) -> &'static str {
++   match tab {
++      Tab::Modules => "plumecord vencord equicord modules mods plugins",
++      Tab::Plugins => "plumecord extensions install",
++      Tab::Themes => "plumecord wallpaper background colors colours fonts css appearance",
++      Tab::General => {
++         "plumecord startup tray logs report safe mode configs import export backup uninstall \
++          remove"
++      },
++      Tab::Updates => "plumecord version changelog",
++   }
++}
++
++pub(super) fn goes_before(category: usize, after: usize) -> bool {
++   category > after && !PLACED.replace(true)
++}
++
++pub(super) fn push_before(push: VecPusher, list: *mut c_void, rows: &Rows, group: &Group) {
++   if push_hits(push, list, rows, group) {
++      push_separator(push, list, group);
++   }
++}
++
++fn push_hits(push: VecPusher, list: *mut c_void, rows: &Rows, group: &Group) -> bool {
++   let hits = HITS.with_borrow(Clone::clone);
++   let Some(search) = SEARCH.get().filter(|_| !hits.is_empty()) else {
++      return false;
++   };
++   let shown = super::OPEN.load(super::Ordering::Acquire).then(gpui::shown);
++   let open = shown.and_then(|(tab, toggle)| {
++      hits
++         .iter()
++         .position(
++            |hit| matches!(hit, Hit::Feature(named) if toggle.as_deref() == Some(named.toggle)),
++         )
++         .or_else(|| hits.iter().position(|hit| *hit == Hit::Page(tab)))
++   });
++   push_heading(push, list, group);
++   for (at, (hit, click)) in hits.iter().zip(&search.clicks).enumerate() {
++      let open = open == Some(at);
++      match hit {
++         Hit::Page(tab) => {
++            push_page(push, list, rows, (*tab, icon(group, *tab), click), open);
++         },
++         Hit::Feature(named) => {
++            let icon = icon(group, Tab::Modules);
++            push_row(
++               push,
++               list,
++               rows,
++               (named.toggle, named.title, icon, click),
++               open,
++            );
++         },
++      }
++   }
++   true
++}
++
++fn icon(group: &Group, tab: Tab) -> u16 {
++   Tab::ALL
++      .into_iter()
++      .zip(group.icons)
++      .find_map(|(of, icon)| (of == tab).then_some(icon))
++      .unwrap_or(group.icons[0])
++}
++
++unsafe extern "C" fn ends_detour(results: *mut u8, id: *const u8, len: usize) -> bool {
++   phoenix_runtime::guard_around!(
++      "settings::search_ends",
++      ORIG_ENDS
++         .get()
++         .is_some_and(|orig| unsafe { orig(results, id, len) }),
++      |kept| {
++         let Some(orig) = ORIG_ENDS.get().copied() else {
++            return false;
++         };
++         // SAFETY: forwards the arguments to the original lookup.
++         let logs_out = unsafe { kept.keep(orig(results, id, len)) };
++         if let Some(search) = SEARCH.get()
++            && let Some(rows) = super::ROWS.get()
++            && let Some(group) = &rows.group
++            && let Some((push, _)) = group.inline
++            && !results.is_null()
++            && searches()
++            && !PLACED.replace(true)
++            && !HITS.with_borrow(Vec::is_empty)
++         {
++            let list = results.wrapping_offset(search.list).cast::<c_void>();
++            // SAFETY: the sidebar's own list, a fixed way from the results in
++            // the frame of the render that makes this call.
++            let first = unsafe { (*list.cast::<crate::discord::RawVec>()).len == 0 };
++            if !first {
++               push_separator(push, list, group);
++            }
++            push_hits(push, list, rows, group);
++            if first && logs_out {
++               push_separator(push, list, group);
++            }
++         }
++         logs_out
++      }
++   )
++}
++
++unsafe extern "C" fn clicked<const ROW: usize>(
++   _self: *const u64,
++   _event: *const c_void,
++   _window: *mut c_void,
++   _app: *mut c_void,
++) {
++   let _ = std::panic::catch_unwind(|| {
++      let hit = HITS.with_borrow(|hits| hits.get(ROW).copied());
++      match hit {
++         Some(Hit::Page(tab)) => pick(Way::Tab(tab)),
++         Some(Hit::Feature(named)) => {
++            pick(Way::Feature {
++               module: named.module,
++               toggle: named.toggle,
++            });
++         },
++         None => {},
++      }
++   });
++}
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 9fcc323b94b206018a075c915c430fb7bdd8baae..85b786592886c7ee00033a24f2b814b395ac7992 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -2285,6 +2285,20 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "settings sidebar search",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         let section = settings::settings_section(ix)?;
++         let rows = settings::settings_sidebar_rows(ix, section.page_offset)?;
++         let heading = settings::settings_sidebar_group(ix, &rows)?.heading;
++         settings::settings_sidebar_search(ix, &rows, heading).map(|search| format!("{search:x?}"))
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "settings title",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/settings.rs b/crates/sigs/src/locate/settings.rs
+index 27d48f297a080b29cc5dcdab52e9c3468729ab64..15c3d62b954d2bd1244ff2dac3373a9a303024f0 100644
+--- a/crates/sigs/src/locate/settings.rs
++++ b/crates/sigs/src/locate/settings.rs
+@@ -489,6 +489,264 @@ pub fn settings_sidebar_group(ix: &Index<'_>, rows: &SidebarRows) -> Found<Sideb
+    })
+ }
+ 
++#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
++pub struct SidebarSearch {
++   pub asks:  usize,
++   pub ends:  usize,
++   pub text:  usize,
++   pub typed: usize,
++   pub none:  usize,
++   pub list:  isize,
++}
++
++const SEARCH: Abi = Abi::sret(&[Arg::Ptr, Arg::Ptr]);
++const SEARCH_HAS: Abi = Abi::plain(&[Arg::Ptr, Arg::Ptr, Arg::Scalar]);
++
++pub fn settings_sidebar_search(
++   ix: &Index<'_>,
++   rows: &SidebarRows,
++   heading: usize,
++) -> Found<SidebarSearch> {
++   const LOG_OUT: &[u8] = b"logout_sidebar_item";
++   const NOTHING: &[u8] = b"USER_SETTINGS_NO_SEARCH_RESULTS_TITLE";
++   const SETUP: usize = 8;
++   const FLAG: usize = 16;
++   const NEXT: usize = 4;
++   const GUARDED: usize = 32;
++   const FIELDS: std::ops::Range<isize> = 1..0x100;
++
++   if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++      return Err("windows only".into());
++   }
++   let VecPush::Inline { grow, .. } = rows.push else {
++      return Err("the sidebar pushes through a function".into());
++   };
++   let (Some(first), Some(third)) = (ix.isa.arg(0), ix.isa.arg(2)) else {
++      return Err("no argument registers".into());
++   };
++   let sidebar = ix.func(rows.sidebar)?;
++   let steps = sidebar.flat_steps();
++   let (_, vec) = inline_list(ix, &sidebar, heading, &inline_sites(ix, &sidebar, grow))?;
++
++   let mut calls = Vec::new();
++   let mut flags = Vec::new();
++   flow::walk(ix.isa, &steps, |index, step, regs| {
++      let slot = |base: Reg, offset: isize| {
++         match regs[usize::from(base)] {
++            Val::Stack(at) => Some(at + offset),
++            _ => None,
++         }
++      };
++      match step.op {
++         Op::Call(target) => {
++            calls.push((
++               index,
++               target,
++               regs[usize::from(first)],
++               regs[usize::from(third)],
++            ));
++         },
++         Op::CmpMem {
++            base,
++            offset,
++            size: 1,
++            value: 0,
++         } => flags.extend(slot(base, offset).map(|slot| (index, slot))),
++         _ => {},
++      }
++   });
++
++   let asked = steps
++      .iter()
++      .enumerate()
++      .filter(|(_, step)| {
++         matches!(step.op, Op::Addr { target, .. }
++            if ix.image.read(target, LOG_OUT.len()) == Some(LOG_OUT))
++      })
++      .map(|(index, _)| index)
++      .collect::<Vec<_>>();
++   let asked = one("sidebar Log Out lookup", &asked)?;
++   let &(end, has, results, length) = calls
++      .iter()
++      .find(|(index, ..)| (asked..asked + SETUP).contains(index))
++      .ok_or("the sidebar never looks up Log Out")?;
++   let Val::Stack(results) = results else {
++      return Err("the sidebar's search results are not in its frame".into());
++   };
++   if length != Val::Imm(LOG_OUT.len() as u64) {
++      return Err("the Log Out lookup takes no length".into());
++   }
++   let field = |slot: isize| {
++      FIELDS
++         .contains(&(slot - results))
++         .then(|| usize::try_from(slot - results).ok())
++         .flatten()
++   };
++   let typed = flags
++      .iter()
++      .rev()
++      .find(|(index, _)| (asked.saturating_sub(FLAG)..asked).contains(index))
++      .and_then(|&(_, slot)| field(slot))
++      .ok_or("no flag for a typed text")?;
++   let gate = (end + 1..steps.len())
++      .take(NEXT)
++      .find(|&index| matches!(steps[index].op, Op::Branch(_)))
++      .ok_or("the Log Out lookup gates nothing")?;
++   let Op::Branch(skipped) = steps[gate].op else {
++      return Err("the Log Out lookup gates nothing".into());
++   };
++   let skipped = steps
++      .iter()
++      .position(|step| step.at == skipped)
++      .ok_or("the Log Out lookup skips out of the sidebar")?;
++   let uses = list_uses(ix, &steps, vec);
++   for (way, from) in [("shown", gate + 1), ("hidden", skipped)] {
++      if !reads_list_again(&steps, &uses, from) {
++         return Err(format!(
++            "the sidebar keeps its list's address, room or length with Log Out {way}"
++         ));
++      }
++   }
++
++   let nothing = ix.literal(NOTHING);
++   let shows_nothing = |from: usize| {
++      calls.iter().any(|&(index, target, ..)| {
++         (from..from + GUARDED).contains(&index) && nothing.iter().any(|func| func.start == target)
++      })
++   };
++   let searches = calls
++      .iter()
++      .filter(|(index, _, slot, _)| *index < asked && *slot == Val::Stack(results))
++      .filter_map(|&(call, target, ..)| {
++         let &(flag, slot) = flags
++            .iter()
++            .find(|(index, _)| (call + 1..=call + NEXT).contains(index))?;
++         shows_nothing(flag).then_some((call, target, field(slot)?))
++      })
++      .collect::<Vec<_>>();
++   let (ask, search, none) = one("settings search", &searches)?;
++   if none == typed {
++      return Err("the settings search has one flag for two things".into());
++   }
++   SEARCH.check(ix, "settings search", search)?;
++   SEARCH_HAS.check(ix, "settings search lookup", has)?;
++   Ok(SidebarSearch {
++      asks: steps[ask].at,
++      ends: steps[end].at,
++      text: searched_text(ix, search)?,
++      typed,
++      none,
++      list: vec - results,
++   })
++}
++
++#[derive(Clone, Copy, Default)]
++struct ListUse {
++   reads:  u8,
++   writes: bool,
++}
++
++fn list_uses(ix: &Index<'_>, steps: &[Step], vec: isize) -> Vec<ListUse> {
++   use iced_x86::{
++      Decoder,
++      DecoderOptions,
++      InstructionInfoFactory,
++      OpAccess,
++      Register,
++   };
++
++   let mut factory = InstructionInfoFactory::new();
++   let mut uses = vec![ListUse::default(); steps.len()];
++   flow::walk(ix.isa, steps, |index, step, regs| {
++      let Some(code) = ix.image.read(step.at, usize::from(step.len)) else {
++         return;
++      };
++      let insn = Decoder::with_ip(64, code, step.at as u64, DecoderOptions::NONE).decode();
++      for memory in factory.info(&insn).used_memory() {
++         if !memory.base().is_gpr64() || memory.index() != Register::None {
++            continue;
++         }
++         let Val::Stack(base) = regs[memory.base().number()] else {
++            continue;
++         };
++         let from = base.wrapping_add_unsigned(memory.displacement() as usize);
++         let to = from.wrapping_add_unsigned(memory.memory_size().size());
++         let (reads, writes) = match memory.access() {
++            OpAccess::Read => (true, false),
++            OpAccess::ReadWrite | OpAccess::ReadCondWrite => (true, true),
++            OpAccess::Write | OpAccess::CondWrite => (false, true),
++            _ => (false, false),
++         };
++         for (field, slot) in [vec, vec + 8, vec + 16].into_iter().enumerate() {
++            if reads && from <= slot && slot + 8 <= to {
++               uses[index].reads |= 1 << field;
++            }
++            uses[index].writes |= writes && from < slot + 8 && slot < to;
++         }
++      }
++   });
++   uses
++}
++
++fn reads_list_again(steps: &[Step], uses: &[ListUse], from: usize) -> bool {
++   const ALL: u8 = 0b111;
++
++   let mut seen = std::collections::HashSet::new();
++   let mut ways = vec![(from, 0)];
++   while let Some((index, read)) = ways.pop() {
++      if !seen.insert((index, read)) {
++         continue;
++      }
++      let (Some(step), Some(used)) = (steps.get(index), uses.get(index)) else {
++         return false;
++      };
++      let read = read | used.reads;
++      if read == ALL {
++         continue;
++      }
++      if used.writes || step.op == Op::Ret || flow::jumps_away(step) {
++         return false;
++      }
++      if let Op::Branch(target) | Op::Jump(target) = step.op {
++         let Some(target) = steps.iter().position(|step| step.at == target) else {
++            return false;
++         };
++         ways.push((target, read));
++      }
++      if !matches!(step.op, Op::Jump(_)) {
++         ways.push((index + 1, read));
++      }
++   }
++   true
++}
++
++fn searched_text(ix: &Index<'_>, search: usize) -> Found<usize> {
++   const HEAD: usize = 48;
++   const TAG: u64 = 0x19;
++
++   let state = ix.isa.slot_arg(0).ok_or("no state register")?;
++   let mut texts = Vec::new();
++   flow::follow(
++      ix.isa,
++      &ix.func(search)?.head(HEAD),
++      state,
++      |step, holds| {
++         if let Op::CmpMem {
++            base,
++            offset,
++            size: 1,
++            value: TAG,
++         } = step.op
++            && holds(base)
++            && offset > 0
++         {
++            texts.extend(usize::try_from(offset));
++         }
++      },
++   );
++   one("settings search text", &texts)
++}
++
+ /// `(entry, list)`, the frame slots of the entry every category constructor
+ /// call fills and of the `Vec` the inlined push right after appends it to,
+ /// reading `len` only once the constructor returns. The runtime appends at
+diff --git a/crates/sigs/src/located.rs b/crates/sigs/src/located.rs
+index 068684112c8c087974a11623436c81ee2dcfdd55..00ada7fc90408501e2f4bcd63fa6369abfa14b7c 100644
+--- a/crates/sigs/src/located.rs
++++ b/crates/sigs/src/located.rs
+@@ -987,6 +987,15 @@ pub static SETTINGS_GROUP: Locator<locate::settings::SidebarGroup> =
+    Locator::new("locate::settings_sidebar_group", |ix| {
+       locate::settings::settings_sidebar_group(ix, &SETTINGS_ROWS.get(ix)?)
+    });
++#[cfg(windows)]
++pub static SETTINGS_SEARCH: Locator<locate::settings::SidebarSearch> =
++   Locator::new("locate::settings_sidebar_search", |ix| {
++      locate::settings::settings_sidebar_search(
++         ix,
++         &SETTINGS_ROWS.get(ix)?,
++         SETTINGS_GROUP.get(ix)?.heading,
++      )
++   });
+ pub static SETTINGS_TITLE: Locator<locate::settings::SettingsTitle> =
+    Locator::new("locate::settings_title", |ix| {
+       locate::settings::settings_title(ix, SETTINGS_SECTION.get(ix)?.page_offset)
+@@ -1577,6 +1586,8 @@ static ALL: &[&dyn Prefetch] = &[
+    &RESTART_SCRIPT,
+    &EXPAND_ROLES,
+    &SETTINGS_GROUP,
++   #[cfg(windows)]
++   &SETTINGS_SEARCH,
+    &SETTINGS_TITLE,
+    #[cfg(windows)]
+    &APP_TAG,

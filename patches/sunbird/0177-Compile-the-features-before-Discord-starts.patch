@@ -1,0 +1,181 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 00:00:00 +0100
+Subject: [PATCH 177/180] Compile the features before Discord starts
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/loader/src/lib.rs          | 20 ++++++++++++++++++++
+ crates/runtime-desktop/src/lib.rs | 11 +++++++++++
+ crates/runtime/src/lib.rs         | 24 ++++++++++++++++++++++--
+ crates/runtime/src/wasm/mod.rs    | 22 ++++++++++++++++++++--
+ 4 files changed, 73 insertions(+), 4 deletions(-)
+
+diff --git a/crates/loader/src/lib.rs b/crates/loader/src/lib.rs
+index 1c078e1559b39fb9349407d9b3897048c1dd9055..934c5fdd5cd3194d7aad637aecc20ed736c55389 100644
+--- a/crates/loader/src/lib.rs
++++ b/crates/loader/src/lib.rs
+@@ -118,6 +118,9 @@ extern "C" fn init() {
+    }
+ }
+ 
++#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
++const WARMS_WITHIN: std::time::Duration = std::time::Duration::from_secs(6);
++
+ /// Hooks Discord before its own code runs, since Desktop Phoenix reads its
+ /// HTTP vtables in its first frames, then starts phoenix on a thread.
+ #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+@@ -132,6 +135,14 @@ fn desktop() {
+    #[cfg(target_os = "linux")]
+    linux::name_timezone();
+    let started = std::time::Instant::now();
++   let warming = (!phoenix_runtime_desktop::starts_safe(&home()))
++      .then(|| {
++         std::thread::Builder::new()
++            .name("sunbird-warm".to_owned())
++            .spawn(|| phoenix_runtime_desktop::warm(&home()))
++            .ok()
++      })
++      .flatten();
+    let locators = match panic::catch_unwind(AssertUnwindSafe(|| {
+       phoenix_runtime_desktop::prepare(&home())
+    })) {
+@@ -154,9 +165,18 @@ fn desktop() {
+    }
+    let hooked = started.elapsed();
+    log::info!("hooked Discord in {hooked:?}");
++   let compiling = || warming.as_ref().is_some_and(|thread| !thread.is_finished());
++   while compiling() && started.elapsed() < hooked + WARMS_WITHIN {
++      std::thread::sleep(std::time::Duration::from_millis(2));
++   }
++   let waited = started.elapsed().saturating_sub(hooked);
++   if waited > std::time::Duration::from_millis(50) {
++      log::info!("held Discord for {waited:?} until its modules were compiled");
++   }
+    let _ = std::thread::Builder::new()
+       .name("sunbird-init".to_owned())
+       .spawn(move || {
++         let _ = warming.map(std::thread::JoinHandle::join);
+          let started = std::time::Instant::now();
+          let plugins = run();
+          record(hooked, started.elapsed(), locators, plugins);
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 8b4845edca596e6c3665159df32a9158b00ee821..63882d4d1dbec213263892d75e5acba760642a39 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -1083,6 +1083,17 @@ pub fn starts_safe(home: &Path) -> bool {
+    safe_mode::is_next(home)
+ }
+ 
++pub fn warm(home: &Path) {
++   let mark = home.join("compiling");
++   if mark.exists() {
++      log::info!("the last start ended while modules were compiled, they wait for Discord once");
++   } else if std::fs::write(&mark, "").is_ok() {
++      phoenix_runtime::set_platform(&Desktop);
++      phoenix_runtime::warm(home, managed::bundled());
++   }
++   let _ = std::fs::remove_file(&mark);
++}
++
+ /// Starts phoenix inside Desktop Phoenix, on what [`prepare`] hooked.
+ pub fn start(home: PathBuf, mut bundled: Vec<Plugin>) -> Result<Started, Error> {
+    match GATE.get() {
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index 1a27681f179e52c5c00721277e98f2f9f1220927..b5394910a1ec69f565f91b7bddeabe70e6309ff0 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -271,6 +271,8 @@ pub struct State {
+    js:        Mutex<js::Engine>,
+ }
+ 
++const CHOICES: &str = "plugins.json";
++
+ static STATE: OnceLock<State> = OnceLock::new();
+ static BUNDLED: OnceLock<BTreeSet<String>> = OnceLock::new();
+ static PLATFORM: OnceLock<&'static dyn Platform> = OnceLock::new();
+@@ -1734,6 +1736,24 @@ pub fn start(
+    start_hooked(platform, image, registry, home, bundled)
+ }
+ 
++pub fn warm(home: &Path, bundled: Vec<Plugin>) {
++   note_bundled(&bundled);
++   let components = bundled
++      .into_iter()
++      .filter_map(|Plugin { name, code }| {
++         match code {
++            Code::Wasm(bytes) => Some((name, bytes)),
++            Code::Js(_) => None,
++         }
++      })
++      .collect();
++   wasm::warm(home, &home.join(CHOICES), components);
++}
++
++fn note_bundled(bundled: &[Plugin]) {
++   let _ = BUNDLED.set(bundled.iter().map(|plugin| plugin.name.clone()).collect());
++}
++
+ /// [`start`] for a target whose registry [`hook`] already swapped.
+ pub fn start_hooked(
+    platform: &'static dyn Platform,
+@@ -1751,7 +1771,7 @@ pub fn start_hooked(
+    STATE.set(state).map_err(|_| Error::AlreadyStarted)?;
+    let state = STATE.get().expect("STATE was set above");
+ 
+-   let _ = BUNDLED.set(bundled.iter().map(|plugin| plugin.name.clone()).collect());
++   note_bundled(&bundled);
+    let first_run = !state.choices_path().exists();
+    for dir in ["", "storage", "storage/added", "vouches"] {
+       atomic_file::sweep(&state.home.join(dir));
+@@ -1866,7 +1886,7 @@ impl State {
+    }
+ 
+    pub fn choices_path(&self) -> PathBuf {
+-      self.home.join("plugins.json")
++      self.home.join(CHOICES)
+    }
+ 
+    pub fn consents_path(&self) -> PathBuf {
+diff --git a/crates/runtime/src/wasm/mod.rs b/crates/runtime/src/wasm/mod.rs
+index e2a8084aa0119faa1d336abba6ac3fde6e3933fe..80ea28a512a4ec1b30935a84d3cd84a6bccec38a 100644
+--- a/crates/runtime/src/wasm/mod.rs
++++ b/crates/runtime/src/wasm/mod.rs
+@@ -643,6 +643,24 @@ pub fn start(home: &Path) -> Result<&'static Host, WasmError> {
+    }))
+ }
+ 
++pub fn warm(home: &Path, choices: &Path, bundled: Vec<(String, Vec<u8>)>) {
++   let host = match start(home) {
++      Ok(host) => host,
++      Err(err) => {
++         log::warn!("wasm: nothing compiled ahead: {err}");
++         return;
++      },
++   };
++   let Ok(saved) = SavedChoices::read(choices) else {
++      return;
++   };
++   let found = bundled
++      .into_iter()
++      .map(|(name, bytes)| (name, Ok((host.store_bundled(&bytes), bytes))))
++      .collect();
++   host.compile_missing(&found, &saved);
++}
++
+ fn hash(value: &impl std::hash::Hash) -> u64 {
+    use std::hash::{
+       BuildHasher,
+@@ -728,10 +746,10 @@ impl Host {
+          .collect::<Vec<_>>();
+       plugins.sort_by_key(|(.., bytes)| std::cmp::Reverse(bytes.len()));
+       let threads = thread::available_parallelism()
+-         .map_or(1, std::num::NonZero::get)
++         .map_or(1, |cores| cores.get().saturating_sub(1).max(1))
+          .min(COMPILERS)
+          .min(plugins.len());
+-      if threads < 2 {
++      if threads == 0 {
+          return;
+       }
+       // Without a cache the load loop would compile every plugin again.
