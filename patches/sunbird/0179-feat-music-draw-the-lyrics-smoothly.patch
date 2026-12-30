@@ -1,0 +1,4631 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 00:00:00 +0100
+Subject: [PATCH 179/195] feat(music): draw the lyrics smoothly
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ Cargo.lock                                    |   1 +
+ crates/runtime-desktop/Cargo.toml             |   8 +-
+ crates/runtime-desktop/src/elements/mod.rs    |  24 +-
+ crates/runtime-desktop/src/elements/own.rs    | 100 ++-
+ crates/runtime-desktop/src/frames.rs          | 102 ++-
+ crates/runtime-desktop/src/music/card.rs      |   8 +-
+ crates/runtime-desktop/src/music/cost.rs      |   3 +-
+ crates/runtime-desktop/src/music/host.rs      |  26 +-
+ crates/runtime-desktop/src/music/lyrics.rs    |  46 +-
+ .../runtime-desktop/src/music/lyrics/film.rs  | 502 +++++++++++
+ .../runtime-desktop/src/music/lyrics/guard.rs |   3 +-
+ .../runtime-desktop/src/music/lyrics/pace.rs  |  15 +-
+ .../runtime-desktop/src/music/lyrics/pulse.rs |  52 +-
+ .../src/music/lyrics/stage/mod.rs             | 488 +++++++++++
+ .../src/music/lyrics/{ => stage}/roll.rs      |  37 +-
+ .../src/music/lyrics/stage/sheet.rs           | 810 ++++++++++++++++++
+ .../src/music/lyrics/stage/show.rs            | 769 +++++++++++++++++
+ .../src/music/lyrics/stage/sky.rs             | 312 +++++++
+ .../runtime-desktop/src/music/lyrics/view.rs  | 299 +++++--
+ crates/runtime-desktop/src/music/menu.rs      |   2 +-
+ crates/runtime-desktop/src/music/pointer.rs   |  14 +
+ crates/runtime-desktop/src/wallpaper.rs       |   9 +-
+ 22 files changed, 3465 insertions(+), 165 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/music/lyrics/film.rs
+ create mode 100644 crates/runtime-desktop/src/music/lyrics/stage/mod.rs
+ rename crates/runtime-desktop/src/music/lyrics/{ => stage}/roll.rs (85%)
+ create mode 100644 crates/runtime-desktop/src/music/lyrics/stage/sheet.rs
+ create mode 100644 crates/runtime-desktop/src/music/lyrics/stage/show.rs
+ create mode 100644 crates/runtime-desktop/src/music/lyrics/stage/sky.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 4a44dd5fe98d9637ba9d61f4fdac556500ff1d34..67b1a6aef1f2d54712b1365eddd4038a6bfdfdc3 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1288,6 +1288,7 @@ dependencies = [
+  "serde_json",
+  "stand-in",
+  "windows",
++ "windows-numerics",
+ ]
+ 
+ [[package]]
+diff --git a/crates/runtime-desktop/Cargo.toml b/crates/runtime-desktop/Cargo.toml
+index f4de629af16a5d775cac5ff517a109367e95a21c..8a66d0ce7c9047a67c5b3c5b18ffe83904065b16 100644
+--- a/crates/runtime-desktop/Cargo.toml
++++ b/crates/runtime-desktop/Cargo.toml
+@@ -27,8 +27,12 @@ serde_json         = { workspace = true }
+ plumecord-lyrics = { workspace = true }
+ plumecord-media = { workspace = true }
+ windows         = { features = [
++  "Win32_Graphics_Direct2D",
++  "Win32_Graphics_Direct2D_Common",
+   "Win32_Graphics_Direct3D",
+   "Win32_Graphics_Direct3D11",
++  "Win32_Graphics_DirectWrite",
++  "Win32_Graphics_Dxgi",
+   "Win32_Graphics_Dxgi_Common",
+   "Win32_Media_Audio",
+   "Win32_Storage_Packaging_Appx",
+@@ -39,9 +43,7 @@ windows         = { features = [
+   "Win32_UI_Shell_PropertiesSystem",
+   "Win32_UI_WindowsAndMessaging",
+ ], version = "0.62" }
+-
+-[target.'cfg(windows)'.dev-dependencies]
+-windows = { features = [ "Win32_Graphics_Dxgi" ], version = "0.62" }
++windows-numerics = "0.3"
+ 
+ [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+ libc = { workspace = true }
+diff --git a/crates/runtime-desktop/src/elements/mod.rs b/crates/runtime-desktop/src/elements/mod.rs
+index a1a4d980a8c3193647647a59f84e8b2903531126..0f045e603e30c19a3daa157d9fbe9153caa87a87 100644
+--- a/crates/runtime-desktop/src/elements/mod.rs
++++ b/crates/runtime-desktop/src/elements/mod.rs
+@@ -361,6 +361,14 @@ pub fn pads_body() -> bool {
+    PADS.load(Ordering::Acquire)
+ }
+ 
++#[cfg(windows)]
++pub fn make_room(then: fn()) -> bool {
++   crate::redraw::with_app(Box::new(move |_| {
++      let _ = FLUSHED.try_with(|flushed| flushed.borrow_mut().pads());
++      then();
++   }))
++}
++
+ /// Whether the body's padding wants the layout hook.
+ fn padding() -> bool {
+    (crate::rail_row::held() || aside()) && supported()
+@@ -494,7 +502,7 @@ fn hooks(sheet: Option<&Sheet>) -> [(&'static Hook, bool); 7] {
+          quad,
+          ending(Target::Box)
+             || lens
+-            || row
++            || row && crate::rail_row::held()
+             || header_clicks()
+             || sheet.is_some() && crate::wallpaper::wanted(),
+       ),
+@@ -712,8 +720,8 @@ struct Flushed {
+    recording:  bool,
+    /// Extra paints needed outside a theme.
+    paints:     (bool, bool, bool, bool),
+-   /// Whether they went in for the body's padding.
+-   padding:    bool,
++   /// Whether they went in for the body's padding, and for the server row.
++   padding:    (bool, bool),
+ }
+ 
+ impl Flushed {
+@@ -768,7 +776,7 @@ impl Flushed {
+       let recording = inspecting() || crate::edits::clicking();
+       let paints = (graying(), lensing(), gradient::wanted(), header_clicks());
+       let paints_changed = std::mem::replace(&mut self.paints, paints) != paints;
+-      let padding = padding();
++      let padding = (padding(), crate::rail_row::held());
+       let padded = std::mem::replace(&mut self.padding, padding) != padding;
+       let lit = LIT_CHANGED.swap(false, Ordering::AcqRel) || padded;
+       if same {
+@@ -791,6 +799,14 @@ impl Flushed {
+       repaint
+    }
+ 
++   #[cfg(windows)]
++   fn pads(&mut self) {
++      let padding = (padding(), crate::rail_row::held());
++      if std::mem::replace(&mut self.padding, padding) != padding {
++         sync(sheet(|_| true).as_deref().map(Deref::deref));
++      }
++   }
++
+    /// Makes Discord's families stand for those the faces of `elements` name: a
+    /// `local()` family, or the one family in a `url()`'s file. A `url()` face
+    /// named for its file's own family only registers it. A `local()` face
+diff --git a/crates/runtime-desktop/src/elements/own.rs b/crates/runtime-desktop/src/elements/own.rs
+index 6b0d9bb253f97941d6bed8e462a9d17647a7af22..66a552bd4a65354c6499f77fac252b76165cb538 100644
+--- a/crates/runtime-desktop/src/elements/own.rs
++++ b/crates/runtime-desktop/src/elements/own.rs
+@@ -35,10 +35,14 @@ use windows::{
+    },
+ };
+ 
+-use crate::gpui::{
+-   self,
+-   RawAnyElement,
+-   gpui_px,
++use crate::{
++   frames::Whole,
++   gpui::{
++      self,
++      RawAnyElement,
++      gpui_px,
++   },
++   music::lyrics::film::Frame,
+ };
+ 
+ const PLACES: usize = 4;
+@@ -53,6 +57,8 @@ const SPRITE: usize = 96 / 4;
+ const TILE_ID: usize = 4;
+ const TILE: usize = 6;
+ const OPACITY: usize = 11;
++const BOUNDS: usize = 12;
++const MASK: usize = 16;
+ const RADII: usize = 20;
+ 
+ type Sprite = [u32; SPRITE];
+@@ -62,6 +68,7 @@ type Sprite = [u32; SPRITE];
+ pub enum Place {
+    Cover,
+    Behind,
++   Words,
+ }
+ 
+ pub struct Picture {
+@@ -97,6 +104,7 @@ struct All {
+ }
+ 
+ static USED: AtomicBool = AtomicBool::new(false);
++static FILMED: AtomicBool = AtomicBool::new(false);
+ static ALL: Mutex<All> = Mutex::new(All {
+    count: 0,
+    odd:   [false; PLACES],
+@@ -163,6 +171,14 @@ pub fn show(place: Place, picture: Option<Picture>) {
+    });
+ }
+ 
++pub fn films(on: bool) {
++   FILMED.store(on, Ordering::Release);
++}
++
++fn is_used() -> bool {
++   USED.load(Ordering::Acquire) || FILMED.load(Ordering::Acquire)
++}
++
+ pub fn shows(place: Place) -> bool {
+    ALL.lock().unwrap_or_else(PoisonError::into_inner).shown[place as usize].is_some()
+ }
+@@ -219,9 +235,33 @@ pub fn place_in([first, second, third, last]: [f32; 4]) -> Option<usize> {
+ }
+ 
+ pub struct Entered {
+-   scene: usize,
+-   list:  *mut Sprite,
+-   saved: Vec<(usize, u32, [u32; 4], u32)>,
++   scene:  usize,
++   list:   *mut Sprite,
++   saved:  Vec<(usize, Sprite)>,
++   _whole: Option<Whole>,
++}
++
++fn filmed(sprite: &mut Sprite, list: usize) -> bool {
++   let [left, top, wide, high] =
++      [0, 1, 2, 3].map(|side| f32::from_bits(sprite[MASK + side]).clamp(0.0, 16_384.0));
++   let (right, bottom) = ((left + wide).round(), (top + high).round());
++   let (left, top) = (left.round(), top.round());
++   let at = [left, top, right - left, bottom - top];
++   let Some(frame) = crate::music::lyrics::film::frame(at, list) else {
++      return false;
++   };
++   let Frame {
++      content,
++      tile,
++      fresh,
++   } = frame;
++   sprite[TILE_ID] = OURS | content & 0xFFFF;
++   sprite[TILE..TILE + 4].copy_from_slice(&tile);
++   for (side, px) in at.into_iter().enumerate() {
++      sprite[BOUNDS + side] = px.to_bits();
++      sprite[RADII + side] = 0;
++   }
++   fresh
+ }
+ 
+ impl Entered {
+@@ -232,41 +272,49 @@ impl Entered {
+ 
+    unsafe fn list(scene: usize, pictures: usize) -> Option<Self> {
+       if scene == 0
+-         || !USED.load(Ordering::Acquire)
++         || !is_used()
+          || MARKED.with_borrow(|marked| marked.scene == scene)
+       {
+          return None;
+       }
+-      let all = ALL.lock().unwrap_or_else(PoisonError::into_inner);
+-      forget(&all);
++      let shown = {
++         let all = ALL.lock().unwrap_or_else(PoisonError::into_inner);
++         forget(&all);
++         all.shown.clone()
++      };
+       // SAFETY: the caller's live scene, whose list of pictures the locator
+       // found, as its capacity, pointer and length.
+       let [cap, list, count] = unsafe { ((scene + pictures) as *const [usize; 3]).read() };
+       if list == 0 || count > cap || count > MOST_SPRITES || !list.is_multiple_of(4) {
+          return None;
+       }
++      let start = list;
+       let list = list as *mut Sprite;
+       // SAFETY: that many live pictures of this size, which nothing else reads
+       // before the draw this runs in front of.
+       let sprites = unsafe { std::slice::from_raw_parts_mut(list, count) };
+       let mut found = Vec::new();
+       let mut saved = Vec::new();
++      let mut fresh = false;
+       for (at, sprite) in sprites.iter_mut().enumerate() {
+          let Some(place) = place_of(sprite) else {
+             continue;
+          };
+          found.push((at, place));
+-         let Some(shown) = &all.shown[place] else {
++         if place == Place::Words as usize {
++            saved.push((at, *sprite));
++            fresh |= filmed(sprite, start);
++            continue;
++         }
++         let Some(shown) = &shown[place] else {
+             continue;
+          };
+-         let tile = [0, 1, 2, 3].map(|side| sprite[TILE + side]);
+-         saved.push((at, sprite[TILE_ID], tile, sprite[OPACITY]));
++         saved.push((at, *sprite));
+          let edge = EDGE.cast_unsigned();
+          sprite[TILE_ID] = OURS | shown.content & 0xFFFF;
+          sprite[TILE..TILE + 4].copy_from_slice(&[edge, edge, shown.width, shown.height]);
+          sprite[OPACITY] = sprite[OPACITY].saturating_sub(shown.odd.into());
+       }
+-      drop(all);
+       if found.is_empty() {
+          return None;
+       }
+@@ -274,7 +322,12 @@ impl Entered {
+          scene,
+          sprites: found,
+       });
+-      Some(Self { scene, list, saved })
++      Some(Self {
++         scene,
++         list,
++         saved,
++         _whole: fresh.then(Whole::draw).flatten(),
++      })
+    }
+ }
+ 
+@@ -286,13 +339,10 @@ impl Drop for Entered {
+             marked.sprites.clear();
+          }
+       });
+-      for (at, id, tile, opacity) in self.saved.drain(..) {
++      for (at, before) in self.saved.drain(..) {
+          // SAFETY: the same list, which lives as long as the draw that has just
+          // ended.
+-         let sprite = unsafe { &mut *self.list.add(at) };
+-         sprite[TILE_ID] = id;
+-         sprite[TILE..TILE + 4].copy_from_slice(&tile);
+-         sprite[OPACITY] = opacity;
++         unsafe { self.list.add(at).write(before) };
+       }
+    }
+ }
+@@ -316,7 +366,7 @@ fn forget(all: &All) {
+ }
+ 
+ pub fn next(scene: usize, from: usize, till: usize) -> Option<(usize, usize)> {
+-   if !USED.load(Ordering::Acquire) {
++   if !is_used() {
+       return None;
+    }
+    MARKED.with_borrow(|marked| {
+@@ -380,6 +430,7 @@ unsafe fn made(
+    place: usize,
+    sampler: usize,
+ ) -> Result<Option<(ID3D11Device, ID3D11ShaderResourceView)>> {
++   let film = place == Place::Words as usize;
+    let shown = ALL
+       .lock()
+       .unwrap_or_else(PoisonError::into_inner)
+@@ -387,9 +438,9 @@ unsafe fn made(
+       .get(place)
+       .cloned()
+       .flatten();
+-   let Some(shown) = shown else {
++   if shown.is_none() && !film {
+       return Ok(None);
+-   };
++   }
+    let sampler = std::ptr::with_exposed_provenance_mut(sampler);
+    // SAFETY: the caller's live `ID3D11SamplerState`, only borrowed.
+    let device = unsafe {
+@@ -398,6 +449,9 @@ unsafe fn made(
+       };
+       sampler.GetDevice()?
+    };
++   let Some(shown) = shown.filter(|_| !film) else {
++      return Ok(crate::music::lyrics::film::view(&device).map(|view| (device, view)));
++   };
+    MADE.with_borrow_mut(|made| {
+       let slot = &mut made[place];
+       if let Some(made) = slot
+diff --git a/crates/runtime-desktop/src/frames.rs b/crates/runtime-desktop/src/frames.rs
+index 6998b3903191a256829a91bac85167840509bef7..20380619b5a89f64664fb16a1f52f9674d2ce4f7 100644
+--- a/crates/runtime-desktop/src/frames.rs
++++ b/crates/runtime-desktop/src/frames.rs
+@@ -5,7 +5,10 @@
+ 
+ #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+ pub use imp::{
++   Whole,
++   again,
+    available,
++   chains,
+    install,
+    present_again,
+    set_animating,
+@@ -27,6 +30,24 @@ pub const fn set_animating(_on: bool) -> bool {
+ #[cfg(not(all(x86_desktop, any(windows, target_os = "linux"))))]
+ pub const fn present_again(_pace_with_display: bool) {}
+ 
++#[cfg(all(windows, not(x86_desktop)))]
++pub const fn chains() -> bool {
++   false
++}
++
++#[cfg(all(windows, not(x86_desktop)))]
++pub const fn again() {}
++
++#[cfg(all(windows, not(x86_desktop)))]
++pub struct Whole;
++
++#[cfg(all(windows, not(x86_desktop)))]
++impl Whole {
++   pub const fn draw() -> Option<Self> {
++      None
++   }
++}
++
+ #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+ mod imp {
+    use std::{
+@@ -64,6 +85,9 @@ mod imp {
+    static PUMPING: AtomicBool = AtomicBool::new(false);
+    /// What Phoenix's damage switch held before animation turned it off.
+    static DAMAGE_BEFORE: Mutex<Option<u8>> = Mutex::new(None);
++   /// Frames in a row that couldn't ask for the next one.
++   static MISSED: AtomicU8 = AtomicU8::new(0);
++   const MOST_MISSED: u8 = 30;
+    /// The entry that runs `gpui::Window::present`, once hooked.
+    static PRESENT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+ 
+@@ -88,12 +112,18 @@ mod imp {
+    /// Where an `Rc`'s value starts, after its strong and weak counts.
+    const RC_VALUE: usize = 2 * size_of::<usize>();
+ 
++   /// Phoenix's damage switch once `off` was read.
++   const OFF: u8 = 1;
++   /// The highest value it holds, for `verify`.
++   const VERIFY: u8 = 3;
++
+    type PresentFn = unsafe extern "C" fn(usize);
+ 
+    thread_local! {
+       /// Set during a window's present when a native library asks for another
+       /// frame: 0 none, 1 `needs_present`, 2 `needs_present` + `Os::frame_again`.
+       static PRESENT_AGAIN: Cell<u8> = const { Cell::new(0) };
++      static AGAIN: Cell<bool> = const { Cell::new(false) };
+    }
+ 
+    pub fn install(ix: &crate::located::LazyIndex<'_>) {
+@@ -129,16 +159,61 @@ mod imp {
+       PRESENT_AGAIN.set(PRESENT_AGAIN.get().max(want));
+    }
+ 
++   #[cfg_attr(not(windows), expect(dead_code, reason = "only Windows draws such pictures"))]
++   pub fn chains() -> bool {
++      MISSED.load(Ordering::Relaxed) < MOST_MISSED && switch().is_some() && hook_present()
++   }
++
++   #[cfg_attr(not(windows), expect(dead_code, reason = "only Windows draws such pictures"))]
++   fn switch() -> Option<&'static AtomicU8> {
++      static AT: OnceLock<Option<usize>> = OnceLock::new();
++      let at = (*AT.get_or_init(|| {
++         let at = FOUND.get()?.damage_switch;
++         Os::read_memory(at, 1).map(|_| at)
++      }))?;
++      // SAFETY: the byte the locator found Phoenix's switch in, probed once,
++      // which lives as long as Discord and is only ever accessed atomically.
++      Some(unsafe { AtomicU8::from_ptr(std::ptr::with_exposed_provenance_mut(at)) })
++   }
++
++   #[cfg_attr(not(windows), expect(dead_code, reason = "only Windows draws such pictures"))]
++   pub struct Whole(u8);
++
++   #[cfg_attr(not(windows), expect(dead_code, reason = "only Windows draws such pictures"))]
++   impl Whole {
++      pub fn draw() -> Option<Self> {
++         let switch = switch()?;
++         let _held = DAMAGE_BEFORE.lock().unwrap_or_else(PoisonError::into_inner);
++         let before = switch.load(Ordering::Relaxed);
++         (OFF + 1..=VERIFY).contains(&before).then(|| {
++            switch.store(OFF, Ordering::Relaxed);
++            Self(before)
++         })
++      }
++   }
++
++   impl Drop for Whole {
++      fn drop(&mut self) {
++         let mut held = DAMAGE_BEFORE.lock().unwrap_or_else(PoisonError::into_inner);
++         if let Some(before) = held.as_mut() {
++            *before = self.0;
++         } else if let Some(switch) = switch() {
++            let _ = switch.compare_exchange(OFF, self.0, Ordering::Relaxed, Ordering::Relaxed);
++         }
++      }
++   }
++
++   #[cfg_attr(not(windows), expect(dead_code, reason = "only Windows draws such pictures"))]
++   pub fn again() {
++      AGAIN.set(true);
++   }
++
+    /// Discord's GPUI tracks damage: it redraws only what changed and skips the
+    /// frames where nothing did, which would freeze animated content between UI
+    /// changes. While animation is active, this sets Phoenix's
+    /// `DISCORD_GPUI_DAMAGE` switch to `off`, as if Discord had started with
+    /// it, and puts the old value back once none is.
+    fn sync_damage_tracking(on: bool) {
+-      /// The switch once `off` was read.
+-      const OFF: u8 = 1;
+-      /// The highest value it holds, for `verify`.
+-      const VERIFY: u8 = 3;
+       static TOLD: AtomicBool = AtomicBool::new(false);
+       let Some(found) = FOUND.get() else {
+          return;
+@@ -213,27 +288,36 @@ mod imp {
+       let entry = PRESENT.load(Ordering::Acquire);
+       // SAFETY: sunhook stores the original's entry before the jump goes in.
+       let orig = unsafe { std::mem::transmute::<*mut c_void, PresentFn>(entry) };
+-      let outer = PRESENT_AGAIN.replace(0);
++      let outer = (PRESENT_AGAIN.replace(0), AGAIN.replace(false));
+       // SAFETY: forwarding `&self`.
+       unsafe { orig(window) };
+-      let wanted = PRESENT_AGAIN.replace(outer);
+-      if wanted == 0 || !ANIMATING.load(Ordering::Acquire) {
++      let wanted = PRESENT_AGAIN.replace(outer.0);
++      let again = AGAIN.replace(outer.1);
++      let animates = wanted != 0 && ANIMATING.load(Ordering::Acquire);
++      if !(animates || again) {
+          return;
+       }
+       let Some(found) = FOUND.get() else {
+          return;
+       };
+       let Some(flag) = needs_present(window, found.needs_present) else {
++         MISSED.store(
++            MISSED.load(Ordering::Relaxed).saturating_add(1),
++            Ordering::Relaxed,
++         );
+          return;
+       };
++      MISSED.store(0, Ordering::Relaxed);
+       // SAFETY: `flag` is the value of the window's `Rc<Cell<bool>>`, which
+       // read as one, alive while it presents, and GPUI only reads or sets it
+       // on this thread, the one presenting.
+       unsafe { std::ptr::with_exposed_provenance_mut::<u8>(flag).write(1) };
+       #[cfg(windows)]
+-      DRAWN_AT.store(now_ms(), Ordering::Relaxed);
++      if animates {
++         DRAWN_AT.store(now_ms(), Ordering::Relaxed);
++      }
+       #[cfg(target_os = "linux")]
+-      if wanted >= 2 {
++      if animates && wanted >= 2 {
+          Os::frame_again();
+       }
+    }
+diff --git a/crates/runtime-desktop/src/music/card.rs b/crates/runtime-desktop/src/music/card.rs
+index 7e71a77b8b012a3d097d630c371b823bbe3fe9fa..d08f6b96a61ce03e24122702a48ec3d5932056ee 100644
+--- a/crates/runtime-desktop/src/music/card.rs
++++ b/crates/runtime-desktop/src/music/card.rs
+@@ -90,10 +90,14 @@ use crate::{
+    scrolling::Handle,
+ };
+ 
+-pub const TITLEBAR: f32 = 35.0;
+ pub const BUTTON: f32 = 32.0;
+ const LEFT_FOR_CHANNELS: f32 = 200.0;
+ const RADIUS: f32 = 8.0;
++
++/// How high Discord's title bar is at its zoom, whatever size a card has.
++pub fn titlebar() -> f32 {
++   crate::headers::chrome_px(32.0)
++}
+ const NOTES: [f32; 3] = [20.0, 32.0, 72.0];
+ const TITLE: Type = Type::new(14.0, 18.0, 600.0);
+ const ARTIST: Type = Type::new(12.0, 16.0, 400.0);
+@@ -413,7 +417,7 @@ fn drawn(top: f32) -> Option<(RawDiv, f32)> {
+          |whole| whole[2] / chrome_px(1.0),
+       );
+    let bottom = last.map(|last| last[1] + last[3]);
+-   let above = |high: f32| bottom.map(|bottom| bottom - TITLEBAR - chrome_px(high));
++   let above = |high: f32| bottom.map(|bottom| bottom - titlebar() - chrome_px(high));
+    let rests = !over && m <= 0.0 && pointer::sees_moves();
+    let line = Some(player)
+       .filter(|player| rests && player.clock.runs() && shown.told.is_none())
+diff --git a/crates/runtime-desktop/src/music/cost.rs b/crates/runtime-desktop/src/music/cost.rs
+index 623caa3e2926ff2ab25732cd3a69cc46dab627c8..149dfb729833d2ef4f5090f12eb118478ad1d2ee 100644
+--- a/crates/runtime-desktop/src/music/cost.rs
++++ b/crates/runtime-desktop/src/music/cost.rs
+@@ -17,7 +17,7 @@ use windows::Win32::{
+ 
+ const MEASURED: bool = option_env!("PLUMECORD_MEASURE").is_some();
+ const SPAN: Duration = Duration::from_secs(5);
+-const NAMES: [&str; 4] = ["frames", "card", "cover", "lyrics"];
++const NAMES: [&str; 5] = ["frames", "card", "cover", "lyrics", "film"];
+ 
+ #[derive(Clone, Copy, PartialEq, Eq)]
+ pub enum Part {
+@@ -25,6 +25,7 @@ pub enum Part {
+    Card,
+    Cover,
+    Lyrics,
++   Film,
+ }
+ 
+ #[derive(Clone, Copy, Default)]
+diff --git a/crates/runtime-desktop/src/music/host.rs b/crates/runtime-desktop/src/music/host.rs
+index f799985beef258120463a5dea3040ee29855427f..449d596dca17825a1d291543669409b8f22f68c4 100644
+--- a/crates/runtime-desktop/src/music/host.rs
++++ b/crates/runtime-desktop/src/music/host.rs
+@@ -29,7 +29,10 @@ use super::{
+       Large,
+       Paint,
+    },
+-   lyrics,
++   lyrics::{
++      self,
++      film,
++   },
+    player_shows,
+    pointer,
+    redraw_card,
+@@ -219,7 +222,13 @@ impl Keeper {
+             .now
+             .shown()
+             .and_then(|player| player.song.cover.clone())
+-            .filter(|_| lyrics::fills() && own::ready());
++            .filter(|_| {
++               if film::ready() {
++                  lyrics::place().is_some()
++               } else {
++                  lyrics::fills() && own::ready()
++               }
++            });
+          let same = match (&state.behind, &bytes) {
+             (Some(held), Some(bytes)) => Arc::ptr_eq(held, bytes),
+             (None, None) => true,
+@@ -231,6 +240,7 @@ impl Keeper {
+          if bytes.is_none() {
+             state.behind = None;
+             own::show(own::Place::Behind, None);
++            film::cover_is(None);
+          }
+          bytes
+       });
+@@ -240,11 +250,16 @@ impl Keeper {
+       let picture = cover::behind(&bytes);
+       state(|state| {
+          if state.run == run {
+-            own::show(own::Place::Behind, picture);
++            if film::ready() {
++               film::cover_is(picture.map(|picture| (picture.bgra, picture.width)));
++            } else {
++               own::show(own::Place::Behind, picture);
++            }
+             state.behind = Some(bytes);
+          }
+       });
+       redraw_card();
++      lyrics::changed();
+    }
+ 
+    fn listen(&mut self) -> Option<Volume> {
+@@ -335,7 +350,10 @@ impl Keeper {
+       match (&before, &self.drawn) {
+          (None, None) => {},
+          (Some(before), Some(drawn)) if before.looks_like(drawn) => {},
+-         (Some(_), Some(_)) => redraw_card(),
++         (Some(_), Some(_)) => {
++            redraw_card();
++            lyrics::changed();
++         },
+          _ => crate::accessories::invalidate_discord_windows(),
+       }
+    }
+diff --git a/crates/runtime-desktop/src/music/lyrics.rs b/crates/runtime-desktop/src/music/lyrics.rs
+index b7a5a9591df7483be624f79f8ea91054d8797ddc..0440dd91282a0e3172459d4f4552444178cf3980 100644
+--- a/crates/runtime-desktop/src/music/lyrics.rs
++++ b/crates/runtime-desktop/src/music/lyrics.rs
+@@ -1,8 +1,9 @@
+ mod fetch;
++pub mod film;
+ pub mod guard;
+ mod pace;
+ mod pulse;
+-mod roll;
++mod stage;
+ mod sync;
+ pub mod timing;
+ mod view;
+@@ -37,9 +38,12 @@ use plumecord_lyrics::{
+ };
+ use plumecord_media::Kind;
+ 
+-use self::fetch::{
+-   Fetcher,
+-   Wish,
++use self::{
++   fetch::{
++      Fetcher,
++      Wish,
++   },
++   stage::Song,
+ };
+ pub use self::view::{
+    draw,
+@@ -54,6 +58,9 @@ const TOGGLE: &str = "Lyrics";
+ const SUNG_LINE: &str = "sungLine";
+ const WIDE: f32 = 340.0;
+ const RIGHT: usize = 1;
++const RIGHTS: &str = "The words belong to their writers and publishers. Plumecord doesn't own \
++                      them and gives no rights to them.";
++const UNTIMED: &str = "These words come without times, so you scroll yourself";
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ #[repr(u8)]
+@@ -62,7 +69,7 @@ pub enum Place {
+    Beside,
+ }
+ 
+-struct Shown {
++pub struct Shown {
+    lyrics: Lyrics,
+    page:   Page,
+    credit: Credit,
+@@ -70,6 +77,27 @@ struct Shown {
+    latin:  bool,
+ }
+ 
++impl Shown {
++   fn source(&self) -> String {
++      let mut source = format!("Lyrics from {}", self.credit.name);
++      if self.lyrics.timing == Timing::Lines {
++         source.push_str(", timed by line");
++      }
++      source
++   }
++
++   fn song(&self) -> Arc<Song> {
++      Arc::new(Song {
++         lyrics: self.lyrics.clone(),
++         page:   self.page.clone(),
++         two:    self.two,
++         source: self.source(),
++         rights: RIGHTS.to_owned(),
++         note:   UNTIMED.to_owned(),
++      })
++   }
++}
++
+ #[derive(Clone)]
+ enum Status {
+    Looking,
+@@ -110,6 +138,12 @@ fn redraw_view() {
+    redraw::invalidate(&[Target::Lyrics]);
+ }
+ 
++pub fn changed() {
++   if place().is_some() {
++      redraw_view();
++   }
++}
++
+ pub fn set(row: Option<bool>) {
+    let mut on = on();
+    match (row, on.as_mut()) {
+@@ -153,7 +187,7 @@ fn turn(place: Option<Place>) -> bool {
+       return false;
+    }
+    guard::turned();
+-   if [before, next].contains(&(Place::Beside as u8)) {
++   if [before, next].contains(&(Place::Beside as u8)) && !crate::elements::make_room(redraw_view) {
+       crate::mana_theme::request_apply();
+       crate::accessories::invalidate_discord_windows();
+    }
+diff --git a/crates/runtime-desktop/src/music/lyrics/film.rs b/crates/runtime-desktop/src/music/lyrics/film.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..31eca53f6a970c99f0b4116c8c4210453176dc3e
+--- /dev/null
++++ b/crates/runtime-desktop/src/music/lyrics/film.rs
+@@ -0,0 +1,502 @@
++use std::{
++   cell::RefCell,
++   mem::ManuallyDrop,
++   panic::{
++      self,
++      AssertUnwindSafe,
++   },
++   sync::{
++      Arc,
++      Mutex,
++      MutexGuard,
++      PoisonError,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++   },
++   time::{
++      Duration,
++      Instant,
++   },
++};
++
++use windows::{
++   Win32::Graphics::Direct3D11::{
++      ID3D11Device,
++      ID3D11ShaderResourceView,
++   },
++   core::Result,
++};
++
++pub use super::stage::Hit;
++use super::{
++   super::{
++      cost,
++      host::Ask,
++   },
++   Shown,
++   pace,
++   pulse::Pulse,
++   stage::{
++      EDGE,
++      Scene,
++      Show,
++      Sky,
++      Stage,
++   },
++   sync::Sync,
++};
++use crate::{
++   elements::own,
++   frames,
++};
++
++const SOON: Duration = Duration::from_millis(50);
++const TELLS: Duration = Duration::from_millis(100);
++const STALLS: Duration = Duration::from_millis(300);
++const TRIES: u8 = 5;
++const TRIES_AFTER: Duration = Duration::from_millis(500);
++const BARE_AFTER: Duration = Duration::from_millis(1_500);
++
++pub struct Look {
++   pub words:    Option<(u64, Arc<Shown>)>,
++   pub layer:    [f32; 4],
++   pub words_at: [f32; 4],
++   pub font:     f32,
++   pub stands:   f32,
++   pub on:       [f32; 4],
++   pub page:     [f32; 4],
++   pub cover:    f32,
++   pub lead:     i32,
++   pub moves:    bool,
++   pub readings: bool,
++}
++
++pub struct Frame {
++   pub content: u32,
++   pub tile:    [u32; 4],
++   pub fresh:   bool,
++}
++
++struct Told {
++   number: u64,
++   words:  Arc<Shown>,
++   show:   Show,
++}
++
++struct Film {
++   look:    Look,
++   pulse:   Pulse,
++   stage:   Option<Stage>,
++   sky:     Sky,
++   cover:   Option<u32>,
++   bare:    Option<Instant>,
++   told:    Option<Told>,
++   sync:    Sync,
++   pointer: Option<[f32; 2]>,
++   over:    Option<Hit>,
++   free:    bool,
++   size:    [u32; 2],
++   content: u32,
++   whole:   bool,
++   list:    usize,
++   owes:    bool,
++   due:     Option<Instant>,
++   asked:   Option<Instant>,
++   tries:   u8,
++}
++
++struct Backdrop {
++   count:  u32,
++   left:   Option<Instant>,
++   pixels: Option<Arc<(Vec<u8>, u32)>>,
++}
++
++static BROKE: AtomicBool = AtomicBool::new(false);
++static BACKDROP: Mutex<Backdrop> = Mutex::new(Backdrop {
++   count:  0,
++   left:   None,
++   pixels: None,
++});
++
++thread_local! {
++   static FILM: RefCell<ManuallyDrop<Option<Film>>> =
++      const { RefCell::new(ManuallyDrop::new(None)) };
++   static DEVICE: RefCell<ManuallyDrop<Option<ID3D11Device>>> =
++      const { RefCell::new(ManuallyDrop::new(None)) };
++}
++
++pub fn ready() -> bool {
++   own::ready() && !BROKE.load(Ordering::Acquire)
++}
++
++pub fn breaks(why: &str) {
++   if !BROKE.swap(true, Ordering::AcqRel) {
++      log::warn!("lyrics: drawn the plain way from now on: {why}");
++   }
++   own::films(false);
++   super::super::state(|state| state.behind = None);
++   super::super::ask(Ask::Look);
++   super::redraw_view();
++}
++
++fn backdrop() -> MutexGuard<'static, Backdrop> {
++   BACKDROP.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++pub fn cover_is(pixels: Option<(Vec<u8>, u32)>) {
++   let mut backdrop = backdrop();
++   backdrop.count = backdrop.count.wrapping_add(1);
++   if pixels.is_some() {
++      backdrop.left = None;
++   } else if backdrop.pixels.is_some() {
++      backdrop.left = Some(Instant::now());
++   }
++   backdrop.pixels = pixels.map(Arc::new);
++}
++
++fn with<T>(use_it: impl FnOnce(&mut Film) -> T) -> Option<T> {
++   FILM.with(|film| film.try_borrow_mut().ok()?.as_mut().map(use_it))
++}
++
++pub fn has_cover() -> bool {
++   let backdrop = backdrop();
++   backdrop.pixels.is_some()
++      || backdrop
++         .left
++         .is_some_and(|left| left.elapsed() < BARE_AFTER)
++}
++
++pub fn shows(look: Look, pulse: &Pulse) {
++   FILM.with(|film| {
++      if let Ok(mut film) = film.try_borrow_mut() {
++         film
++            .get_or_insert_with(|| Film::new(pulse.clone()))
++            .takes(look, pulse);
++      }
++   });
++   own::films(true);
++}
++
++pub fn ends() {
++   own::films(false);
++   FILM.with(|film| {
++      if let Ok(mut film) = film.try_borrow_mut() {
++         film.take();
++      }
++   });
++}
++
++pub fn over() -> Option<Hit> {
++   with(|film| film.over).flatten()
++}
++
++pub fn is_free() -> bool {
++   with(|film| film.free).unwrap_or(false)
++}
++
++pub fn points(at: Option<[f32; 2]>) {
++   with(|film| film.points(at));
++}
++
++pub fn roams(by: f32) {
++   with(|film| film.turns(|show, scale| show.roam(by * scale, Instant::now())));
++}
++
++pub fn home() {
++   with(|film| film.turns(|show, _| show.home()));
++}
++
++pub fn frame([_, _, wide, high]: [f32; 4], list: usize) -> Option<Frame> {
++   #[expect(
++      clippy::cast_possible_truncation,
++      clippy::cast_sign_loss,
++      reason = "whole pixels of a window"
++   )]
++   let size = [wide as u32, high as u32];
++   if size.contains(&0) {
++      return None;
++   }
++   cost::timed(cost::Part::Film, || {
++      panic::catch_unwind(AssertUnwindSafe(|| {
++         with(|film| film.frame(size, list)).flatten()
++      }))
++      .unwrap_or_else(|_| {
++         breaks("a panic");
++         None
++      })
++   })
++}
++
++pub fn view(device: &ID3D11Device) -> Option<ID3D11ShaderResourceView> {
++   let known = DEVICE.with_borrow_mut(|known| {
++      let same = known.as_ref() == Some(device);
++      if !same {
++         **known = Some(device.clone());
++      }
++      same
++   });
++   with(|film| {
++      if known {
++         return film
++            .stage
++            .as_ref()
++            .filter(|_| film.whole)
++            .and_then(|stage| stage.view().cloned());
++      }
++      film.whole = false;
++      film.due = Some(Instant::now());
++      frames::again();
++      None
++   })
++   .flatten()
++}
++
++impl Film {
++   fn new(pulse: Pulse) -> Self {
++      Self {
++         look: Look {
++            words:    None,
++            layer:    [0.0; 4],
++            words_at: [0.0; 4],
++            font:     1.0,
++            stands:   0.0,
++            on:       [1.0; 4],
++            page:     [0.0; 4],
++            cover:    0.0,
++            lead:     0,
++            moves:    false,
++            readings: false,
++         },
++         pulse,
++         stage: None,
++         sky: Sky::default(),
++         cover: None,
++         bare: None,
++         told: None,
++         sync: Sync::default(),
++         pointer: None,
++         over: None,
++         free: false,
++         size: [0; 2],
++         content: 0,
++         whole: false,
++         list: 0,
++         owes: false,
++         due: None,
++         asked: None,
++         tries: 0,
++      }
++   }
++
++   fn takes(&mut self, look: Look, pulse: &Pulse) {
++      match &look.words {
++         None => self.told = None,
++         Some((number, words)) => {
++            let same = self
++               .told
++               .as_ref()
++               .is_some_and(|told| told.number == *number && Arc::ptr_eq(&told.words, words));
++            if !same {
++               self.told = Some(Told {
++                  number: *number,
++                  words:  Arc::clone(words),
++                  show:   Show::new(words.song()),
++               });
++            }
++         },
++      }
++      self.look = look;
++      self.pulse = pulse.clone();
++      self.due = Some(Instant::now());
++   }
++
++   #[expect(clippy::cast_precision_loss, reason = "pixels of a window")]
++   fn scale(&self) -> f32 {
++      let [_, _, wide, _] = self.look.layer;
++      if wide > 0.0 && self.size[0] > 0 {
++         self.size[0] as f32 / wide
++      } else {
++         1.0
++      }
++   }
++
++   fn hits(&self) -> Option<Hit> {
++      let [left, top, ..] = self.look.layer;
++      let [x, y] = self.pointer?;
++      let show = &self.told.as_ref()?.show;
++      show.at([x - left, y - top], self.look.words_at, self.scale())
++   }
++
++   fn hovers(&mut self) {
++      let over = self.hits();
++      if over != self.over {
++         self.over = over;
++         super::redraw_view();
++      }
++   }
++
++   fn points(&mut self, at: Option<[f32; 2]>) {
++      self.pointer = at;
++      self.hovers();
++   }
++
++   fn turns(&mut self, turn: impl FnOnce(&mut Show, f32)) {
++      let scale = self.scale();
++      let Some(told) = &mut self.told else {
++         return;
++      };
++      turn(&mut told.show, scale);
++      let now = Instant::now();
++      if self.due.is_none_or(|due| due > now + SOON) {
++         super::redraw_view();
++      }
++      self.due = Some(now);
++   }
++
++   fn frame(&mut self, size: [u32; 2], list: usize) -> Option<Frame> {
++      let now = Instant::now();
++      let Some(device) = DEVICE.with_borrow(|device| Option::clone(device)) else {
++         frames::again();
++         return None;
++      };
++      let late = self.due.is_some_and(|due| now >= due);
++      let mut fresh = std::mem::replace(&mut self.list, list) != list && self.owes;
++      self.owes &= !fresh;
++      if late || self.whole && self.size != size {
++         self.size = size;
++         match self.draw(&device, now) {
++            Ok(next) => {
++               self.tries = 0;
++               self.whole = true;
++               self.content = self.content.wrapping_add(1);
++               self.owes = true;
++               fresh = true;
++               self.due = next.map(|next| next.max(now + pace::now().film));
++            },
++            Err(err) => {
++               self.stage = None;
++               self.whole = false;
++               self.tries += 1;
++               self.due = Some(now + TRIES_AFTER);
++               if self.tries >= TRIES {
++                  breaks(&err.to_string());
++                  return None;
++               }
++            },
++         }
++      }
++      self.waits(now);
++      let [wide, high] = self.size;
++      self.whole.then_some(Frame {
++         content: self.content,
++         tile: [EDGE, EDGE, wide, high],
++         fresh,
++      })
++   }
++
++   fn waits(&mut self, now: Instant) {
++      let Some(due) = self.due else {
++         return;
++      };
++      if !pace::sees() || due > now + SOON {
++         self.pulse.film_at(due);
++      } else {
++         frames::again();
++         if self.asked.is_none_or(|asked| now > asked + TELLS) {
++            self.asked = Some(now);
++            self.pulse.film_at(now + STALLS);
++         }
++      }
++   }
++
++   fn cover(&mut self, now: Instant) {
++      let (count, left, pixels) = {
++         let backdrop = backdrop();
++         (backdrop.count, backdrop.left, backdrop.pixels.clone())
++      };
++      if self.cover == Some(count) {
++         if self
++            .bare
++            .take_if(|since| now > *since + BARE_AFTER)
++            .is_some()
++         {
++            self.sky.shows(None);
++            super::redraw_view();
++         }
++         return;
++      }
++      self.cover = Some(count);
++      self.bare = left;
++      if let Some(pixels) = pixels {
++         let (bgra, side) = &*pixels;
++         self.sky.shows(Some((bgra.clone(), *side)));
++      }
++   }
++
++   fn draw(&mut self, device: &ID3D11Device, now: Instant) -> Result<Option<Instant>> {
++      if !self.stage.as_ref().is_some_and(|stage| stage.is_on(device)) {
++         self.sky = Sky::default();
++         self.cover = None;
++         if let Some(told) = &mut self.told {
++            told.show = Show::new(told.words.song());
++         }
++      }
++      self.cover(now);
++      let scale = self.scale();
++      let plays = super::super::state(|state| {
++         let player = state.player()?;
++         let clock = &player.clock;
++         let rate = clock.runs().then(|| clock.rate());
++         Some((player.song.number, clock.position(now), rate))
++      });
++      let rate = plays.and_then(|(.., rate)| rate);
++      let mut told = self
++         .told
++         .as_mut()
++         .filter(|told| plays.is_some_and(|(number, ..)| number == told.number));
++      let at = plays
++         .filter(|_| told.is_some())
++         .map_or(Duration::ZERO, |(number, at, rate)| {
++            self.sync.at(number, at, rate, now)
++         });
++      let at = i64::try_from(at.as_millis()).unwrap_or_default() + i64::from(self.look.lead);
++      let pace = pace::now();
++      let look = &self.look;
++      let [left, top, ..] = look.layer;
++      #[expect(clippy::cast_possible_truncation, reason = "a speed near one")]
++      let scene = Scene {
++         wide: self.size[0],
++         high: self.size[1],
++         scale,
++         words_at: look.words_at,
++         font: look.font,
++         stands: look.stands,
++         on: look.on,
++         page: look.page,
++         cover: look.cover,
++         at: u32::try_from(at.max(0)).unwrap_or(u32::MAX),
++         rate: rate.unwrap_or(0.0) as f32,
++         moves: look.moves,
++         readings: look.readings,
++         pointer: self.pointer.map(|[x, y]| [x - left, y - top]),
++         calm: pace.flows,
++         now,
++      };
++      let stage = match &mut self.stage {
++         Some(stage) if stage.is_on(device) => stage,
++         stage => stage.insert(Stage::new(device)?),
++      };
++      let show = told.as_mut().map(|told| &mut told.show);
++      let next = stage.draw(&scene, &mut self.sky, show)?;
++      let free = told.is_some_and(|told| told.show.is_free());
++      if free != self.free {
++         self.free = free;
++         super::redraw_view();
++      }
++      self.hovers();
++      let bare = self.bare.map(|since| since + BARE_AFTER);
++      Ok([next, bare].into_iter().flatten().min())
++   }
++}
+diff --git a/crates/runtime-desktop/src/music/lyrics/guard.rs b/crates/runtime-desktop/src/music/lyrics/guard.rs
+index 6970a68e43b928085ab43839a191ff96f824f2fc..39b07020f09b4e5da7c4dd2bb76e1973554ed85f 100644
+--- a/crates/runtime-desktop/src/music/lyrics/guard.rs
++++ b/crates/runtime-desktop/src/music/lyrics/guard.rs
+@@ -82,7 +82,8 @@ pub unsafe fn pushed(window: *const c_void) {
+       .compare_exchange(NOT_NOTED, focus, Ordering::AcqRel, Ordering::Acquire)
+       .is_ok();
+    let only = only_window();
+-   super::pace::watches(only);
++   let main = only.or_else(crate::wallpaper::main_window);
++   super::pace::watches(Some(main.unwrap_or_else(crate::glass::main_window)));
+    if first {
+       let front = only
+          .or_else(over_chat::front_of_ours)
+diff --git a/crates/runtime-desktop/src/music/lyrics/pace.rs b/crates/runtime-desktop/src/music/lyrics/pace.rs
+index 4bf2afc1f6ba41ca2b5cf4cc2713ce9a75f74e03..cebd0a4d2890c892d5a442eaa2f52b1884f011d1 100644
+--- a/crates/runtime-desktop/src/music/lyrics/pace.rs
++++ b/crates/runtime-desktop/src/music/lyrics/pace.rs
+@@ -14,6 +14,8 @@ pub struct Pace {
+    pub glides: Duration,
+    pub fills:  Duration,
+    pub calm:   Duration,
++   pub film:   Duration,
++   pub flows:  Duration,
+    pub drifts: bool,
+ }
+ 
+@@ -21,17 +23,22 @@ const FULL: Pace = Pace {
+    glides: Duration::from_millis(25),
+    fills:  Duration::from_millis(62),
+    calm:   Duration::from_millis(125),
++   film:   Duration::from_micros(9_500),
++   flows:  Duration::from_millis(30),
+    drifts: true,
+ };
+ const SAVING: Pace = Pace {
+    glides: Duration::from_millis(33),
+    fills:  Duration::from_millis(110),
+    calm:   Duration::from_millis(330),
++   film:   Duration::from_millis(28),
++   flows:  Duration::from_millis(66),
+    drifts: false,
+ };
+ 
+ static WINDOW: AtomicIsize = AtomicIsize::new(0);
+ static SAVES: AtomicBool = AtomicBool::new(false);
++static SEES: AtomicBool = AtomicBool::new(true);
+ 
+ pub fn now() -> Pace {
+    if SAVES.load(Ordering::Relaxed) {
+@@ -41,6 +48,10 @@ pub fn now() -> Pace {
+    }
+ }
+ 
++pub fn sees() -> bool {
++   SEES.load(Ordering::Relaxed)
++}
++
+ pub fn watches(window: Option<isize>) {
+    WINDOW.store(window.unwrap_or(0), Ordering::Relaxed);
+ }
+@@ -51,5 +62,7 @@ pub fn look() -> bool {
+    let (battery, _) = crate::wallpaper::power();
+    let saves = battery || matches!(why, Some(Pause::Remote | Pause::FullScreen));
+    SAVES.store(saves, Ordering::Relaxed);
+-   !why.is_some_and(Pause::unseen)
++   let sees = !why.is_some_and(Pause::unseen);
++   SEES.store(sees, Ordering::Relaxed);
++   sees
+ }
+diff --git a/crates/runtime-desktop/src/music/lyrics/pulse.rs b/crates/runtime-desktop/src/music/lyrics/pulse.rs
+index 601efabb05eeee2abe4eb76b7b07cc7f1847b3bd..287940a4454c0032bb138ebd5749bdc40b3156fe 100644
+--- a/crates/runtime-desktop/src/music/lyrics/pulse.rs
++++ b/crates/runtime-desktop/src/music/lyrics/pulse.rs
+@@ -22,7 +22,14 @@ const LOOKS: Duration = Duration::from_secs(2);
+ const LOOKS_UNSEEN: Duration = Duration::from_millis(250);
+ const DRAWS_UNSEEN: Duration = Duration::from_secs(1);
+ 
+-pub struct Pulse(Sender<Instant>);
++#[derive(Clone, Copy)]
++enum Of {
++   View,
++   Film,
++}
++
++#[derive(Clone)]
++pub struct Pulse(Sender<(Of, Instant)>);
+ 
+ struct Eye {
+    sees:  bool,
+@@ -40,11 +47,14 @@ impl Eye {
+       }
+    }
+ 
+-   fn waits(&mut self, now: Instant) -> Option<Instant> {
++   fn looks(&mut self, now: Instant) {
+       if now >= self.again {
+          self.sees = pace::look();
+          self.again = now + if self.sees { LOOKS } else { LOOKS_UNSEEN };
+       }
++   }
++
++   fn waits(&mut self, now: Instant) -> Option<Instant> {
+       if !self.sees && now < self.drawn + DRAWS_UNSEEN {
+          return Some(self.again);
+       }
+@@ -55,14 +65,19 @@ impl Eye {
+ 
+ impl Pulse {
+    pub fn start() -> Option<Self> {
+-      let (tell, told) = mpsc::channel::<Instant>();
++      let (tell, told) = mpsc::channel::<(Of, Instant)>();
+       thread::Builder::new()
+          .name("plumecord-lyrics-pulse".to_owned())
+          .spawn(move || {
+             let mut eye = Eye::new();
+-            let mut next: Option<Instant> = None;
++            let mut due = [None::<Instant>; 2];
+             loop {
+-               let left = next.map(|next| next.saturating_duration_since(Instant::now()));
++               let next = due.into_iter().flatten().min();
++               let left = next.map(|next| {
++                  next
++                     .min(eye.again)
++                     .saturating_duration_since(Instant::now())
++               });
+                let heard = match left {
+                   None => told.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                   Some(left) if left < SHORT => {
+@@ -72,10 +87,25 @@ impl Pulse {
+                   Some(left) => told.recv_timeout(left),
+                };
+                match heard {
+-                  Ok(when) => next = Some(told.try_iter().last().unwrap_or(when)),
++                  Ok(heard) => {
++                     for (of, when) in std::iter::once(heard).chain(told.try_iter()) {
++                        due[of as usize] = Some(when);
++                     }
++                  },
+                   Err(RecvTimeoutError::Timeout) => {
+-                     next = eye.waits(Instant::now());
+-                     if next.is_none() {
++                     let now = Instant::now();
++                     eye.looks(now);
++                     if next.is_none_or(|next| next > now) {
++                        continue;
++                     }
++                     let waits = eye.waits(now);
++                     for due in due
++                        .iter_mut()
++                        .filter(|due| due.is_some_and(|due| due <= now))
++                     {
++                        *due = waits;
++                     }
++                     if waits.is_none() {
+                         redraw::invalidate(&[Target::Lyrics]);
+                      }
+                   },
+@@ -89,6 +119,10 @@ impl Pulse {
+    }
+ 
+    pub fn at(&self, when: Instant) {
+-      let _ = self.0.send(when);
++      let _ = self.0.send((Of::View, when));
++   }
++
++   pub fn film_at(&self, when: Instant) {
++      let _ = self.0.send((Of::Film, when));
+    }
+ }
+diff --git a/crates/runtime-desktop/src/music/lyrics/stage/mod.rs b/crates/runtime-desktop/src/music/lyrics/stage/mod.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d68f8a94d9304e9c4a4aa7d12487a0c8c2a3391d
+--- /dev/null
++++ b/crates/runtime-desktop/src/music/lyrics/stage/mod.rs
+@@ -0,0 +1,488 @@
++pub mod roll;
++mod sheet;
++mod show;
++mod sky;
++
++use std::{
++   mem::ManuallyDrop,
++   time::{
++      Duration,
++      Instant,
++   },
++};
++
++use windows::{
++   Win32::Graphics::{
++      Direct2D::{
++         CLSID_D2D1GaussianBlur,
++         Common::{
++            D2D_RECT_F,
++            D2D_SIZE_U,
++            D2D1_ALPHA_MODE_IGNORE,
++            D2D1_ALPHA_MODE_PREMULTIPLIED,
++            D2D1_COLOR_F,
++            D2D1_COMPOSITE_MODE_SOURCE_OVER,
++            D2D1_GRADIENT_STOP,
++            D2D1_PIXEL_FORMAT,
++         },
++         D2D1_ANTIALIAS_MODE_ALIASED,
++         D2D1_BITMAP_OPTIONS,
++         D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
++         D2D1_BITMAP_OPTIONS_NONE,
++         D2D1_BITMAP_OPTIONS_TARGET,
++         D2D1_BITMAP_PROPERTIES1,
++         D2D1_BUFFER_PRECISION_8BPC_UNORM,
++         D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
++         D2D1_COLOR_SPACE_SRGB,
++         D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
++         D2D1_EXTEND_MODE_CLAMP,
++         D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
++         D2D1_INTERPOLATION_MODE_LINEAR,
++         D2D1_LAYER_OPTIONS1_NONE,
++         D2D1_LAYER_PARAMETERS1,
++         D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
++         D2D1_PROPERTY_TYPE_FLOAT,
++         D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
++         D2D1CreateDevice,
++         ID2D1Bitmap1,
++         ID2D1DeviceContext,
++         ID2D1Effect,
++         ID2D1LinearGradientBrush,
++         ID2D1SolidColorBrush,
++      },
++      Direct3D11::{
++         D3D11_BIND_RENDER_TARGET,
++         D3D11_BIND_SHADER_RESOURCE,
++         D3D11_TEXTURE2D_DESC,
++         D3D11_USAGE_DEFAULT,
++         ID3D11Device,
++         ID3D11ShaderResourceView,
++      },
++      DirectWrite::{
++         DWRITE_FACTORY_TYPE_SHARED,
++         DWriteCreateFactory,
++         IDWriteFactory,
++      },
++      Dxgi::{
++         Common::{
++            DXGI_FORMAT,
++            DXGI_FORMAT_B8G8R8A8_UNORM,
++            DXGI_FORMAT_R16G16B16A16_FLOAT,
++            DXGI_SAMPLE_DESC,
++         },
++         IDXGIDevice,
++         IDXGISurface,
++      },
++   },
++   core::{
++      Interface as _,
++      Result,
++   },
++};
++use windows_numerics::{
++   Matrix3x2,
++   Vector2,
++};
++
++pub use self::{
++   show::{
++      Hit,
++      Show,
++      Song,
++   },
++   sky::Sky,
++};
++
++pub const EDGE: u32 = 1;
++const TOP: f32 = 0.10;
++const BOTTOM: f32 = 0.10;
++const DEEP: f32 = 0.44;
++
++pub struct Scene {
++   pub wide:     u32,
++   pub high:     u32,
++   pub scale:    f32,
++   pub words_at: [f32; 4],
++   pub font:     f32,
++   pub stands:   f32,
++   pub on:       [f32; 4],
++   pub page:     [f32; 4],
++   pub cover:    f32,
++   pub at:       u32,
++   pub rate:     f32,
++   pub moves:    bool,
++   pub readings: bool,
++   pub pointer:  Option<[f32; 2]>,
++   pub calm:     Duration,
++   pub now:      Instant,
++}
++
++impl Scene {
++   pub fn runs(&self) -> bool {
++      self.rate > 0.0
++   }
++}
++
++struct Target {
++   wide:   u32,
++   high:   u32,
++   view:   ID3D11ShaderResourceView,
++   bitmap: ID2D1Bitmap1,
++}
++
++pub struct Tools {
++   pub context: ID2D1DeviceContext,
++   pub write:   IDWriteFactory,
++   blur:        ID2D1Effect,
++   pub ink:     ID2D1SolidColorBrush,
++   pub light:   ID2D1LinearGradientBrush,
++}
++
++pub struct Stage {
++   device: ID3D11Device,
++   tools:  Tools,
++   target: Option<Target>,
++}
++
++pub const fn rect(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
++   D2D_RECT_F {
++      left,
++      top,
++      right,
++      bottom,
++   }
++}
++
++pub const fn color([r, g, b, a]: [f32; 4]) -> D2D1_COLOR_F {
++   D2D1_COLOR_F { r, g, b, a }
++}
++
++pub const fn scaled(by: f32, [x, y]: [f32; 2], [left, top]: [f32; 2]) -> Matrix3x2 {
++   Matrix3x2 {
++      M11: by,
++      M12: 0.0,
++      M21: 0.0,
++      M22: by,
++      M31: x - by * x + left,
++      M32: y - by * y + top,
++   }
++}
++
++pub fn smooth(share: f32) -> f32 {
++   let share = share.clamp(0.0, 1.0);
++   share * share * 2.0f32.mul_add(-share, 3.0)
++}
++
++fn properties(
++   format: DXGI_FORMAT,
++   ignore: bool,
++   options: D2D1_BITMAP_OPTIONS,
++) -> D2D1_BITMAP_PROPERTIES1 {
++   D2D1_BITMAP_PROPERTIES1 {
++      pixelFormat:   D2D1_PIXEL_FORMAT {
++         format,
++         alphaMode: if ignore {
++            D2D1_ALPHA_MODE_IGNORE
++         } else {
++            D2D1_ALPHA_MODE_PREMULTIPLIED
++         },
++      },
++      dpiX:          96.0,
++      dpiY:          96.0,
++      bitmapOptions: options,
++      colorContext:  ManuallyDrop::new(None),
++   }
++}
++
++impl Tools {
++   fn new(device: &ID3D11Device) -> Result<Self> {
++      // SAFETY: Direct2D calls on objects this makes, on the thread that draws.
++      unsafe {
++         let made = D2D1CreateDevice(&device.cast::<IDXGIDevice>()?, None)?;
++         let context = made.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
++         context.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
++         let blur = context.CreateEffect(&CLSID_D2D1GaussianBlur)?;
++         let ink = context.CreateSolidColorBrush(&color([1.0; 4]), None)?;
++         let light = Self::falling(&context, [1.0; 4])?;
++         Ok(Self {
++            write: DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?,
++            context,
++            blur,
++            ink,
++            light,
++         })
++      }
++   }
++
++   fn gradient(
++      context: &ID2D1DeviceContext,
++      stops: impl Iterator<Item = (f32, [f32; 4])>,
++   ) -> Result<ID2D1LinearGradientBrush> {
++      let stops = stops
++         .map(|(position, mix)| {
++            D2D1_GRADIENT_STOP {
++               position,
++               color: color(mix),
++            }
++         })
++         .collect::<Vec<_>>();
++      // SAFETY: the caller's live context.
++      unsafe {
++         let stops = context.CreateGradientStopCollection(
++            &stops,
++            D2D1_COLOR_SPACE_SRGB,
++            D2D1_COLOR_SPACE_SRGB,
++            D2D1_BUFFER_PRECISION_8BPC_UNORM,
++            D2D1_EXTEND_MODE_CLAMP,
++            D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
++         )?;
++         context.CreateLinearGradientBrush(
++            &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
++               startPoint: Vector2::default(),
++               endPoint:   Vector2 { X: 1.0, Y: 0.0 },
++            },
++            None,
++            &stops,
++         )
++      }
++   }
++
++   fn falling(
++      context: &ID2D1DeviceContext,
++      [r, g, b, a]: [f32; 4],
++   ) -> Result<ID2D1LinearGradientBrush> {
++      Self::gradient(
++         context,
++         (0_u8..=8).map(|step| {
++            let at = f32::from(step) / 8.0;
++            (at, [r, g, b, a * smooth(1.0 - at)])
++         }),
++      )
++   }
++
++   pub fn ends(&self, deep: f32) -> Result<ID2D1LinearGradientBrush> {
++      let long = (DEEP - BOTTOM).mul_add(deep, BOTTOM);
++      let top = (0_u8..=6).map(|step| {
++         let at = f32::from(step) / 6.0;
++         (TOP * at, [1.0, 1.0, 1.0, smooth(at)])
++      });
++      let bottom = (0_u8..=6).map(|step| {
++         let at = f32::from(step) / 6.0;
++         let falls = (1.0 - at - smooth(1.0 - at)).mul_add(deep, smooth(1.0 - at));
++         (long.mul_add(at, 1.0 - long), [1.0, 1.0, 1.0, falls])
++      });
++      Self::gradient(&self.context, top.chain(bottom))
++   }
++
++   pub fn dye(&mut self, on: [f32; 4]) -> Result<()> {
++      self.light = Self::falling(&self.context, on)?;
++      // SAFETY: a live brush.
++      unsafe { self.ink.SetColor(&color(on)) };
++      Ok(())
++   }
++
++   pub fn picture(&self, wide: u32, high: u32, pixels: Option<&[u8]>) -> Result<ID2D1Bitmap1> {
++      let size = D2D_SIZE_U {
++         width:  wide,
++         height: high,
++      };
++      let right = pixels.is_none_or(|all| all.len() == wide as usize * high as usize * 4);
++      let from = pixels.filter(|_| right).map(|all| all.as_ptr().cast());
++      let options = if from.is_some() {
++         D2D1_BITMAP_OPTIONS_NONE
++      } else {
++         D2D1_BITMAP_OPTIONS_TARGET
++      };
++      // SAFETY: the pixels hold as many rows as the size says, checked above.
++      unsafe {
++         self.context.CreateBitmap(
++            size,
++            from,
++            wide * 4,
++            &properties(DXGI_FORMAT_B8G8R8A8_UNORM, false, options),
++         )
++      }
++   }
++
++   pub fn fine(&self, wide: u32, high: u32) -> Result<ID2D1Bitmap1> {
++      let size = D2D_SIZE_U {
++         width:  wide,
++         height: high,
++      };
++      let how = properties(
++         DXGI_FORMAT_R16G16B16A16_FLOAT,
++         false,
++         D2D1_BITMAP_OPTIONS_TARGET,
++      );
++      // SAFETY: the live context, and no pixels to read.
++      unsafe { self.context.CreateBitmap(size, None, 0, &raw const how) }
++   }
++
++   pub fn onto<T>(&self, picture: &ID2D1Bitmap1, draw: impl FnOnce() -> T) -> T {
++      // SAFETY: a live context between BeginDraw and EndDraw, which gets its
++      // target and its place back.
++      unsafe {
++         let before = self.context.GetTarget();
++         let mut place = Matrix3x2::default();
++         self.context.GetTransform(&raw mut place);
++         self.context.SetTarget(picture);
++         self.context.SetTransform(&Matrix3x2::identity());
++         self.context.Clear(Some(&color([0.0; 4])));
++         let done = draw();
++         self.context.SetTarget(before.ok().as_ref());
++         self.context.SetTransform(&raw const place);
++         done
++      }
++   }
++
++   pub fn finish(&self) -> Result<()> {
++      // SAFETY: a live context between BeginDraw and EndDraw. A blur reads a
++      // picture as it was before the commands still waiting here.
++      unsafe { self.context.Flush(None, None) }
++   }
++
++   pub fn blurred(&self, from: &ID2D1Bitmap1, into: &ID2D1Bitmap1, by: f32) -> Result<()> {
++      // SAFETY: live pictures of this context. The effect lets go of its input
++      // before this returns.
++      unsafe {
++         self.blur.SetInput(0, from, true);
++         self.blur.SetValue(
++            D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0.cast_unsigned(),
++            D2D1_PROPERTY_TYPE_FLOAT,
++            &by.to_ne_bytes(),
++         )?;
++         let output = self.blur.GetOutput()?;
++         self.onto(into, || {
++            self.context.DrawImage(
++               &output,
++               None,
++               None,
++               D2D1_INTERPOLATION_MODE_LINEAR,
++               D2D1_COMPOSITE_MODE_SOURCE_OVER,
++            );
++         });
++         self.blur.SetInput(0, None, true);
++      }
++      Ok(())
++   }
++
++   pub fn faded(&self, ends: &ID2D1LinearGradientBrush, at: D2D_RECT_F, draw: impl FnOnce()) {
++      let layer = D2D1_LAYER_PARAMETERS1 {
++         contentBounds:     at,
++         geometricMask:     ManuallyDrop::new(None),
++         maskAntialiasMode: D2D1_ANTIALIAS_MODE_ALIASED,
++         maskTransform:     Matrix3x2::identity(),
++         opacity:           1.0,
++         opacityBrush:      ManuallyDrop::new(ends.cast().ok()),
++         layerOptions:      D2D1_LAYER_OPTIONS1_NONE,
++      };
++      // SAFETY: a live brush and context, and the layer is taken off again.
++      unsafe {
++         ends.SetStartPoint(sky::point(0.0, at.top));
++         ends.SetEndPoint(sky::point(0.0, at.bottom));
++         self.context.PushLayer(&raw const layer, None);
++         draw();
++         self.context.PopLayer();
++      }
++      drop(ManuallyDrop::into_inner(layer.opacityBrush));
++   }
++}
++
++impl Stage {
++   pub fn new(device: &ID3D11Device) -> Result<Self> {
++      Ok(Self {
++         tools:  Tools::new(device)?,
++         device: device.clone(),
++         target: None,
++      })
++   }
++
++   pub fn is_on(&self, device: &ID3D11Device) -> bool {
++      self.device == *device
++   }
++
++   fn aim(&mut self, wide: u32, high: u32) -> Result<()> {
++      if self
++         .target
++         .as_ref()
++         .is_some_and(|target| target.wide == wide && target.high == high)
++      {
++         return Ok(());
++      }
++      self.target = None;
++      let desc = D3D11_TEXTURE2D_DESC {
++         Width: wide + 2 * EDGE,
++         Height: high + 2 * EDGE,
++         MipLevels: 1,
++         ArraySize: 1,
++         Format: DXGI_FORMAT_B8G8R8A8_UNORM,
++         SampleDesc: DXGI_SAMPLE_DESC {
++            Count:   1,
++            Quality: 0,
++         },
++         Usage: D3D11_USAGE_DEFAULT,
++         BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0).cast_unsigned(),
++         ..Default::default()
++      };
++      let (mut texture, mut view) = (None, None);
++      // SAFETY: the live device, and places for what it makes on this stack.
++      unsafe {
++         self
++            .device
++            .CreateTexture2D(&raw const desc, None, Some(&raw mut texture))?;
++         let texture = texture.ok_or_else(windows::core::Error::empty)?;
++         self
++            .device
++            .CreateShaderResourceView(&texture, None, Some(&raw mut view))?;
++         let bitmap = self.tools.context.CreateBitmapFromDxgiSurface(
++            &texture.cast::<IDXGISurface>()?,
++            Some(&properties(
++               DXGI_FORMAT_B8G8R8A8_UNORM,
++               true,
++               D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
++            )),
++         )?;
++         self.target = Some(Target {
++            wide,
++            high,
++            view: view.ok_or_else(windows::core::Error::empty)?,
++            bitmap,
++         });
++      }
++      Ok(())
++   }
++
++   pub fn view(&self) -> Option<&ID3D11ShaderResourceView> {
++      self.target.as_ref().map(|target| &target.view)
++   }
++
++   pub fn draw(
++      &mut self,
++      scene: &Scene,
++      sky: &mut Sky,
++      show: Option<&mut Show>,
++   ) -> Result<Option<Instant>> {
++      self.aim(scene.wide.max(1), scene.high.max(1))?;
++      let Some(target) = &self.target else {
++         return Ok(None);
++      };
++      // SAFETY: the live context, which ends what it begins and lets go of the
++      // target.
++      unsafe {
++         self.tools.context.BeginDraw();
++         self.tools.context.SetTarget(&target.bitmap);
++         #[expect(clippy::cast_precision_loss, reason = "one pixel")]
++         let edge = EDGE as f32;
++         self
++            .tools
++            .context
++            .SetTransform(&Matrix3x2::translation(edge, edge));
++         self.tools.context.Clear(Some(&color(scene.page)));
++         let below = sky.draw(&self.tools, scene);
++         let above = show.map_or(Ok(None), |show| show.draw(&mut self.tools, scene));
++         self.tools.context.SetTarget(None);
++         self.tools.context.EndDraw(None, None)?;
++         Ok([below?, above?].into_iter().flatten().min())
++      }
++   }
++}
+diff --git a/crates/runtime-desktop/src/music/lyrics/roll.rs b/crates/runtime-desktop/src/music/lyrics/stage/roll.rs
+similarity index 85%
+rename from crates/runtime-desktop/src/music/lyrics/roll.rs
+rename to crates/runtime-desktop/src/music/lyrics/stage/roll.rs
+index 2276b4f6264e6c462b1d7cba4218d8e4bc4e1af7..5b8931e7d29746be1a459a51c86d0b37edcc7197 100644
+--- a/crates/runtime-desktop/src/music/lyrics/roll.rs
++++ b/crates/runtime-desktop/src/music/lyrics/stage/roll.rs
+@@ -9,7 +9,8 @@ use std::{
+ const LONGEST_STEP: f32 = 0.12;
+ const PARTS: f32 = 200.0;
+ const APART: f32 = 0.05;
+-const LESS_APART: f32 = 0.93;
++const LESS_APART: f32 = 0.97;
++const GLIDES: f32 = 420.0;
+ const FREE: Duration = Duration::from_millis(3_500);
+ const NEAR: f32 = 0.35;
+ const SETTLED: f32 = 0.4;
+@@ -58,18 +59,30 @@ impl Roll {
+       }
+       aim.tops.clone_into(&mut self.tops);
+       self.high = aim.high;
+-      self.stand = aim.high * aim.share;
+-      self.focus = aim.focus.min(aim.tops.len().saturating_sub(1));
+-      self.pull = if aim.soft {
+-         90.0
++      self.stand = (aim.high * aim.share).round();
++      let before = std::mem::replace(
++         &mut self.focus,
++         aim.focus.min(aim.tops.len().saturating_sub(1)),
++      );
++      if self.free.is_some() && !aim.jumps {
++         let top = |row: usize| aim.tops.get(row).copied().unwrap_or_default();
++         self.off += top(before) - top(self.focus);
+       } else {
+-         (520.0 / aim.gap.max(1.6)).clamp(100.0, 210.0)
+-      };
+-      self.brake = 2.0 * self.pull.sqrt() * if aim.soft { 0.9 } else { 0.94 };
++         self.pulls(if aim.soft {
++            90.0
++         } else {
++            (300.0 / aim.gap.max(1.6)).clamp(120.0, 150.0)
++         });
++      }
+       self.still = aim.still;
+       self.settle(new || aim.jumps || aim.still);
+    }
+ 
++   fn pulls(&mut self, pull: f32) {
++      self.pull = pull;
++      self.brake = 1.8 * pull.sqrt();
++   }
++
+    pub fn measured(&mut self, tops: &[f32], glides: bool) {
+       tops.clone_into(&mut self.tops);
+       let Some(focus) = tops.get(self.focus) else {
+@@ -123,13 +136,19 @@ impl Roll {
+    pub fn roam(&mut self, by: f32, timed: bool, now: Instant) {
+       self.free = timed.then(|| now + FREE);
+       self.off += by;
+-      self.settle(true);
++      self.pull = GLIDES;
++      self.brake = 2.0 * GLIDES.sqrt();
++      self.settle(self.still);
++      for spring in &mut self.springs {
++         spring.waits = 0.0;
++      }
+    }
+ 
+    pub fn home(&mut self) -> bool {
+       self.off = 0.0;
+       let was = self.free.take().is_some();
+       if was {
++         self.pulls(120.0);
+          self.settle(self.still);
+       }
+       was
+diff --git a/crates/runtime-desktop/src/music/lyrics/stage/sheet.rs b/crates/runtime-desktop/src/music/lyrics/stage/sheet.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4f3d267ba0eb6373a54369bfb23b090d58a0976d
+--- /dev/null
++++ b/crates/runtime-desktop/src/music/lyrics/stage/sheet.rs
+@@ -0,0 +1,810 @@
++use std::ops::Range;
++
++use plumecord_lyrics::{
++   Cell,
++   Swell,
++};
++use windows::{
++   Win32::Graphics::{
++      Direct2D::{
++         Common::D2D_RECT_F,
++         D2D1_ANTIALIAS_MODE_ALIASED,
++         D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
++         D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
++         D2D1_INTERPOLATION_MODE_LINEAR,
++         ID2D1Bitmap1,
++      },
++      DirectWrite::{
++         DWRITE_FONT_STRETCH_NORMAL,
++         DWRITE_FONT_STYLE_NORMAL,
++         DWRITE_FONT_WEIGHT,
++         DWRITE_HIT_TEST_METRICS,
++         DWRITE_LINE_SPACING_METHOD_UNIFORM,
++         DWRITE_READING_DIRECTION_RIGHT_TO_LEFT,
++         DWRITE_TEXT_ALIGNMENT_TRAILING,
++         DWRITE_TEXT_METRICS,
++         IDWriteFontCollection,
++         IDWriteTextFormat,
++         IDWriteTextLayout,
++      },
++   },
++   core::{
++      BOOL,
++      PCWSTR,
++      Result,
++      w,
++   },
++};
++use windows_numerics::Matrix3x2;
++
++use super::{
++   Tools,
++   rect,
++   scaled,
++   sky::point,
++   smooth,
++};
++
++const FAMILIES: [PCWSTR; 2] = [w!("Segoe UI Variable Display"), w!("Segoe UI")];
++const LINE: f32 = 1.22;
++const BASE: f32 = 0.955;
++const PADS: f32 = 0.42;
++const SOFT: f32 = 0.85;
++const GLOWS: f32 = 0.14;
++const GLOW: f32 = 0.5;
++const JOINS: u32 = 50;
++const STANDS_ON: f32 = 0.32;
++const LAID: f32 = 100_000.0;
++const MOST_BOXES: usize = 64;
++
++#[derive(Clone, Copy)]
++pub struct Face {
++   pub size:   f32,
++   pub weight: i32,
++   pub line:   f32,
++}
++
++#[derive(Clone, Copy)]
++pub struct Way {
++   pub right:     bool,
++   pub backwards: bool,
++}
++
++impl Way {
++   pub const fn to_the_right(self) -> bool {
++      self.right != self.backwards
++   }
++}
++
++struct Part {
++   piece: usize,
++   along: Range<f32>,
++   share: Range<f32>,
++}
++
++struct Letter {
++   at:    [f32; 2],
++   slot:  D2D_RECT_F,
++   along: Range<f32>,
++   wide:  f32,
++}
++
++struct Segment {
++   cell:      usize,
++   at:        D2D_RECT_F,
++   backwards: bool,
++   parts:     Vec<Part>,
++   letters:   Vec<Letter>,
++   run:       Run,
++}
++
++/// Where a word lies in the words the light runs through without a stop.
++#[derive(Clone, Copy, Default)]
++struct Run {
++   first: usize,
++   from:  f32,
++   to:    f32,
++   long:  f32,
++}
++
++pub struct Sheet {
++   layout:   IDWriteTextLayout,
++   face:     Face,
++   pub wide: f32,
++   pub high: f32,
++   cells:    Vec<Cell>,
++   segments: Vec<Segment>,
++   slots:    Vec<(String, D2D_RECT_F)>,
++   room:     [f32; 2],
++   sharp:    Option<ID2D1Bitmap1>,
++   soft:     Option<(f32, ID2D1Bitmap1)>,
++   apart:    Option<(ID2D1Bitmap1, ID2D1Bitmap1)>,
++}
++
++pub struct Ink {
++   pub at:    u32,
++   pub lit:   f32,
++   pub dim:   f32,
++   pub rises: f32,
++   pub moves: bool,
++   pub blur:  f32,
++}
++
++fn wide_text(text: &str) -> Vec<u16> {
++   text.encode_utf16().collect()
++}
++
++fn format(tools: &Tools, face: Face) -> Result<IDWriteTextFormat> {
++   // SAFETY: DirectWrite calls with names that end in a zero, and places for
++   // what they tell on this stack.
++   unsafe {
++      let mut fonts: Option<IDWriteFontCollection> = None;
++      tools.write.GetSystemFontCollection(&raw mut fonts, false)?;
++      let there = |name: &PCWSTR| {
++         let (mut at, mut exists) = (0, BOOL::default());
++         fonts.as_ref().is_some_and(|fonts| {
++            fonts
++               .FindFamilyName(*name, &raw mut at, &raw mut exists)
++               .is_ok()
++               && exists.as_bool()
++         })
++      };
++      let family = FAMILIES.into_iter().find(there).unwrap_or(FAMILIES[1]);
++      let format = tools.write.CreateTextFormat(
++         family,
++         None,
++         DWRITE_FONT_WEIGHT(face.weight),
++         DWRITE_FONT_STYLE_NORMAL,
++         DWRITE_FONT_STRETCH_NORMAL,
++         face.size,
++         w!(""),
++      )?;
++      format.SetLineSpacing(
++         DWRITE_LINE_SPACING_METHOD_UNIFORM,
++         face.line,
++         (BASE - LINE / 2.0).mul_add(face.size, face.line / 2.0),
++      )?;
++      Ok(format)
++   }
++}
++
++impl Face {
++   pub fn new(size: f32, weight: i32) -> Self {
++      Self {
++         size,
++         weight,
++         line: (LINE * size).round(),
++      }
++   }
++
++   fn base(self) -> f32 {
++      (BASE - LINE / 2.0).mul_add(self.size, self.line / 2.0)
++   }
++}
++
++fn told(layout: &IDWriteTextLayout) -> Result<DWRITE_TEXT_METRICS> {
++   let mut told = DWRITE_TEXT_METRICS::default();
++   // SAFETY: a live layout, and a place for what it tells on this stack.
++   unsafe { layout.GetMetrics(&raw mut told) }.map(|()| told)
++}
++
++fn balance(layout: &IDWriteTextLayout, most: f32) -> Result<f32> {
++   const STEPS: u8 = 7;
++   let whole = told(layout)?;
++   if whole.lineCount < 2 {
++      return Ok(whole.width);
++   }
++   let (mut low, mut high) = (most / 2.0, most);
++   for _ in 0..STEPS {
++      let middle = f32::midpoint(low, high);
++      // SAFETY: a live layout.
++      unsafe { layout.SetMaxWidth(middle)? };
++      let now = told(layout)?;
++      if now.lineCount == whole.lineCount && now.width <= middle + 0.5 {
++         high = middle;
++      } else {
++         low = middle;
++      }
++   }
++   // SAFETY: as above.
++   unsafe { layout.SetMaxWidth(high)? };
++   Ok(told(layout)?.width)
++}
++
++fn boxes(layout: &IDWriteTextLayout, from: u32, long: u32) -> Vec<DWRITE_HIT_TEST_METRICS> {
++   let mut boxes = [DWRITE_HIT_TEST_METRICS::default(); MOST_BOXES];
++   let mut count = 0;
++   // SAFETY: a live layout, and as many places as the slice says.
++   let told =
++      unsafe { layout.HitTestTextRange(from, long, 0.0, 0.0, Some(&mut boxes), &raw mut count) };
++   if told.is_err() {
++      return Vec::new();
++   }
++   boxes[..(count as usize).min(MOST_BOXES)].to_vec()
++}
++
++impl Sheet {
++   pub fn new(
++      tools: &Tools,
++      cells: Vec<Cell>,
++      parted: bool,
++      face: Face,
++      most: f32,
++      way: Way,
++   ) -> Result<Self> {
++      let mut text = String::new();
++      let mut spans = Vec::new();
++      let mut at = 0;
++      for (number, cell) in cells.iter().enumerate() {
++         for (piece, part) in cell.pieces.iter().enumerate() {
++            let long = u32::try_from(part.text.encode_utf16().count()).unwrap_or(0);
++            spans.push((number, piece, at, long));
++            text.push_str(&part.text);
++            at += long;
++         }
++         if cell.space {
++            text.push(' ');
++            at += 1;
++         }
++      }
++      let format = format(tools, face)?;
++      // SAFETY: DirectWrite calls on what was just made.
++      let layout = unsafe {
++         let layout =
++            tools
++               .write
++               .CreateTextLayout(&wide_text(&text), &format, most.max(1.0), LAID)?;
++         if way.backwards {
++            layout.SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT)?;
++         }
++         layout
++      };
++      let wide = balance(&layout, most.max(1.0))?.ceil() + 1.0;
++      // SAFETY: as above.
++      unsafe {
++         layout.SetMaxWidth(wide)?;
++         if way.right {
++            layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
++         }
++      }
++      let high = told(&layout)?.height.ceil();
++      let mut sheet = Self {
++         layout,
++         face,
++         wide,
++         high,
++         cells,
++         segments: Vec::new(),
++         slots: Vec::new(),
++         room: [0.0; 2],
++         sharp: None,
++         soft: None,
++         apart: None,
++      };
++      if parted {
++         sheet.part(&spans);
++         sheet.join();
++         sheet.spell(tools, face)?;
++      }
++      Ok(sheet)
++   }
++
++   fn part(&mut self, spans: &[(usize, usize, u32, u32)]) {
++      for &(cell, piece, from, long) in spans {
++         let boxes = boxes(&self.layout, from, long);
++         let all = boxes.iter().map(|at| at.width).sum::<f32>().max(0.01);
++         let mut before = 0.0;
++         for at in boxes {
++            let share = before / all..(before + at.width) / all;
++            before += at.width;
++            let place = rect(at.left, at.top, at.left + at.width, at.top + at.height);
++            let backwards = at.bidiLevel % 2 == 1;
++            let joins = self.segments.last_mut().filter(|last| {
++               last.cell == cell
++                  && (last.at.top - place.top).abs() < 1.0
++                  && last.backwards == backwards
++            });
++            let segment = if let Some(last) = joins {
++               last.at.left = last.at.left.min(place.left);
++               last.at.right = last.at.right.max(place.right);
++               last
++            } else {
++               self.segments.push(Segment {
++                  cell,
++                  at: place,
++                  backwards,
++                  parts: Vec::new(),
++                  letters: Vec::new(),
++                  run: Run::default(),
++               });
++               let last = self.segments.len() - 1;
++               &mut self.segments[last]
++            };
++            let start = segment.parts.last().map_or(0.0, |part| part.along.end);
++            segment.parts.push(Part {
++               piece,
++               along: start..start + at.width,
++               share,
++            });
++         }
++      }
++   }
++
++   fn join(&mut self) {
++      let mut first = 0;
++      while first < self.segments.len() {
++         let head = &self.segments[first];
++         let (top, backwards) = (head.at.top, head.backwards);
++         let mut last = first;
++         while let Some(next) = self.segments.get(last + 1) {
++            let before = &self.segments[last];
++            let gap = self.cells[next.cell]
++               .start()
++               .saturating_sub(self.cells[before.cell].end());
++            let follows = if backwards {
++               next.at.right <= before.at.left + 1.0
++            } else {
++               next.at.left >= before.at.right - 1.0
++            };
++            let parted = (next.at.top - top).abs() >= 1.0 || next.backwards != backwards;
++            if parted || !follows || gap > JOINS {
++               break;
++            }
++            last += 1;
++         }
++         let far = |segment: &Segment, end: bool| {
++            let head = &self.segments[first].at;
++            match (backwards, end) {
++               (false, false) => segment.at.left - head.left,
++               (false, true) => segment.at.right - head.left,
++               (true, false) => head.right - segment.at.right,
++               (true, true) => head.right - segment.at.left,
++            }
++         };
++         let long = far(&self.segments[last], true);
++         let runs = (first..=last)
++            .map(|at| {
++               let to = if at == last {
++                  long
++               } else {
++                  far(&self.segments[at + 1], false)
++               };
++               Run {
++                  first,
++                  from: far(&self.segments[at], false),
++                  to,
++                  long,
++               }
++            })
++            .collect::<Vec<_>>();
++         for (segment, run) in self.segments[first..].iter_mut().zip(runs) {
++            segment.run = run;
++         }
++         first = last + 1;
++      }
++   }
++
++   fn sung(&self, segment: &Segment, at: u32) -> f32 {
++      let cell = &self.cells[segment.cell];
++      let long = segment.at.right - segment.at.left;
++      let sung = segment.parts.iter().fold(0.0f32, |sung, part| {
++         let share = cell.pieces[part.piece].sung(at);
++         let inside = (share - part.share.start) / (part.share.end - part.share.start).max(1.0e-4);
++         if inside <= 0.0 {
++            return sung;
++         }
++         let long = part.along.end - part.along.start;
++         sung.max(inside.min(1.0).mul_add(long, part.along.start))
++      });
++      (sung / long.max(0.01)).clamp(0.0, 1.0)
++   }
++
++   /// Where the light ends in each word, seen from the word's own start.
++   fn lights(&self, at: u32, soft: f32) -> Vec<f32> {
++      let mut ends = Vec::with_capacity(self.segments.len());
++      let mut from = 0;
++      while let Some(head) = self.segments.get(from) {
++         let run = &self.segments[from..];
++         let run = &run[..run
++            .iter()
++            .position(|segment| segment.run.first != head.run.first)
++            .unwrap_or(run.len())];
++         let reached = run.iter().fold(0.0f32, |reached, segment| {
++            let share = self.sung(segment, at);
++            if share > 0.0 {
++               let Run { from, to, .. } = segment.run;
++               reached.max(share.mul_add(to - from, from))
++            } else {
++               reached
++            }
++         });
++         let share = reached / head.run.long.max(0.01);
++         let begins = soft.mul_add(-(1.0 - share), reached);
++         ends.extend(run.iter().map(|segment| begins - segment.run.from));
++         from += run.len();
++      }
++      ends
++   }
++
++   fn spell(&mut self, tools: &Tools, face: Face) -> Result<()> {
++      let pad = self.pad();
++      let format = format(tools, face)?;
++      let mut x = pad;
++      for segment in &mut self.segments {
++         let cell = &self.cells[segment.cell];
++         if !cell.held || segment.parts.len() != cell.pieces.len() {
++            continue;
++         }
++         let mut along = 0.0;
++         for (glyph, _) in cell.glyphs(0) {
++            let text = wide_text(&glyph);
++            // SAFETY: DirectWrite calls on what is made here.
++            let layout = unsafe { tools.write.CreateTextLayout(&text, &format, LAID, LAID)? };
++            let wide = told(&layout)?.widthIncludingTrailingWhitespace;
++            let slot = rect(x, pad, x + wide, pad + face.line);
++            segment.letters.push(Letter {
++               at: [along, segment.at.top],
++               slot,
++               along: along..along + wide,
++               wide,
++            });
++            self.slots.push((glyph, slot));
++            along += wide;
++            x += wide.ceil() + 2.0 * pad;
++         }
++         let real = segment.at.right - segment.at.left;
++         let fits = real / along.max(0.01);
++         for letter in &mut segment.letters {
++            letter.along = letter.along.start * fits..letter.along.end * fits;
++            letter.at[0] = if segment.backwards {
++               segment.at.right - letter.along.end
++            } else {
++               segment.at.left + letter.along.start
++            };
++         }
++      }
++      self.room = [x, 2.0f32.mul_add(pad, face.line)];
++      Ok(())
++   }
++
++   fn pad(&self) -> f32 {
++      (PADS * self.face.size).ceil() + 2.0
++   }
++
++   pub fn forget(&mut self) {
++      self.sharp = None;
++      self.soft = None;
++      self.apart = None;
++   }
++
++   #[expect(
++      clippy::cast_possible_truncation,
++      clippy::cast_sign_loss,
++      reason = "pixels of a line"
++   )]
++   fn ready(&mut self, tools: &Tools) -> Result<()> {
++      let pad = self.pad();
++      if self.sharp.is_none() {
++         let picture = tools.picture(
++            2.0f32.mul_add(pad, self.wide) as u32,
++            2.0f32.mul_add(pad, self.high) as u32,
++            None,
++         )?;
++         tools.onto(&picture, || {
++            // SAFETY: a live context between BeginDraw and EndDraw, and a live
++            // layout.
++            unsafe {
++               tools.context.DrawTextLayout(
++                  point(pad, pad),
++                  &self.layout,
++                  &tools.ink,
++                  D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
++               );
++            }
++         });
++         tools.finish()?;
++         self.sharp = Some(picture);
++      }
++      if self.apart.is_none() && !self.slots.is_empty() {
++         let size = self.room.map(|side| side.ceil() as u32);
++         let sharp = tools.picture(size[0], size[1], None)?;
++         let glow = tools.picture(size[0], size[1], None)?;
++         let format = format(tools, self.face)?;
++         let mut made: Result<()> = Ok(());
++         tools.onto(&sharp, || {
++            for (glyph, slot) in &self.slots {
++               // SAFETY: as above.
++               made = made.clone().and_then(|()| unsafe {
++                  let layout =
++                     tools
++                        .write
++                        .CreateTextLayout(&wide_text(glyph), &format, LAID, LAID)?;
++                  tools.context.DrawTextLayout(
++                     point(slot.left, slot.top),
++                     &layout,
++                     &tools.ink,
++                     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
++                  );
++                  Ok(())
++               });
++            }
++         });
++         made?;
++         tools.finish()?;
++         tools.blurred(&sharp, &glow, GLOWS * self.face.size)?;
++         self.apart = Some((sharp, glow));
++      }
++      Ok(())
++   }
++
++   fn softened(&mut self, tools: &Tools, blur: f32) -> Result<()> {
++      const STEP: f32 = 0.2;
++      let blur = (blur / STEP).round() * STEP;
++      if self
++         .soft
++         .as_ref()
++         .is_some_and(|(by, _)| (by - blur).abs() < 0.01)
++      {
++         return Ok(());
++      }
++      let Some(sharp) = &self.sharp else {
++         return Ok(());
++      };
++      let into = match self.soft.take() {
++         Some((_, picture)) => picture,
++         None => {
++            // SAFETY: a live picture.
++            let size = unsafe { sharp.GetPixelSize() };
++            tools.picture(size.width, size.height, None)?
++         },
++      };
++      tools.blurred(sharp, &into, blur)?;
++      self.soft = Some((blur, into));
++      Ok(())
++   }
++
++   fn begun(&self, at: u32) -> bool {
++      !self.segments.is_empty() && self.cells.first().map_or(0, Cell::start) < at
++   }
++
++   fn blurs(&self, at: u32, blur: f32) -> bool {
++      let done = self.cells.last().map_or(0, Cell::end) <= at;
++      blur >= 0.3 && (done || !self.begun(at))
++   }
++
++   pub fn prepare(&mut self, tools: &Tools, at: u32, blur: f32) -> Result<()> {
++      self.ready(tools)?;
++      if self.blurs(at, blur) {
++         self.softened(tools, blur)?;
++      }
++      Ok(())
++   }
++
++   pub fn draw(&self, tools: &Tools, place: &Matrix3x2, ink: &Ink) {
++      let begun = self.begun(ink.at);
++      let blurs = self.blurs(ink.at, ink.blur);
++      let pad = self.pad();
++      let whole = |picture: &ID2D1Bitmap1, up: f32, lit: f32| {
++         let at = rect(-pad, -pad, self.wide + pad, self.high + pad);
++         // SAFETY: a live picture of this context, between BeginDraw and
++         // EndDraw.
++         unsafe {
++            tools
++               .context
++               .SetTransform(&(Matrix3x2::translation(0.0, -up) * *place));
++            let from = rect(
++               0.0,
++               0.0,
++               2.0f32.mul_add(pad, self.wide),
++               2.0f32.mul_add(pad, self.high),
++            );
++            tools.context.DrawBitmap(
++               picture,
++               Some(&raw const at),
++               lit,
++               D2D1_INTERPOLATION_MODE_LINEAR,
++               Some(&raw const from),
++               None,
++            );
++         }
++      };
++      if let Some((_, soft)) = self.soft.as_ref().filter(|_| blurs) {
++         if begun {
++            whole(soft, self.lifted(0.05) * ink.rises, ink.lit);
++         } else if self.segments.is_empty() {
++            whole(soft, 0.0, ink.lit);
++         } else {
++            whole(soft, 0.0, ink.dim);
++         }
++         return;
++      }
++      let Some(sharp) = &self.sharp else {
++         return;
++      };
++      if self.segments.is_empty() {
++         whole(sharp, 0.0, ink.lit);
++         return;
++      }
++      let soft = SOFT * self.face.size;
++      let ends = if ink.moves {
++         self.lights(ink.at, soft)
++      } else {
++         self
++            .segments
++            .iter()
++            .map(|segment| {
++               if self.sung(segment, ink.at) > 0.0 {
++                  segment.at.right - segment.at.left
++               } else {
++                  -soft
++               }
++            })
++            .collect()
++      };
++      for (segment, begins) in self.segments.iter().zip(ends) {
++         self.word(tools, place, ink, sharp, segment, begins);
++      }
++   }
++
++   fn lifted(&self, share: f32) -> f32 {
++      share / 0.05 * (0.05 * self.face.size).round()
++   }
++
++   fn word(
++      &self,
++      tools: &Tools,
++      place: &Matrix3x2,
++      ink: &Ink,
++      sharp: &ID2D1Bitmap1,
++      segment: &Segment,
++      begins: f32,
++   ) {
++      let cell = &self.cells[segment.cell];
++      let long = segment.at.right - segment.at.left;
++      let soft = SOFT * self.face.size;
++      let pad = self.pad();
++      let share = if begins >= long - 0.01 {
++         1.0
++      } else if begins <= -soft {
++         0.0
++      } else {
++         0.5
++      };
++      let along = |far: f32| {
++         if segment.backwards {
++            segment.at.right - far
++         } else {
++            segment.at.left + far
++         }
++      };
++      let paint = |picture: &ID2D1Bitmap1, at: D2D_RECT_F, from: D2D_RECT_F, by: f32, all: f32| {
++         let over = |alpha: f32| {
++            // SAFETY: a live picture of this context, between BeginDraw and
++            // EndDraw.
++            unsafe {
++               tools.context.DrawBitmap(
++                  picture,
++                  Some(&raw const at),
++                  alpha,
++                  D2D1_INTERPOLATION_MODE_LINEAR,
++                  Some(&raw const from),
++                  None,
++               );
++            }
++         };
++         let (lit, dim) = (ink.lit * by, ink.dim * by);
++         if all >= 1.0 {
++            return over(lit);
++         }
++         if dim > 0.0 {
++            over(dim);
++         }
++         if all > 0.0 {
++            // SAFETY: as above, with a live brush. Masks need the plain edges.
++            unsafe {
++               tools
++                  .light
++                  .SetOpacity(((lit - dim) / (1.0 - dim).max(0.01)).clamp(0.0, 1.0));
++               tools.context.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
++               tools.context.FillOpacityMask(
++                  picture,
++                  &tools.light,
++                  Some(&raw const at),
++                  Some(&raw const from),
++               );
++               tools
++                  .context
++                  .SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
++            }
++         }
++      };
++      // SAFETY: a live brush.
++      let shine = |from: f32, to: f32| unsafe {
++         tools.light.SetStartPoint(point(from, 0.0));
++         tools.light.SetEndPoint(point(to, 0.0));
++      };
++      let onto = |place: Matrix3x2| {
++         // SAFETY: a live context.
++         unsafe { tools.context.SetTransform(&raw const place) };
++      };
++      shine(along(begins), along(begins + soft));
++      let letters = self
++         .apart
++         .as_ref()
++         .filter(|_| ink.moves && !segment.letters.is_empty());
++      let Some((letters, glow)) = letters else {
++         let at = segment.at;
++         let up = if ink.moves && !cell.held && cell.end() > cell.start() {
++            self.lifted(cell.lift(ink.at)) * ink.rises
++         } else {
++            0.0
++         };
++         onto(Matrix3x2::translation(0.0, -up) * *place);
++         let above = if at.top < 1.0 { pad } else { 0.0 };
++         let below = if at.bottom > self.high - 1.0 {
++            pad
++         } else {
++            0.0
++         };
++         let to = rect(at.left, at.top - above, at.right, at.bottom + below);
++         let from = rect(to.left + pad, to.top + pad, to.right + pad, to.bottom + pad);
++         paint(sharp, to, from, 1.0, share);
++         return;
++      };
++      for (number, letter) in segment.letters.iter().enumerate() {
++         let swell = cell.swell(number, ink.at);
++         let Swell {
++            grows,
++            lifts,
++            parts,
++         } = swell;
++         let size = self.face.size;
++         let middle = [
++            letter.wide / 2.0,
++            STANDS_ON.mul_add(-size, self.face.base()),
++         ];
++         let up = lifts * size * ink.rises;
++         let spot = scaled(1.0 + grows * ink.rises, middle, [
++            parts.mul_add(size, letter.at[0]),
++            letter.at[1] - up,
++         ]);
++         onto(spot * *place);
++         let bleeds = pad - 1.0;
++         let to = rect(
++            -bleeds,
++            -bleeds,
++            letter.wide + bleeds,
++            self.face.line + bleeds,
++         );
++         let from = rect(
++            letter.slot.left - bleeds,
++            letter.slot.top - bleeds,
++            letter.slot.right + bleeds,
++            letter.slot.bottom + bleeds,
++         );
++         let near = |far: f32| along(far) - letter.at[0];
++         shine(near(begins), near(begins + soft));
++         let done = (begins - letter.along.start + soft) / letter.wide.max(0.01);
++         let share = if begins >= letter.along.end {
++            1.0
++         } else {
++            done.clamp(0.0, 0.999)
++         };
++         let strong = smooth(grows / Swell::MOST) * GLOW * ink.rises;
++         if strong > 0.01 {
++            // SAFETY: as above.
++            unsafe {
++               tools.context.DrawBitmap(
++                  glow,
++                  Some(&raw const to),
++                  strong * ink.lit * smooth(done),
++                  D2D1_INTERPOLATION_MODE_LINEAR,
++                  Some(&raw const from),
++                  None,
++               );
++            }
++         }
++         paint(letters, to, from, 1.0, share);
++      }
++   }
++}
+diff --git a/crates/runtime-desktop/src/music/lyrics/stage/show.rs b/crates/runtime-desktop/src/music/lyrics/stage/show.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c1ba165bcb9a2660a88ef584c35325d9abec99d9
+--- /dev/null
++++ b/crates/runtime-desktop/src/music/lyrics/stage/show.rs
+@@ -0,0 +1,769 @@
++use std::{
++   f32::consts::PI,
++   sync::Arc,
++   time::{
++      Duration,
++      Instant,
++   },
++};
++
++use plumecord_lyrics::{
++   Lyrics,
++   Page,
++   Row,
++   Timing,
++   Unit,
++   Voice,
++   cells,
++};
++use windows::{
++   Win32::Graphics::Direct2D::{
++      D2D1_ELLIPSE,
++      D2D1_ROUNDED_RECT,
++      ID2D1LinearGradientBrush,
++   },
++   core::Result,
++};
++use windows_numerics::Matrix3x2;
++
++use super::{
++   Scene,
++   Tools,
++   rect,
++   roll::{
++      Aim,
++      Roll,
++   },
++   scaled,
++   sheet::{
++      Face,
++      Ink,
++      Sheet,
++      Way,
++   },
++   sky::point,
++   smooth,
++};
++
++const PAD: f32 = 12.0;
++const ROW_PAD: f32 = 0.42;
++const DOTS_ROW: f32 = 1.9;
++const DOT: f32 = 0.34;
++const COMING: f32 = 0.38;
++const LATER: f32 = 0.30;
++const SUNG: f32 = 0.27;
++const FREE: f32 = 0.55;
++const HOVERED: f32 = 0.75;
++const BACK_SIZE: f32 = 0.62;
++const BACK_GAP: f32 = 0.35;
++const BACK_LIGHT: f32 = 0.55;
++const LATIN_SIZE: f32 = 0.5;
++const LATIN_GAP: f32 = 0.16;
++const LATIN: f32 = 0.7;
++const ASIDE_ROOM: f32 = 0.12;
++const SMALLER: f32 = 0.035;
++const BLURS: f32 = 0.058;
++const BLURS_MORE: f32 = 0.029;
++const MOST_BLUR: f32 = 0.118;
++const BLURS_PAST: f32 = 0.088;
++const LIGHTS: f32 = 0.11;
++const DIMS: f32 = 0.20;
++const NEARS: f32 = 0.14;
++const CLEARS: f32 = 0.09;
++const OVERS: f32 = 0.07;
++const LONGEST_STEP: f32 = 0.1;
++const UNTIMED: f32 = 40.0;
++const SMALL: f32 = 13.0;
++
++pub struct Song {
++   pub lyrics: Lyrics,
++   pub page:   Page,
++   pub two:    bool,
++   pub source: String,
++   pub rights: String,
++   pub note:   String,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Hit {
++   Line(usize),
++   Source,
++}
++
++struct Verse {
++   main:  Sheet,
++   latin: Option<Sheet>,
++   back:  Option<Sheet>,
++   way:   Way,
++   aside: bool,
++   open:  bool,
++}
++
++enum Part {
++   Verse(Box<Verse>),
++   Break([u32; 3]),
++   Credit {
++      source: Box<Sheet>,
++      rights: Box<Sheet>,
++   },
++}
++
++struct Held {
++   part:  Part,
++   high:  f32,
++   light: f32,
++   dim:   f32,
++   near:  f32,
++   blur:  f32,
++   over:  f32,
++}
++
++#[derive(Clone, Copy, PartialEq)]
++struct Laid {
++   wide:     f32,
++   size:     f32,
++   scale:    f32,
++   readings: bool,
++   on:       [f32; 4],
++}
++
++pub struct Show {
++   song:  Arc<Song>,
++   laid:  Option<Laid>,
++   rows:  Vec<Held>,
++   note:  Option<Sheet>,
++   roll:  Roll,
++   focus: Option<usize>,
++   kept:  Option<usize>,
++   last:  Option<Instant>,
++   high:  f32,
++   deep:  f32,
++   ends:  Option<(f32, ID2D1LinearGradientBrush)>,
++}
++
++struct Rest {
++   passed: f32,
++   left:   f32,
++   third:  f32,
++}
++
++impl Rest {
++   #[expect(clippy::cast_precision_loss, reason = "a pause of a few seconds")]
++   fn new(starts: [u32; 3], at: u32) -> Self {
++      const LAST: f32 = 350.0;
++      let passed = at.saturating_sub(starts[0]) as f32;
++      let third = starts[1].saturating_sub(starts[0]).max(1) as f32;
++      Self {
++         passed,
++         left: 3.0f32.mul_add(third, LAST - passed),
++         third,
++      }
++   }
++
++   fn draw(&self, tools: &Tools, place: &Matrix3x2, size: f32, right: Option<f32>, moves: bool) {
++      const LARGE: f32 = 1.2;
++      const SWELLS: f32 = 1_000.0;
++      const SHRINKS: f32 = 300.0;
++      let fade = smooth((self.passed / 500.0).min(self.left / 500.0));
++      let breath = 0.15f32.mul_add(-(self.passed / 2_000.0 * PI).cos(), 1.05);
++      let swells = smooth((SWELLS + SHRINKS - self.left) / SWELLS);
++      let shrinks = smooth((SHRINKS - self.left) / SHRINKS);
++      let large = if moves {
++         let comes = 0.4f32.mul_add(smooth(self.passed / 500.0), 0.6);
++         let large = (LARGE - breath).mul_add(swells, breath);
++         (0.2 - LARGE).mul_add(shrinks, large) * comes
++      } else {
++         1.0
++      };
++      let (dot, apart) = (DOT * size, 0.62 * size);
++      let all = 2.0f32.mul_add(apart, dot);
++      let left = right.map_or(0.0, |wide| wide - all);
++      let middle = DOTS_ROW * size / 2.0;
++      let spot = scaled(large, [all / 2.0, middle], [left, 0.0]);
++      // SAFETY: a live context between BeginDraw and EndDraw, and a live brush,
++      // which gets its strength back.
++      unsafe {
++         tools.context.SetTransform(&(spot * *place));
++         for before in [0.0_f32, 1.0, 2.0] {
++            let share = smooth(self.passed / self.third - before);
++            tools.ink.SetOpacity(0.72f32.mul_add(share, 0.28) * fade);
++            tools.context.FillEllipse(
++               &D2D1_ELLIPSE {
++                  point:   point(before.mul_add(apart, dot / 2.0), middle),
++                  radiusX: dot / 2.0,
++                  radiusY: dot / 2.0,
++               },
++               &tools.ink,
++            );
++         }
++         tools.ink.SetOpacity(1.0);
++      }
++   }
++}
++
++fn plain(text: &str) -> Vec<plumecord_lyrics::Cell> {
++   cells(
++      &[Unit {
++         text: text.to_owned(),
++         ..Unit::default()
++      }],
++      true,
++   )
++}
++
++fn nears(now: &mut f32, wanted: f32, past: f32, lasts: f32) -> bool {
++   const DONE: f32 = 0.004;
++   let next = (*now - wanted).mul_add((-past / lasts).exp(), wanted);
++   *now = if (next - wanted).abs() < DONE {
++      wanted
++   } else {
++      next
++   };
++   *now != wanted
++}
++
++impl Verse {
++   fn high(&self, size: f32) -> f32 {
++      let latin = self
++         .latin
++         .as_ref()
++         .map_or(0.0, |latin| LATIN_GAP.mul_add(size, latin.high));
++      let back = self
++         .back
++         .as_ref()
++         .filter(|_| self.open)
++         .map_or(0.0, |back| BACK_GAP.mul_add(size, back.high));
++      (2.0f32.mul_add(ROW_PAD * size, self.main.high) + latin + back).ceil()
++   }
++
++   fn forget(&mut self) {
++      self.main.forget();
++      for sheet in [&mut self.latin, &mut self.back].into_iter().flatten() {
++         sheet.forget();
++      }
++   }
++}
++
++impl Show {
++   pub fn new(song: Arc<Song>) -> Self {
++      Self {
++         song,
++         laid: None,
++         rows: Vec::new(),
++         note: None,
++         roll: Roll::default(),
++         focus: None,
++         kept: None,
++         last: None,
++         high: 0.0,
++         deep: 1.0,
++         ends: None,
++      }
++   }
++
++   fn timed(&self) -> bool {
++      self.song.lyrics.timing != Timing::None
++   }
++
++   fn lay(&mut self, tools: &mut Tools, laid: Laid) -> Result<()> {
++      if self.laid.is_none_or(|before| before.on != laid.on) {
++         tools.dye(laid.on)?;
++      }
++      let song = Arc::clone(&self.song);
++      let units = song.lyrics.timing == Timing::Units;
++      let face = Face::new(laid.size, 700);
++      let inner = 2.0f32.mul_add(-PAD * laid.scale, laid.wide);
++      let kept = std::mem::take(&mut self.rows);
++      let states = |row: usize| {
++         kept.get(row).map_or([LATER, LATER, 0.0, 0.0], |held| {
++            [held.light, held.dim, held.near, held.blur]
++         })
++      };
++      let mut rows = Vec::new();
++      let tools = &*tools;
++      for (row, told) in song.page.rows().enumerate() {
++         let part = match told {
++            Row::Break { dots } => Part::Break(dots),
++            Row::Line(line) => {
++               let line = &song.lyrics.lines[line];
++               let way = Way {
++                  right:     line.voice == Voice::Second,
++                  backwards: line.is_backwards(),
++               };
++               let aside = song.two && line.voice != Voice::All;
++               let most = if aside {
++                  ASIDE_ROOM.mul_add(-laid.wide, inner)
++               } else {
++                  inner
++               };
++               let sheet = |units: &[Unit], text: &str, back: bool, parted: bool, face: Face| {
++                  let all = if parted {
++                     cells(units, back)
++                  } else {
++                     plain(text)
++                  };
++                  Sheet::new(tools, all, parted, face, most, way)
++               };
++               let main = sheet(&line.units, &line.text(), false, units, face)?;
++               let latin = line.latin.as_ref().filter(|_| laid.readings);
++               let latin = latin
++                  .map(|latin| {
++                     let face = Face::new(LATIN_SIZE * laid.size, 600);
++                     let way = Way {
++                        right:     way.to_the_right(),
++                        backwards: false,
++                     };
++                     Sheet::new(tools, plain(latin), false, face, most, way)
++                  })
++                  .transpose()?;
++               let back = (!line.back.is_empty())
++                  .then(|| {
++                     let face = Face::new(BACK_SIZE * laid.size, 600);
++                     sheet(&line.back, &line.back_text(), true, units, face)
++                  })
++                  .transpose()?;
++               Part::Verse(Box::new(Verse {
++                  main,
++                  latin,
++                  back,
++                  way,
++                  aside,
++                  open: !self.timed(),
++               }))
++            },
++         };
++         let [light, dim, near, blur] = states(row);
++         rows.push(Held {
++            part,
++            high: 0.0,
++            light,
++            dim,
++            near,
++            blur,
++            over: 0.0,
++         });
++      }
++      let small = Face::new(SMALL * laid.scale, 500);
++      let text = |text: &str| {
++         Sheet::new(tools, plain(text), false, small, inner, Way {
++            right:     false,
++            backwards: false,
++         })
++      };
++      rows.push(Held {
++         part:  Part::Credit {
++            source: Box::new(text(&song.source)?),
++            rights: Box::new(text(&song.rights)?),
++         },
++         high:  0.0,
++         light: 1.0,
++         dim:   1.0,
++         near:  0.0,
++         blur:  0.0,
++         over:  0.0,
++      });
++      self.note = (!self.timed()).then(|| text(&song.note)).transpose()?;
++      self.rows = rows;
++      self.laid = Some(laid);
++      self.focus = None;
++      Ok(())
++   }
++
++   fn tops(&mut self, focus: usize, size: f32, scale: f32) -> Vec<f32> {
++      let mut top = 0.0;
++      let mut tops = Vec::with_capacity(self.rows.len());
++      for (row, held) in self.rows.iter_mut().enumerate() {
++         held.high = match &held.part {
++            Part::Verse(verse) => verse.high(size),
++            Part::Break(_) if row != focus => 0.0,
++            Part::Break(_) => (DOTS_ROW * size).ceil(),
++            Part::Credit { source, rights } => {
++               2.0f32
++                  .mul_add(PAD * scale, source.high + rights.high)
++                  .ceil()
++            },
++         };
++         tops.push(top);
++         top += held.high;
++      }
++      tops
++   }
++
++   fn opens(&mut self, at: u32, focus: usize) -> bool {
++      let mut turned = false;
++      let timed = self.timed();
++      for (row, held) in self.rows.iter_mut().enumerate() {
++         if let Part::Verse(verse) = &mut held.part
++            && verse.back.is_some()
++         {
++            let open = !timed
++               || self.song.page.stays(row, at)
++               || focus == row
++               || verse.open && self.kept == Some(row) && held.light > COMING + 0.02;
++            turned |= verse.open != open;
++            verse.open = open;
++         }
++      }
++      turned
++   }
++
++   #[expect(clippy::cast_precision_loss, reason = "milliseconds between two lines")]
++   fn follow(&mut self, scene: &Scene, high: f32, focus: usize, size: f32) {
++      let turned = self.opens(scene.at, focus);
++      let resized = self.high != high;
++      if self.focus == Some(focus) && !resized {
++         if turned {
++            let tops = self.tops(focus, size, scene.scale);
++            self.roll.measured(&tops, true);
++         }
++         return;
++      }
++      let tops = self.tops(focus, size, scene.scale);
++      let page = &self.song.page;
++      let start = |row| page.start(row).unwrap_or(scene.at);
++      let gap = start(focus + 1).saturating_sub(start(focus)) as f32 / 1_000.0;
++      self.roll.aim(&Aim {
++         tops: &tops,
++         high,
++         share: if self.timed() {
++            scene.stands
++         } else {
++            UNTIMED * scene.scale / high.max(1.0)
++         },
++         focus,
++         gap,
++         soft: self.focus.is_none_or(|before| before.abs_diff(focus) > 2),
++         jumps: self.focus.is_none() || resized,
++         still: !scene.moves,
++      });
++      self.high = high;
++      self.kept = self.focus.replace(focus);
++   }
++
++   #[expect(
++      clippy::too_many_lines,
++      clippy::cast_precision_loss,
++      reason = "one frame of the page"
++   )]
++   pub fn draw(&mut self, tools: &mut Tools, scene: &Scene) -> Result<Option<Instant>> {
++      let scale = scene.scale;
++      let [left, top, wide, high] = scene.words_at.map(|side| (side * scale).round());
++      let size = (scene.font * scale).round();
++      let laid = Laid {
++         wide,
++         size,
++         scale,
++         readings: scene.readings,
++         on: scene.on,
++      };
++      if self.laid != Some(laid) {
++         self.lay(tools, laid)?;
++      }
++      let tools = &*tools;
++      let timed = self.timed();
++      let units = self.song.lyrics.timing == Timing::Units;
++      let focus = if timed {
++         self.song.page.stands(scene.at)
++      } else {
++         0
++      };
++      self.follow(scene, high, focus, size);
++      let now = scene.now;
++      let rolls = self.roll.step(now, &(-0.15 * high..high)).is_some();
++      let past = self.last.replace(now).map_or(0.0, |last| {
++         now.saturating_duration_since(last)
++            .as_secs_f32()
++            .min(LONGEST_STEP)
++      });
++      let free = self.roll.is_free();
++      let over = scene
++         .pointer
++         .and_then(|pointer| self.at(pointer, scene.words_at, scale));
++      let mut base = Matrix3x2::default();
++      // SAFETY: a live context, and a place for its transform on this stack.
++      unsafe { tools.context.GetTransform(&raw mut base) };
++      let base = Matrix3x2::translation(left, top) * base;
++      let deep = if free || !timed { 0.0 } else { 1.0 };
++      let mut moving = rolls | nears(&mut self.deep, deep, past, DIMS);
++      let mut stirs: Option<u32> = None;
++      let mut dots = false;
++      let mut drawn = Vec::new();
++      let page = &self.song.page;
++      for (row, held) in self.rows.iter_mut().enumerate() {
++         let y = self.roll.at(row);
++         let near = y + held.high > -0.1 * high && y < 1.1 * high;
++         if !near {
++            if y + held.high < -1.5 * high || y > 2.5 * high {
++               match &mut held.part {
++                  Part::Verse(verse) => verse.forget(),
++                  Part::Credit { source, rights } => {
++                     source.forget();
++                     rights.forget();
++                  },
++                  Part::Break(_) => {},
++               }
++            }
++         }
++         let come = row == focus && page.has_come(row, scene.at);
++         let lit = if units {
++            page.stays(row, scene.at) || come
++         } else {
++            come && (page.stays(row, scene.at) || !page.is_sung(row, scene.at))
++         };
++         let sung = timed && !lit && page.is_sung(row, scene.at);
++         let far = row.abs_diff(focus) as f32;
++         let credit = matches!(held.part, Part::Credit { .. });
++         let hovered = over == Some(Hit::Line(row)) && timed;
++         let light = match (timed && !credit, lit, sung) {
++            (false, ..) | (_, true, _) => 1.0,
++            _ if hovered => HOVERED,
++            _ if free => FREE,
++            (_, _, true) => SUNG,
++            _ => LATER,
++         };
++         let blur = if !timed || lit || hovered || free || credit || row == focus || !scene.moves {
++            0.0
++         } else if row < focus {
++            BLURS_PAST * size
++         } else {
++            (far - 1.0).mul_add(BLURS_MORE, BLURS).min(MOST_BLUR) * size
++         };
++         let close = if lit || !timed || credit || !scene.moves {
++            1.0
++         } else {
++            0.0
++         };
++         let hover = if hovered { 1.0 } else { 0.0 };
++         let step = if scene.moves && near { past } else { 1_000.0 };
++         let turns = if light > held.light { LIGHTS } else { DIMS };
++         let mut changes = nears(&mut held.light, light, step, turns);
++         let dim = if lit { COMING } else { light };
++         changes |= nears(&mut held.dim, dim, step, DIMS);
++         let clears = if blur > held.blur { DIMS } else { CLEARS };
++         changes |= nears(&mut held.blur, blur, step, clears);
++         changes |= nears(&mut held.near, close, step, NEARS);
++         changes |= nears(&mut held.over, hover, step, OVERS);
++         if !near || held.high <= 0.0 {
++            continue;
++         }
++         moving |= changes;
++         drawn.push((row, y, lit));
++      }
++      if let Some(note) = &mut self.note {
++         note.prepare(tools, 0, 0.0)?;
++      }
++      for (row, ..) in &drawn {
++         let held = &mut self.rows[*row];
++         match &mut held.part {
++            Part::Verse(verse) => {
++               let open = verse.open;
++               let back = verse.back.as_mut().filter(|_| open);
++               let sheets = [Some(&mut verse.main), verse.latin.as_mut(), back];
++               for sheet in sheets.into_iter().flatten() {
++                  sheet.prepare(tools, scene.at, held.blur)?;
++               }
++            },
++            Part::Credit { source, rights } => {
++               source.prepare(tools, 0, 0.0)?;
++               rights.prepare(tools, 0, 0.0)?;
++            },
++            Part::Break(_) => dots = true,
++         }
++      }
++      if units && scene.runs() {
++         let lines = page.rows().collect::<Vec<_>>();
++         for (row, ..) in drawn.iter().filter(|(.., lit)| *lit) {
++            if let Some(Row::Line(line)) = lines.get(*row) {
++               let next = self.song.lyrics.lines[*line].stirs(scene.at, scene.moves, 1);
++               stirs = [stirs, next].into_iter().flatten().min();
++            }
++         }
++      }
++      let after = |row: usize| {
++         let Some(Row::Line(line)) = page.rows().nth(row + 1) else {
++            return false;
++         };
++         let line = &self.song.lyrics.lines[line];
++         (line.voice == Voice::Second) != line.is_backwards()
++      };
++      let ends = match self.ends.take() {
++         Some((deep, ends)) if deep == self.deep => ends,
++         _ => tools.ends(self.deep)?,
++      };
++      tools.faded(&ends, rect(left, top, left + wide, top + high), || {
++         let small = |sheet: &Sheet, [x, y]: [f32; 2], lit: f32| {
++            sheet.draw(tools, &(Matrix3x2::translation(x, y) * base), &Ink {
++               at: 0,
++               lit,
++               dim: lit,
++               rises: 0.0,
++               moves: false,
++               blur: 0.0,
++            });
++         };
++         let pad = PAD * scale;
++         if let Some(note) = &self.note {
++            let y = (8.0 - UNTIMED).mul_add(scale, self.roll.at(0));
++            small(note, [pad, y], 0.72);
++         }
++         for (row, y, _) in &drawn {
++            let held = &self.rows[*row];
++            match &held.part {
++               Part::Break(starts) => {
++                  let place = Matrix3x2::translation(pad, *y) * base;
++                  let right = after(*row).then_some(2.0f32.mul_add(-pad, wide));
++                  Rest::new(*starts, scene.at).draw(tools, &place, size, right, scene.moves);
++               },
++               Part::Credit { source, rights } => {
++                  small(source, [pad, y + pad], 0.5);
++                  small(rights, [pad, y + pad + source.high], 0.35);
++               },
++               Part::Verse(verse) => {
++                  let place = Matrix3x2::translation(0.0, *y) * base;
++                  verse.draw(tools, &place, scene, held, wide, size);
++               },
++            }
++         }
++      });
++      self.ends = Some((self.deep, ends));
++      // SAFETY: a live context.
++      unsafe { tools.context.SetTransform(&Matrix3x2::identity()) };
++      if !moving {
++         self.last = None;
++      }
++      if moving || dots && scene.runs() {
++         return Ok(Some(now));
++      }
++      let change = page
++         .changes(scene.at)
++         .into_iter()
++         .chain(stirs)
++         .min()
++         .filter(|_| scene.runs() && timed)
++         .map(|change| {
++            let left = Duration::from_millis(u64::from(change.saturating_sub(scene.at)));
++            now + left.div_f32(scene.rate)
++         });
++      Ok([change, self.roll.free_until()].into_iter().flatten().min())
++   }
++
++   pub fn at(&self, [x, y]: [f32; 2], words_at: [f32; 4], scale: f32) -> Option<Hit> {
++      let [left, top, wide, high] = words_at;
++      if !(left..left + wide).contains(&x) || !(top..top + high).contains(&y) {
++         return None;
++      }
++      let y = (y - top) * scale;
++      let row = (0..self.rows.len()).find(|row| {
++         let from = self.roll.at(*row);
++         (from..from + self.rows[*row].high).contains(&y)
++      })?;
++      match &self.rows[row].part {
++         Part::Verse(_) => self.timed().then_some(Hit::Line(row)),
++         Part::Break(_) => None,
++         Part::Credit { source, .. } => {
++            let from = PAD.mul_add(scale, self.roll.at(row));
++            let along = (x - left - PAD) * scale;
++            ((from..from + source.high).contains(&y) && (0.0..source.wide).contains(&along))
++               .then_some(Hit::Source)
++         },
++      }
++   }
++
++   pub fn roam(&mut self, by: f32, now: Instant) {
++      let timed = self.timed();
++      self.roll.roam(by, timed, now);
++   }
++
++   pub fn home(&mut self) {
++      self.roll.home();
++   }
++
++   pub const fn is_free(&self) -> bool {
++      self.roll.is_free()
++   }
++}
++
++impl Verse {
++   fn draw(
++      &self,
++      tools: &Tools,
++      place: &Matrix3x2,
++      scene: &Scene,
++      state: &Held,
++      wide: f32,
++      size: f32,
++   ) {
++      let scale = scene.scale;
++      let pad = PAD * scale;
++      let right = self.way.to_the_right();
++      if state.over > 0.0 {
++         // SAFETY: a live context between BeginDraw and EndDraw, and a live
++         // brush, which gets its strength back.
++         unsafe {
++            tools.context.SetTransform(place);
++            tools.ink.SetOpacity(0.09 * state.over);
++            let aside = if self.aside { ASIDE_ROOM * wide } else { 0.0 };
++            let at = if right {
++               rect(aside, 0.0, wide, state.high)
++            } else {
++               rect(0.0, 0.0, wide - aside, state.high)
++            };
++            tools.context.FillRoundedRectangle(
++               &D2D1_ROUNDED_RECT {
++                  rect:    at,
++                  radiusX: 10.0 * scale,
++                  radiusY: 10.0 * scale,
++               },
++               &tools.ink,
++            );
++            tools.ink.SetOpacity(1.0);
++         }
++      }
++      let shrinks = SMALLER.mul_add(-(1.0 - state.near), 1.0);
++      let edge = if right { wide - pad } else { pad };
++      let whole = scaled(shrinks, [edge, state.high / 2.0], [0.0, 0.0]) * *place;
++      let at = |sheet: &Sheet, down: f32| {
++         let x = if right { wide - pad - sheet.wide } else { pad };
++         Matrix3x2::translation(x.round(), down.round()) * whole
++      };
++      let rises = ((state.light - SUNG) / (1.0 - SUNG)).clamp(0.0, 1.0);
++      let shown = ((state.light - COMING) / (1.0 - COMING)).clamp(0.0, 1.0);
++      let ink = Ink {
++         at: scene.at,
++         lit: state.light,
++         dim: state.dim,
++         rises,
++         moves: scene.moves,
++         blur: state.blur,
++      };
++      let mut down = ROW_PAD * size;
++      self.main.draw(tools, &at(&self.main, down), &ink);
++      down += self.main.high;
++      if let Some(latin) = &self.latin {
++         down += LATIN_GAP * size;
++         let lit = LATIN * state.light;
++         latin.draw(tools, &at(latin, down), &Ink {
++            lit,
++            dim: lit,
++            ..ink
++         });
++         down += latin.high;
++      }
++      if let Some(back) = self.back.as_ref().filter(|_| self.open) {
++         let by = BACK_LIGHT * if scene.moves { shown } else { state.light };
++         down += BACK_GAP * size;
++         let grows = if scene.moves {
++            0.1f32.mul_add(shown, 0.9)
++         } else {
++            1.0
++         };
++         let from = if right { back.wide } else { 0.0 };
++         let place = scaled(grows, [from, 0.0], [0.0, 0.0]) * at(back, down);
++         back.draw(tools, &place, &Ink {
++            lit: by * ink.lit,
++            dim: by * ink.dim,
++            ..ink
++         });
++      }
++   }
++}
+diff --git a/crates/runtime-desktop/src/music/lyrics/stage/sky.rs b/crates/runtime-desktop/src/music/lyrics/stage/sky.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..508f8d776bdacf4708848720e867b2ca2882ab88
+--- /dev/null
++++ b/crates/runtime-desktop/src/music/lyrics/stage/sky.rs
+@@ -0,0 +1,312 @@
++use std::time::{
++   Duration,
++   Instant,
++};
++
++use windows::{
++   Win32::Graphics::Direct2D::{
++      Common::D2D_RECT_F,
++      D2D1_BITMAP_BRUSH_PROPERTIES1,
++      D2D1_EXTEND_MODE_WRAP,
++      D2D1_INTERPOLATION_MODE_CUBIC,
++      D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
++      ID2D1Bitmap1,
++      ID2D1BitmapBrush1,
++   },
++   core::Result,
++};
++use windows_numerics::{
++   Matrix3x2,
++   Vector2,
++};
++
++use super::{
++   Scene,
++   Tools,
++   rect,
++   smooth,
++};
++
++const LOW: f32 = 320.0;
++const GRAIN: u32 = 256;
++const COMES: Duration = Duration::from_millis(1_200);
++const LONGEST_STEP: f32 = 0.2;
++
++struct Blob {
++   large: f32,
++   turns: f32,
++   from:  f32,
++   at:    [f32; 2],
++   sways: [f32; 2],
++   lasts: [f32; 2],
++   by:    f32,
++}
++
++const BLOBS: [Blob; 4] = [
++   Blob {
++      large: 1.25,
++      turns: 0.050,
++      from:  0.0,
++      at:    [0.10, 0.12],
++      sways: [0.16, 0.12],
++      lasts: [17.0, 13.0],
++      by:    0.95,
++   },
++   Blob {
++      large: 1.05,
++      turns: -0.062,
++      from:  2.1,
++      at:    [0.92, 0.88],
++      sways: [0.14, 0.16],
++      lasts: [15.0, 19.0],
++      by:    0.95,
++   },
++   Blob {
++      large: 0.85,
++      turns: 0.078,
++      from:  4.0,
++      at:    [0.86, 0.10],
++      sways: [0.18, 0.14],
++      lasts: [12.0, 16.0],
++      by:    0.8,
++   },
++   Blob {
++      large: 0.75,
++      turns: -0.090,
++      from:  1.2,
++      at:    [0.30, 0.86],
++      sways: [0.20, 0.12],
++      lasts: [14.0, 11.0],
++      by:    0.75,
++   },
++];
++
++struct Cover {
++   whole: ID2D1Bitmap1,
++   round: ID2D1Bitmap1,
++   low:   Option<(u32, u32, ID2D1Bitmap1)>,
++}
++
++#[derive(Default)]
++pub struct Sky {
++   next:   Option<Option<(Vec<u8>, u32)>>,
++   cover:  Option<Cover>,
++   old:    Option<Cover>,
++   turned: Option<Instant>,
++   time:   f32,
++   last:   Option<Instant>,
++   grain:  Option<ID2D1BitmapBrush1>,
++}
++
++#[expect(
++   clippy::cast_possible_truncation,
++   clippy::cast_sign_loss,
++   clippy::cast_precision_loss,
++   reason = "small whole sides, and bytes of a color"
++)]
++fn rounded(bgra: &[u8], side: u32) -> Vec<u8> {
++   let half = side as f32 / 2.0;
++   let mut out = bgra.to_vec();
++   for (at, pixel) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
++      let (x, y) = (at as u32 % side, at as u32 / side);
++      let far = ((x as f32 + 0.5 - half) / half).hypot((y as f32 + 0.5 - half) / half);
++      let share = smooth((1.0 - far) / 0.85);
++      for part in pixel {
++         *part = (f32::from(*part) * share).round() as u8;
++      }
++   }
++   out
++}
++
++fn grain(tools: &Tools) -> Result<ID2D1BitmapBrush1> {
++   let mut seed = 0x9E37_79B9_u32;
++   let pixels = (0..GRAIN * GRAIN).flat_map(|_| {
++      seed ^= seed << 13;
++      seed ^= seed >> 17;
++      seed ^= seed << 5;
++      let [strong, ..] = seed.to_le_bytes();
++      let light = if seed & 0x100 == 0 { 0 } else { strong % 4 };
++      [light, light, light, strong % 4]
++   });
++   let pixels = pixels.collect::<Vec<_>>();
++   let picture = tools.picture(GRAIN, GRAIN, Some(&pixels))?;
++   // SAFETY: the live context and a picture of it.
++   unsafe {
++      tools.context.CreateBitmapBrush(
++         &picture,
++         Some(&D2D1_BITMAP_BRUSH_PROPERTIES1 {
++            extendModeX:       D2D1_EXTEND_MODE_WRAP,
++            extendModeY:       D2D1_EXTEND_MODE_WRAP,
++            interpolationMode: D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
++         }),
++         None,
++      )
++   }
++}
++
++impl Cover {
++   fn new(tools: &Tools, bgra: &[u8], side: u32) -> Result<Self> {
++      Ok(Self {
++         whole: tools.picture(side, side, Some(bgra))?,
++         round: tools.picture(side, side, Some(&rounded(bgra, side)))?,
++         low:   None,
++      })
++   }
++
++   #[expect(
++      clippy::cast_possible_truncation,
++      clippy::cast_sign_loss,
++      clippy::cast_precision_loss,
++      reason = "a few hundred pixels"
++   )]
++   fn flow(&mut self, tools: &Tools, scene: &Scene, time: f32) -> Result<()> {
++      let (wide, high) = (scene.wide as f32, scene.high as f32);
++      let shrinks = (LOW / wide.max(high)).min(1.0);
++      let low = [wide, high].map(|side| (side * shrinks).ceil().max(1.0));
++      let size = low.map(|side| side as u32);
++      if self
++         .low
++         .as_ref()
++         .is_none_or(|(wide, high, _)| [*wide, *high] != size)
++      {
++         self.low = Some((size[0], size[1], tools.fine(size[0], size[1])?));
++      }
++      let Some((.., into)) = &self.low else {
++         return Ok(());
++      };
++      let [wide, high] = low;
++      let long = wide.max(high);
++      let draw = |picture: &ID2D1Bitmap1, side: f32, turn: f32, [x, y]: [f32; 2], by: f32| {
++         let half = side / 2.0;
++         let at = D2D_RECT_F {
++            left:   -half,
++            top:    -half,
++            right:  half,
++            bottom: half,
++         };
++         let (sin, cos) = turn.sin_cos();
++         // SAFETY: live pictures of this context, between BeginDraw and
++         // EndDraw.
++         unsafe {
++            tools.context.SetTransform(&Matrix3x2 {
++               M11: cos,
++               M12: sin,
++               M21: -sin,
++               M22: cos,
++               M31: x,
++               M32: y,
++            });
++            tools.context.DrawBitmap(
++               picture,
++               Some(&raw const at),
++               by,
++               D2D1_INTERPOLATION_MODE_CUBIC,
++               None,
++               None,
++            );
++         }
++      };
++      tools.onto(into, || {
++         let middle = [wide / 2.0, high / 2.0];
++         draw(&self.whole, 1.75 * long, 0.031 * time, middle, 1.0);
++         for blob in &BLOBS {
++            let sway = |way: usize| {
++               let turn = std::f32::consts::TAU * time / blob.lasts[way];
++               blob.sways[way].mul_add((turn / 2.6 + blob.from).sin(), blob.at[way])
++            };
++            let turn = blob.turns.mul_add(time, blob.from);
++            let at = [wide * sway(0), high * sway(1)];
++            draw(&self.round, blob.large * long, turn, at, blob.by);
++         }
++      });
++      Ok(())
++   }
++
++   #[expect(clippy::cast_precision_loss, reason = "pixels of a window")]
++   fn cast(&self, tools: &Tools, scene: &Scene, by: f32) {
++      let Some((.., low)) = &self.low else {
++         return;
++      };
++      let at = rect(0.0, 0.0, scene.wide as f32, scene.high as f32);
++      // SAFETY: as in `flow`.
++      unsafe {
++         tools.context.DrawBitmap(
++            low,
++            Some(&raw const at),
++            by,
++            D2D1_INTERPOLATION_MODE_CUBIC,
++            None,
++            None,
++         );
++      }
++   }
++}
++
++impl Sky {
++   pub fn shows(&mut self, cover: Option<(Vec<u8>, u32)>) {
++      self.next = Some(cover);
++   }
++
++   pub fn draw(&mut self, tools: &Tools, scene: &Scene) -> Result<Option<Instant>> {
++      let now = scene.now;
++      if let Some(next) = self.next.take() {
++         let new = next
++            .map(|(bgra, side)| Cover::new(tools, &bgra, side))
++            .transpose()?;
++         if new.is_some() || self.cover.is_some() {
++            self.old = std::mem::replace(&mut self.cover, new);
++            self.turned = Some(now);
++         }
++      }
++      let past = self.last.replace(now).map_or(0.0, |last| {
++         now.saturating_duration_since(last).as_secs_f32()
++      });
++      let flows = scene.runs() && scene.moves;
++      if flows {
++         self.time = (self.time + past.min(LONGEST_STEP)) % 36_000.0;
++      }
++      let came = self.turned.map_or(1.0, |turned| {
++         let past = now.saturating_duration_since(turned);
++         smooth(past.as_secs_f32() / COMES.as_secs_f32())
++      });
++      if came >= 1.0 || !scene.moves {
++         self.turned = None;
++         self.old = None;
++      }
++      let came = if self.turned.is_some() { came } else { 1.0 };
++      if self.cover.is_none() && self.old.is_none() {
++         return Ok(None);
++      }
++      if let Some(old) = &mut self.old {
++         let stays = if self.cover.is_some() {
++            1.0
++         } else {
++            1.0 - came
++         };
++         old.flow(tools, scene, self.time)?;
++         old.cast(tools, scene, stays * scene.cover);
++      }
++      if let Some(cover) = &mut self.cover {
++         cover.flow(tools, scene, self.time)?;
++         cover.cast(tools, scene, came * scene.cover);
++      }
++      if self.grain.is_none() {
++         self.grain = Some(grain(tools)?);
++      }
++      if let Some(grain) = &self.grain {
++         #[expect(clippy::cast_precision_loss, reason = "pixels of a window")]
++         let at = rect(0.0, 0.0, scene.wide as f32, scene.high as f32);
++         // SAFETY: a live brush of this context, between BeginDraw and EndDraw.
++         unsafe { tools.context.FillRectangle(&raw const at, grain) };
++      }
++      Ok(if self.turned.is_some() {
++         Some(now)
++      } else {
++         flows.then(|| now + scene.calm)
++      })
++   }
++}
++
++pub const fn point(x: f32, y: f32) -> Vector2 {
++   Vector2 { X: x, Y: y }
++}
+diff --git a/crates/runtime-desktop/src/music/lyrics/view.rs b/crates/runtime-desktop/src/music/lyrics/view.rs
+index 4fa4f89105cea54a6bd009aa1b9e81e93b2243e4..4209b1c7f91f7f7ab8233b015e9a58ab036d7e90 100644
+--- a/crates/runtime-desktop/src/music/lyrics/view.rs
++++ b/crates/runtime-desktop/src/music/lyrics/view.rs
+@@ -32,21 +32,28 @@ use super::{
+       card::{
+          self,
+          Bare,
++         titlebar,
+       },
+       cost,
+       pointer,
+    },
+    Place,
++   RIGHTS,
+    Shown,
+    Status,
++   UNTIMED as NOTE,
+    allowed,
++   film::{
++      self,
++      Hit,
++   },
+    guard,
+    pace::{
+       self,
+       Pace,
+    },
+    pulse::Pulse,
+-   roll::{
++   stage::roll::{
+       Aim,
+       Roll,
+    },
+@@ -91,7 +98,6 @@ use crate::{
+    scrolling::Handle,
+ };
+ 
+-const TITLEBAR: f32 = 35.0;
+ const FRAME: Duration = Duration::from_millis(16);
+ const CALM_FRAME: Duration = Duration::from_millis(200);
+ const COMES: f32 = 0.28;
+@@ -105,6 +111,7 @@ const DOTS_ROW: f32 = 1.7;
+ const COMING: f32 = 0.4;
+ const SUNG: f32 = 0.34;
+ const FARTHEST: f32 = 0.2;
++const COVER_BESIDE: f32 = 0.7;
+ const LIGHTS: f32 = 0.25;
+ const DIMS: f32 = 0.75;
+ const NOTCH_LINE: f32 = 33.0;
+@@ -139,6 +146,7 @@ const SOURCE: usize = 9;
+ const AGAIN: usize = 10;
+ const VIDEO: usize = 11;
+ const READINGS: usize = 12;
++const WORDS: usize = 13;
+ const LINES: usize = 1_000;
+ 
+ const MORE: &str = r##"<svg viewBox="0 0 24 24"><path d="M6 12h.01M12 12h.01M18 12h.01" fill="none" stroke="#000" stroke-width="3.4" stroke-linecap="round"/></svg>"##;
+@@ -146,9 +154,6 @@ const WHOLE: &str = r##"<svg viewBox="0 0 24 24"><path d="M9 4H4v5M15 4h5v5M9 20
+ const CROSS: &str = r##"<svg viewBox="0 0 24 24"><path d="M6.5 6.5l11 11M17.5 6.5l-11 11" fill="none" stroke="#000" stroke-width="2" stroke-linecap="round"/></svg>"##;
+ const ASIDE: &str = r##"<svg viewBox="0 0 24 24"><path d="M4.5 5h15a.5.5 0 0 1 .5.5v13a.5.5 0 0 1-.5.5h-15a.5.5 0 0 1-.5-.5v-13a.5.5 0 0 1 .5-.5zM14.5 5v14" fill="none" stroke="#000" stroke-width="2" stroke-linejoin="round"/></svg>"##;
+ 
+-const RIGHTS: &str = "The words belong to their writers and publishers. Plumecord doesn't own \
+-                      them and gives no rights to them.";
+-
+ static PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(on_press as *const c_void);
+ static MOVE_VTBL: RcFnVtbl = RcFnVtbl::zst(on_move as *const c_void);
+ static OVER: AtomicBool = AtomicBool::new(false);
+@@ -157,6 +162,8 @@ struct View {
+    pulse:    Pulse,
+    place:    Place,
+    pace:     Pace,
++   films:    bool,
++   song:     u64,
+    came:     Instant,
+    last:     Option<Instant>,
+    sync:     Sync,
+@@ -169,6 +176,7 @@ struct View {
+    tracked:  Vec<(usize, bool)>,
+    forms:    Vec<u8>,
+    box_at:   [f32; 4],
++   bar:      f32,
+    menu:     bool,
+    words:    Option<Arc<Shown>>,
+    laid:     Option<Arc<Shown>>,
+@@ -183,10 +191,16 @@ thread_local! {
+ }
+ 
+ struct Skin {
+-   on:   [f32; 4],
+-   over: [f32; 4],
+-   page: [f32; 4],
+-   tint: Option<Color>,
++   on:     [f32; 4],
++   over:   [f32; 4],
++   page:   [f32; 4],
++   ink:    Color,
++   ground: Color,
++   tint:   Option<Color>,
++}
++
++fn parts(color: Color) -> [f32; 4] {
++   [color.r, color.g, color.b, color.a].map(|part| f32::from(part) / 255.0)
+ }
+ 
+ pub(super) const fn faded([hue, saturation, light, alpha]: [f32; 4], by: f32) -> [f32; 4] {
+@@ -194,29 +208,29 @@ pub(super) const fn faded([hue, saturation, light, alpha]: [f32; 4], by: f32) ->
+ }
+ 
+ impl Skin {
+-   fn of(place: Place, tint: Option<Color>) -> Self {
+-      const WHITE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+-      match place {
+-         Place::Full => {
+-            let page = tint.unwrap_or(Color::rgb(40, 40, 48));
+-            Self {
+-               on: WHITE,
+-               over: faded(WHITE, 0.14),
+-               page: color_to_hsla(page.mix(Color::rgb(0, 0, 0), 0.72), None),
+-               tint,
+-            }
+-         },
+-         Place::Beside => {
+-            let palette = mana_theme::sunbird_palette();
+-            let page =
+-               mana_theme::read_token("background-base-lower").unwrap_or(palette.bg_surface);
+-            Self {
+-               on: color_to_hsla(palette.strong, None),
+-               over: color_to_hsla(palette.icon_over, None),
+-               page: color_to_hsla(page, None),
+-               tint,
+-            }
+-         },
++   fn of(place: Place, tint: Option<Color>, over_cover: bool) -> Self {
++      const WHITE: Color = Color::rgb(255, 255, 255);
++      let (ink, over, ground) = if over_cover || place == Place::Full {
++         let ground = tint
++            .unwrap_or(Color::rgb(40, 40, 48))
++            .mix(Color::rgb(0, 0, 0), 0.72);
++         (WHITE, faded(color_to_hsla(WHITE, None), 0.14), ground)
++      } else {
++         let palette = mana_theme::sunbird_palette();
++         let ground = mana_theme::read_token("background-base-lower").unwrap_or(palette.bg_surface);
++         (
++            palette.strong,
++            color_to_hsla(palette.icon_over, None),
++            ground,
++         )
++      };
++      Self {
++         on: color_to_hsla(ink, None),
++         over,
++         page: color_to_hsla(ground, None),
++         ink,
++         ground,
++         tint,
+       }
+    }
+ }
+@@ -244,6 +258,7 @@ pub fn close_menu() -> bool {
+ 
+ pub fn left() {
+    OVER.store(false, Ordering::Relaxed);
++   film::points(None);
+ }
+ 
+ fn absolute(s: &Style, [left, top, width, height]: [f32; 4]) {
+@@ -268,7 +283,9 @@ pub(super) fn text(
+ 
+ pub fn draw() -> Option<RawDiv> {
+    let Some(place) = super::place() else {
+-      VIEW.take();
++      if VIEW.take().is_some() {
++         film::ends();
++      }
+       return None;
+    };
+    VIEW.with_borrow_mut(|view| {
+@@ -287,6 +304,8 @@ impl View {
+          pulse: Pulse::start()?,
+          place,
+          pace: pace::now(),
++         films: false,
++         song: 0,
+          came: Instant::now(),
+          last: None,
+          sync: Sync::default(),
+@@ -299,6 +318,7 @@ impl View {
+          tracked: Vec::new(),
+          forms: Vec::new(),
+          box_at: [0.0; 4],
++         bar: 0.0,
+          menu: false,
+          words: None,
+          laid: None,
+@@ -321,7 +341,9 @@ impl View {
+          Place::Full => window,
+          Place::Beside => (super::WIDE * zoom).min(window),
+       };
+-      let high = (high - TITLEBAR).max(0.0);
++      let bar = titlebar();
++      self.bar = bar;
++      let high = (high - bar).max(0.0);
+       let (player, tint, device, hidden, behind) = super::super::state(|state| {
+          (
+             state.player().cloned(),
+@@ -335,7 +357,13 @@ impl View {
+          )
+       });
+       self.lead = timing::lead(device.as_ref());
+-      let skin = Skin::of(self.place, tint);
++      if film::ready() && !crate::frames::chains() {
++         film::breaks("frames can't follow each other");
++      }
++      self.films = film::ready();
++      self.song = player.as_ref().map_or(0, |player| player.song.number);
++      let over_cover = self.films && film::has_cover();
++      let skin = Skin::of(self.place, tint, over_cover);
+       let moves = super::super::moves();
+       let came = if moves {
+          (self.came.elapsed().as_secs_f32() / COMES).min(1.0)
+@@ -344,7 +372,7 @@ impl View {
+       };
+       let mut layer = raw_div()?;
+       style_div(&mut layer, |s| {
+-         absolute(s, [window - wide, TITLEBAR, wide, high]);
++         absolute(s, [window - wide, bar, wide, high]);
+          s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
+          s.set(s.at.overflow_y, OVERFLOW_HIDDEN);
+          s.solid_background(skin.page);
+@@ -359,7 +387,7 @@ impl View {
+       }
+       modal::swallow_presses(&mut layer);
+       pointer::listen_moves(&mut layer, &MOVE_VTBL);
+-      let behind = behind && self.place == Place::Full;
++      let behind = behind && self.place == Place::Full && !self.films;
+       let flows = behind
+          && moves
+          && self.pace.drifts
+@@ -371,13 +399,15 @@ impl View {
+       let pictures = behind
+          .then(|| self.drifts(flows, wide, high, now))
+          .flatten();
+-      if let Some(pictures) = pictures {
++      if self.films {
++         layer = push_div(layer, screen(wide, high)?);
++      } else if let Some(pictures) = pictures {
+          layer = push_div(layer, pictures);
+       } else if let Some(glow) = glow(&skin, self.place) {
+          layer = push_div(layer, glow);
+       }
+       let columns = self.place == Place::Full && wide >= TWO_COLUMNS;
+-      let bare = Self::beside_words(columns, wide, high);
++      let bare = Self::beside_words(columns, wide, high, bar);
+       let size = self.font(wide, columns, zoom);
+       let text_at = match self.place {
+          Place::Beside => [8.0, 62.0, wide - 16.0, high - 62.0],
+@@ -389,7 +419,7 @@ impl View {
+       };
+       self.box_at = [
+          window - wide + text_at[0],
+-         TITLEBAR + text_at[1],
++         bar + text_at[1],
+          text_at[2],
+          text_at[3],
+       ];
+@@ -431,6 +461,10 @@ impl View {
+          },
+          Some(player) => {
+             match super::status(player.song.number) {
++               Status::Ready(words) if self.films => {
++                  self.words = Some(words);
++                  Some(sheet()?)
++               },
+                Status::Ready(words) => {
+                   self.words = Some(Arc::clone(&words));
+                   let (page, soon) = self.page(&words, player, &skin, size, text_at, moves, now)?;
+@@ -492,6 +526,30 @@ impl View {
+             }
+          },
+       };
++      if self.films {
++         film::shows(
++            film::Look {
++               words: self.words.clone().map(|words| (self.song, words)),
++               layer: [window - wide, bar, wide, high],
++               words_at: text_at,
++               font: size,
++               stands: stands(self.place),
++               on: parts(skin.ink),
++               page: parts(skin.ground),
++               cover: match self.place {
++                  _ if !over_cover => 0.0,
++                  Place::Full => 1.0,
++                  Place::Beside => COVER_BESIDE,
++               },
++               lead: self.lead,
++               moves,
++               readings: timing::readings(),
++            },
++            &self.pulse,
++         );
++      } else {
++         film::ends();
++      }
+       if let Some(inside) = inside {
+          let mut held = raw_div()?;
+          style_div(&mut held, |s| {
+@@ -516,14 +574,19 @@ impl View {
+          layer = push_div(layer, head);
+       }
+       layer = push_div(layer, self.corner(&skin, wide)?);
++      let free = if self.films {
++         film::is_free()
++      } else {
++         self.roll.is_free()
++      };
+       if self.words.is_some()
+-         && self.roll.is_free()
++         && free
+          && let Some(back) = back(&skin, text_at)
+       {
+          layer = push_div(layer, back);
+       }
+       if self.menu {
+-         layer = push_div(layer, self.unfolded(&skin, device.is_some(), wide)?);
++         layer = push_div(layer, self.unfolded(device.is_some(), wide)?);
+       }
+       let drifts = self
+          .drifted
+@@ -583,7 +646,7 @@ impl View {
+       Some(all)
+    }
+ 
+-   fn beside_words(columns: bool, wide: f32, high: f32) -> Bare {
++   fn beside_words(columns: bool, wide: f32, high: f32, bar: f32) -> Bare {
+       let (card, unit) = if columns {
+          let card = (wide * 0.36).min(380.0).min(high - 262.0).max(200.0);
+          (card, (card / 316.0).min(1.1))
+@@ -599,7 +662,7 @@ impl View {
+       };
+       Bare {
+          at,
+-         origin: [at[0], TITLEBAR + at[1]],
++         origin: [at[0], bar + at[1]],
+          wide: card,
+          unit,
+          flat: !columns,
+@@ -611,6 +674,8 @@ impl View {
+          Place::Beside => 21.0 * zoom,
+          Place::Full => {
+             let size = match (columns, wide) {
++               (true, 1680.0..) => 50.0,
++               (true, 1400.0..) => 44.0,
+                (true, 1050.0..) => 38.0,
+                (true, _) => 32.0,
+                (false, ..420.0) => 26.0,
+@@ -726,10 +791,10 @@ impl View {
+          self.roll.aim(&Aim {
+             tops: &tops,
+             high,
+-            share: match (timed, self.place) {
+-               (false, _) => UNTIMED / high.max(1.0),
+-               (true, Place::Full) => 0.32,
+-               (true, Place::Beside) => 0.26,
++            share: if timed {
++               stands(self.place)
++            } else {
++               UNTIMED / high.max(1.0)
+             },
+             focus,
+             gap,
+@@ -751,8 +816,7 @@ impl View {
+          s.length(s.at.size[1], gpui_px(high));
+       });
+       if !timed {
+-         let note = "These words come without times, so you scroll yourself";
+-         let mut note = text(note, 14.0, 20.0, 400.0, faded(skin.on, 0.72))?;
++         let mut note = text(NOTE, 14.0, 20.0, 400.0, faded(skin.on, 0.72))?;
+          style_div(&mut note, |s| {
+             absolute(s, [
+                PAD,
+@@ -971,22 +1035,18 @@ impl View {
+       Some(row)
+    }
+ 
+-   fn timed(&self, skin: &Skin, strong: [f32; 4], muted: [f32; 4]) -> Option<RawDiv> {
++   fn timed(&self, over: [f32; 4], strong: [f32; 4], muted: [f32; 4]) -> Option<RawDiv> {
++      let mut all = v_stack(0.0)?;
++      style_div(&mut all, |s| {
++         s.length(s.at.size[0], W_FULL);
++         s.length(s.at.padding[2], gpui_px(8.0));
++      });
+       let mut row = h_row(4.0, true)?;
+-      style_div(&mut row, |s| s.length(s.at.size[1], gpui_px(40.0)));
+-      let mut told = v_stack(0.0)?;
+-      told = push_div(told, padded("Timing", strong, 14.0, 18.0, 500.0)?);
+-      told = push_div(
+-         told,
+-         padded(
+-            "Kept for these headphones or speakers",
+-            muted,
+-            12.0,
+-            16.0,
+-            400.0,
+-         )?,
+-      );
+-      row = push_div(row, told);
++      style_div(&mut row, |s| {
++         s.length(s.at.size[0], W_FULL);
++         s.length(s.at.size[1], gpui_px(36.0));
++      });
++      row = push_div(row, padded("Timing", strong, 14.0, 18.0, 500.0)?);
+       let mut both = h_row(2.0, false)?;
+       #[expect(clippy::cast_precision_loss, reason = "a few seconds")]
+       let shift = (self.lead - 70) as f32 / 1_000.0;
+@@ -996,10 +1056,13 @@ impl View {
+          (EARLIER, "+", "Words earlier"),
+       ] {
+          if token == 0 {
+-            both = push_div(
+-               both,
+-               padded(&format!("{shift:+.2} s"), strong, 14.0, 28.0, 400.0)?,
+-            );
++            let mut held = h_row(0.0, false)?;
++            style_div(&mut held, |s| {
++               s.length(s.at.size[0], gpui_px(64.0));
++               s.set(s.at.justify_content, JUSTIFY_CENTER);
++            });
++            let told = format!("{shift:+.2} s");
++            both = push_div(both, push_div(held, text(&told, 14.0, 28.0, 400.0, strong)?));
+             continue;
+          }
+          let mut cell = h_row(0.0, false)?;
+@@ -1008,18 +1071,21 @@ impl View {
+             s.lengths(&s.at.corner_radii, gpui_px(6.0));
+             s.set(s.at.justify_content, JUSTIFY_CENTER);
+          });
+-         gpui::hover_background(&mut cell, label, skin.over);
++         gpui::hover_background(&mut cell, label, over);
+          cell = push_div(cell, text(sign, 18.0, 26.0, 400.0, strong)?);
+          both = push_div(both, pressed(cell, token, id(token), label, true)?);
+       }
+-      Some(push_div(row, both))
++      all = push_div(all, push_div(row, both));
++      let kept = "Kept for these headphones or speakers";
++      Some(push_div(all, padded(kept, muted, 12.0, 16.0, 400.0)?))
+    }
+ 
+-   fn unfolded(&self, skin: &Skin, device: bool, wide: f32) -> Option<RawDiv> {
++   fn unfolded(&self, device: bool, wide: f32) -> Option<RawDiv> {
+       const WIDTH: f32 = 284.0;
+       let palette = mana_theme::sunbird_palette();
+       let strong = color_to_hsla(palette.strong, None);
+       let muted = color_to_hsla(palette.text_muted, None);
++      let over = color_to_hsla(palette.icon_over, None);
+       let mut menu = v_stack(0.0)?;
+       style_div(&mut menu, |s| {
+          s.set(s.at.position, POSITION_ABSOLUTE);
+@@ -1033,9 +1099,10 @@ impl View {
+          s.solid_background(color_to_hsla(palette.bg_toast, None));
+       });
+       modal::set_div_id(&mut menu, "plumecord-lyrics-menu-popout");
++      guard::covers(&mut menu);
+       modal::swallow_presses(&mut menu);
+       if device {
+-         menu = push_div(menu, self.timed(skin, strong, muted)?);
++         menu = push_div(menu, self.timed(over, strong, muted)?);
+       }
+       let larger = if timing::larger() {
+          "Smaller Words"
+@@ -1067,7 +1134,7 @@ impl View {
+             s.length(s.at.size[1], gpui_px(36.0));
+             s.lengths(&s.at.corner_radii, gpui_px(4.0));
+          });
+-         gpui::hover_background(&mut row, label, color_to_hsla(palette.icon_over, None));
++         gpui::hover_background(&mut row, label, over);
+          row = push_div(row, padded(label, strong, 14.0, 18.0, 500.0)?);
+          menu = push_div(menu, pressed(row, token, id(token), label, false)?);
+       }
+@@ -1080,6 +1147,38 @@ impl View {
+    }
+ }
+ 
++const fn stands(place: Place) -> f32 {
++   match place {
++      Place::Full => 0.32,
++      Place::Beside => 0.26,
++   }
++}
++
++fn screen(wide: f32, high: f32) -> Option<RawDiv> {
++   let mut held = raw_div()?;
++   style_div(&mut held, |s| {
++      absolute(s, [0.0, 0.0, wide, high]);
++      s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
++      s.set(s.at.overflow_y, OVERFLOW_HIDDEN);
++   });
++   let mut picture = own::any(own::Place::Words, wide.max(high), 1.0, 1.0)?;
++   push_any(&mut held, &mut picture);
++   Some(held)
++}
++
++fn sheet() -> Option<RawDiv> {
++   let mut sheet = raw_div()?;
++   style_div(&mut sheet, |s| {
++      s.length(s.at.size[0], W_FULL);
++      s.length(s.at.size[1], W_FULL);
++      if film::over().is_some() {
++         s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
++      }
++   });
++   modal::listen_mouse_down(&mut sheet, WORDS as *mut u8, &PRESS_VTBL);
++   Some(sheet)
++}
++
+ fn padded(words: &str, color: [f32; 4], size: f32, high: f32, weight: f32) -> Option<RawDiv> {
+    let mut div = text(words, size, high, weight, color)?;
+    style_div(&mut div, |s| {
+@@ -1382,10 +1481,7 @@ fn credit(words: &Shown, skin: &Skin, edge: f32) -> Option<RawDiv> {
+    style_div(&mut source, |s| {
+       s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
+    });
+-   let mut from = format!("Lyrics from {}", words.credit.name);
+-   if words.lyrics.timing == Timing::Lines {
+-      from.push_str(", timed by line");
+-   }
++   let from = words.source();
+    source = push_div(
+       source,
+       text(&from, 13.0, 20.0, 500.0, faded(skin.on, 0.8 * edge))?,
+@@ -1484,6 +1580,11 @@ unsafe fn on_press(
+       {
+          // SAFETY: the live `&mut App` GPUI handed this listener.
+          unsafe { modal::stop_propagation(app) };
++         if data.addr() == WORDS
++            && let Some((x, y)) = double_click::press_position(event.cast_const().cast())
++         {
++            film::points(Some([x, y]));
++         }
+          act(data.addr());
+       }
+    });
+@@ -1491,7 +1592,7 @@ unsafe fn on_press(
+ 
+ unsafe fn on_move(
+    _data: *const u8,
+-   _event: *const u8,
++   event: *const u8,
+    phase: u8,
+    hitbox: *const u8,
+    window: *const c_void,
+@@ -1499,13 +1600,22 @@ unsafe fn on_move(
+ ) {
+    let _ = std::panic::catch_unwind(|| {
+       if phase == modal::PHASE_CAPTURE {
+-         OVER.store(modal::hovered(hitbox.cast(), window), Ordering::Relaxed);
++         let over = modal::hovered(hitbox.cast(), window);
++         OVER.store(over, Ordering::Relaxed);
++         // SAFETY: the live event GPUI handed this listener.
++         let at = unsafe { pointer::moved(event) };
++         film::points(at.filter(|_| over));
+       }
+    });
+ }
+ 
+ fn act(token: usize) {
+    let mut keeps_menu = false;
++   let token = match film::over().filter(|_| token == WORDS) {
++      Some(Hit::Line(row)) => LINES + row,
++      Some(Hit::Source) => SOURCE,
++      None => token,
++   };
+    match token {
+       SHUT => {
+          super::close();
+@@ -1542,9 +1652,7 @@ fn act(token: usize) {
+       };
+       view.menu = keeps_menu || token == MENU && !view.menu;
+       match token {
+-         BACK => {
+-            view.roll.home();
+-         },
++         BACK => view.home(),
+          SOURCE => {
+             if let Some(words) = &view.words
+                && let Err(err) = phoenix_ui_desktop::open_url(&words.credit.link)
+@@ -1566,7 +1674,7 @@ impl View {
+       };
+       let to = i64::from(start) - i64::from(self.lead);
+       let to = Duration::from_millis(u64::try_from(to).unwrap_or_default());
+-      let words_of = self.laid_for.0;
++      let words_of = self.song;
+       let shown = super::super::state(|state| {
+          let player = state.player()?;
+          (player.offers.seek && player.song.number == words_of)
+@@ -1575,7 +1683,15 @@ impl View {
+       if let Some((player, song)) = shown {
+          super::super::wish(Wish::Seek { player, song, to });
+       }
+-      self.roll.home();
++      self.home();
++   }
++
++   fn home(&mut self) {
++      if self.films {
++         film::home();
++      } else {
++         self.roll.home();
++      }
+    }
+ }
+ 
+@@ -1588,7 +1704,7 @@ pub fn wheel([x, y]: [f32; 2], turned: f32, in_lines: bool) -> bool {
+          return false;
+       };
+       let [left, top, wide, high] = view.box_at;
+-      let covers = y >= TITLEBAR && (place == Place::Full || x >= left - 8.0);
++      let covers = y >= view.bar && (place == Place::Full || x >= left - 8.0);
+       let inside = (left..left + wide).contains(&x) && (top..top + high).contains(&y);
+       if inside
+          && let Some(words) = &view.words
+@@ -1600,10 +1716,13 @@ pub fn wheel([x, y]: [f32; 2], turned: f32, in_lines: bool) -> bool {
+          } else {
+             turned
+          };
+-         view
+-            .roll
+-            .roam(-by.clamp(-2_000.0, 2_000.0), timed, Instant::now());
+-         super::redraw_view();
++         let by = -by.clamp(-2_000.0, 2_000.0);
++         if view.films {
++            film::roams(by);
++         } else {
++            view.roll.roam(by, timed, Instant::now());
++            super::redraw_view();
++         }
+       }
+       covers
+    })
+diff --git a/crates/runtime-desktop/src/music/menu.rs b/crates/runtime-desktop/src/music/menu.rs
+index c014950a4b4d6538b4c484a4d7a7745b467427d0..c6b67c10f7bbbc683aa84e09a5f41ee8eb91939f 100644
+--- a/crates/runtime-desktop/src/music/menu.rs
++++ b/crates/runtime-desktop/src/music/menu.rs
+@@ -278,7 +278,7 @@ pub fn draw() -> Option<RawDiv> {
+       None if super::player_shows() => (left + chrome_px(LEFT), top + chrome_px(LEFT)),
+       None => (left + chrome_px(LEFT), hangs(top)),
+    };
+-   let y = y.min(lowest).max(card::TITLEBAR);
++   let y = y.min(lowest).max(card::titlebar());
+    let mut layer = raw_div()?;
+    style_div(&mut layer, |s| {
+       s.set(s.at.position, POSITION_ABSOLUTE);
+diff --git a/crates/runtime-desktop/src/music/pointer.rs b/crates/runtime-desktop/src/music/pointer.rs
+index 77a964cdd414422e35b15d1e9b69cd66ff857a14..62579a869eca010358895e0036ca3c20995f4694 100644
+--- a/crates/runtime-desktop/src/music/pointer.rs
++++ b/crates/runtime-desktop/src/music/pointer.rs
+@@ -135,6 +135,20 @@ pub fn install(ix: &crate::located::LazyIndex<'_>) {
+    });
+ }
+ 
++/// # Safety
++///
++/// `event` is the live event a listener of [`listen_moves`] was handed.
++pub unsafe fn moved(event: *const u8) -> Option<[f32; 2]> {
++   let moves = FOUND.get()?.moves?;
++   // SAFETY: the caller's event, read where the locator decoded it.
++   Some(unsafe {
++      event
++         .add(moves.position)
++         .cast::<[f32; 2]>()
++         .read_unaligned()
++   })
++}
++
+ pub fn sees_moves() -> bool {
+    FOUND.get().is_some_and(|found| found.moves.is_some())
+ }
+diff --git a/crates/runtime-desktop/src/wallpaper.rs b/crates/runtime-desktop/src/wallpaper.rs
+index c7e62bd712d50c0d35d3ee38e40ad34f91804084..d05a8f04a194a5977a7330a5158df3db6626a736 100644
+--- a/crates/runtime-desktop/src/wallpaper.rs
++++ b/crates/runtime-desktop/src/wallpaper.rs
+@@ -801,6 +801,7 @@ pub fn stage(layer: [f32; 4], source: (u32, u32), below: &[Below]) -> Option<cra
+ #[cfg(windows)]
+ pub use window::{
+    handle,
++   main_window,
+    windows,
+ };
+ 
+@@ -1454,6 +1455,11 @@ mod window {
+       FOUND.try_with(Cell::get).unwrap_or(0)
+    }
+ 
++   pub fn main_window() -> Option<isize> {
++      let known = MAIN.try_with(Cell::get).unwrap_or(0);
++      (known != 0 && unsafe { IsWindow(known) } != 0).then_some(known)
++   }
++
+    fn client(window: isize) -> Option<(u32, u32)> {
+       let mut rect = Rect::default();
+       if window == 0 || unsafe { GetClientRect(window, &raw mut rect) } == 0 {
+@@ -1507,8 +1513,7 @@ mod window {
+    }
+ 
+    pub fn measure(host: Option<(f32, f32)>) -> Option<Window> {
+-      let known = MAIN.try_with(Cell::get).unwrap_or(0);
+-      let known = (known != 0 && unsafe { IsWindow(known) } != 0).then_some(known);
++      let known = main_window();
+       let (window, size) = super::main_of(&windows(), host, known)?;
+       if known.is_none() || super::around(&size, host) {
+          let _ = MAIN.try_with(|main| main.set(window));

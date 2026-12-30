@@ -72,7 +72,9 @@ Plumecord is an unofficial beta and has nothing to do with Discord. Things break
 
 Most features started as plugins for [Vencord](https://github.com/Vendicated/Vencord) and [Equicord](https://github.com/Equicord/Equicord), and everything runs on [Sunbird](https://github.com/sunbird-tools/sunbird). See [Credits](#credits).
 
-Plumecord keeps the messages others delete or edit, puts your own themes and wallpapers into Discord (also videos and Wallpaper Engine items), hides that you're typing and translates messages. X, Instagram and TikTok links you send get working previews again. You find everything in Discord's settings under Plumecord Settings, and almost all of it is off until you turn it on.
+Plumecord keeps the messages others delete or edit, puts your own themes and wallpapers into Discord (also videos and Wallpaper Engine items), shows the lyrics of your song, hides that you're typing and translates messages. X, Instagram and TikTok links you send get working previews again. You find everything in Discord's settings under Plumecord Settings, and almost all of it is off until you turn it on.
+
+<p align="center"><img src=".github/images/lyrics.jpg" alt="The lyrics of a song over the whole Discord window, next to its cover and the player" width="800"></p>
 
 In Discord the features sit in other groups than in the lists here. Type a feature's name into the search at the top of Discord's settings and click the result. Names of Vencord plugins work too.
 
@@ -133,7 +135,7 @@ In Discord the features sit in other groups than in the lists here. Type a featu
 
 | Feature | What it does |
 |---|---|
-| **Themes** | Turns on the theme you pick, make or import on the Themes page |
+| **Themes** | Turns on the theme you pick, make or import on the Themes page. The wallpaper can take the colors of the song that plays |
 | **Custom fonts** | Pick your own fonts for Discord |
 | **Client theme** | Tint Discord's greys with one color |
 | **Emoji set** | Emoji in Apple's, Google's or another style |
@@ -215,7 +217,7 @@ In Discord the features sit in other groups than in the lists here. Type a featu
 </details>
 
 <details>
-<summary><b>Voice and streaming</b> (8)</summary>
+<summary><b>Voice and streaming</b> (10)</summary>
 
 | Feature | What it does |
 |---|---|
@@ -224,6 +226,8 @@ In Discord the features sit in other groups than in the lists here. Type a featu
 | **Double-click to join** | Join voice channels only with a double-click |
 | **Voice indicator** | An icon after the name of anyone in voice |
 | **Full size stream preview** | See what someone is streaming before you join |
+| **Music panel** | What's playing, with buttons, above your name |
+| **Lyrics** | Words that follow the song, from the Music panel |
 | **Spotify tweaks** | Spotify keeps playing while you talk in voice |
 | **Secret ringtone** | Calls always ring with one of Discord's two secret ringtones |
 | **Game activity button** | A button next to Mute that shows or hides the game you play |
@@ -413,5 +417,7 @@ Not sure if it's a bug, or just a question? Ask in [Discussions](https://github.
 ## Credits
 
 Most features started as plugins for [Vencord](https://github.com/Vendicated/Vencord) and [Equicord](https://github.com/Equicord/Equicord), and some come from BetterDiscord. Plumecord runs on [Sunbird](https://github.com/sunbird-tools/sunbird), the engine that gets code into the new app and keeps it working across Discord versions. A big thanks to everyone behind them. [CREDITS.md](CREDITS.md) names each plugin and its authors.
+
+Lyrics belong to their writers and publishers. Plumecord doesn't own them, gives nobody rights to them, and names the source they come from under the words.
 
 Plumecord's own code is under GPL-3.0-or-later, see [LICENSE](LICENSE). Sunbird, its plugins and Plumecord's patches to them are under EUPL-1.2. About half of those plugins also hold GPL-3.0 code or texts, and [CREDITS.md](CREDITS.md) names them.

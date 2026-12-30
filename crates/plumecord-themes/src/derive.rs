@@ -269,19 +269,23 @@ pub fn oklab(color: Color) -> [f32; 3] {
     ]
 }
 
-fn from_oklab(lab: [f32; 3], alpha: u8) -> Color {
+pub(crate) fn rgb_of(lab: [f32; 3]) -> [f32; 3] {
     let cube = |v: f32| v * v * v;
     let lms = [
         cube(dot([1.0, 0.396_337_78, 0.215_803_76], lab)),
         cube(dot([1.0, -0.105_561_346, -0.063_854_17], lab)),
         cube(dot([1.0, -0.089_484_18, -1.291_485_5], lab)),
     ];
-    Color::rgba(
-        encoded(dot([4.076_741_7, -3.307_711_6, 0.230_969_94], lms)),
-        encoded(dot([-1.268_438, 2.609_757_4, -0.341_319_38], lms)),
-        encoded(dot([-0.004_196_086_3, -0.703_418_6, 1.707_614_7], lms)),
-        alpha,
-    )
+    [
+        dot([4.076_741_7, -3.307_711_6, 0.230_969_94], lms),
+        dot([-1.268_438, 2.609_757_4, -0.341_319_38], lms),
+        dot([-0.004_196_086_3, -0.703_418_6, 1.707_614_7], lms),
+    ]
+}
+
+fn from_oklab(lab: [f32; 3], alpha: u8) -> Color {
+    let [r, g, b] = rgb_of(lab).map(encoded);
+    Color::rgba(r, g, b, alpha)
 }
 
 #[must_use]

@@ -33,6 +33,8 @@ pub const MAX_SOURCE: usize = 48 << 20;
 pub const BLURS: [u8; 9] = [0, 5, 10, 15, 20, 25, 30, 35, 40];
 pub const SOFT: &str = "Small picture, it looks soft at this size";
 const SOFT_RATIO: u32 = 2;
+const COVER_SIDE: u32 = 4096;
+const COVER_CELLS: u32 = 14;
 const SHEET_GROWTH: u32 = 2;
 const GLANCE: (u32, u32) = (320, 180);
 const TONE_CELL: u32 = 16;
@@ -540,6 +542,182 @@ fn prepare_rgb(
         height: out_h,
         pixels: rgb,
     })
+}
+
+pub struct Cover {
+    pub png: Vec<u8>,
+    pub tint: [u8; 3],
+    pub vivid: [u8; 3],
+}
+
+struct Square {
+    pixels: Vec<u8>,
+    channels: usize,
+    edge: u32,
+}
+
+impl Square {
+    fn shrunk(&self, side: u32) -> (Vec<u8>, u32) {
+        let out = side.clamp(1, self.edge);
+        let whole = (self.edge, self.edge);
+        (shrink(&self.pixels, self.channels, whole, (out, out)), out)
+    }
+}
+
+fn square(bytes: &[u8]) -> Result<Square, ImageError> {
+    let kind = sniff(bytes).ok_or(ImageError::Type)?;
+    let (width, height) = dimensions(bytes)?;
+    if width.max(height) > COVER_SIDE {
+        return Err(ImageError::TooLarge);
+    }
+    let (pixels, channels) = decoded(bytes, kind, (width, height))?;
+    let edge = width.min(height);
+    let line = width as usize * channels;
+    let left = ((width - edge) / 2) as usize * channels;
+    let pixels = pixels
+        .chunks_exact(line)
+        .skip(((height - edge) / 2) as usize)
+        .take(edge as usize)
+        .flat_map(|row| &row[left..left + edge as usize * channels])
+        .copied()
+        .collect();
+    Ok(Square {
+        pixels,
+        channels,
+        edge,
+    })
+}
+
+pub(crate) fn small_square(bytes: &[u8], side: u32) -> Result<Vec<u8>, ImageError> {
+    Ok(square(bytes)?.shrunk(side).0)
+}
+
+/// # Errors
+/// When the picture can't be read or is larger than a cover should be.
+pub fn cover_pixels(bytes: &[u8], side: u32) -> Result<(Vec<u8>, u32), ImageError> {
+    let (rgb, side) = square(bytes)?.shrunk(side);
+    let bgra = rgb
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .flat_map(|[red, green, blue]| [*blue, *green, *red, u8::MAX])
+        .collect();
+    Ok((bgra, side))
+}
+
+fn softened(from: &[[f32; 3]], side: usize) -> Vec<[f32; 3]> {
+    const REACH: usize = 4;
+    let last = side - 1;
+    let mut out = Vec::with_capacity(from.len());
+    for y in 0..side {
+        let row = &from[y * side..][..side];
+        for x in 0..side {
+            let mut sum = [0.0; 3];
+            for at in 0..=2 * REACH {
+                let pixel = row[(x + at).saturating_sub(REACH).min(last)];
+                sum = [0, 1, 2].map(|part| sum[part] + pixel[part]);
+            }
+            #[expect(clippy::cast_precision_loss, reason = "nine pixels")]
+            out.push(sum.map(|part| part / (2 * REACH + 1) as f32));
+        }
+    }
+    (0..side * side)
+        .map(|at| out[at % side * side + at / side])
+        .collect()
+}
+
+/// # Errors
+/// When the picture can't be read or is larger than a cover should be.
+pub fn backdrop(bytes: &[u8]) -> Result<(Vec<u8>, u32), ImageError> {
+    const SIDE: u32 = 48;
+    const PASSES: u8 = 3;
+    const RICHER: f32 = 1.3;
+    const DARK: f32 = 0.1;
+    const DARKEST: f32 = 0.0517;
+    const LEAST_DARK: f32 = 0.401;
+    const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
+    let (rgb, side) = square(bytes)?.shrunk(SIDE);
+    let mut pixels = rgb
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|pixel| pixel.map(|part| (f32::from(part) / 255.0).powf(2.2)))
+        .collect::<Vec<_>>();
+    let light = |pixel: &[f32; 3]| {
+        let parts = pixel.iter().zip(LUMA);
+        parts.map(|(part, share)| part * share).sum::<f32>()
+    };
+    let mut lights = pixels.iter().map(light).collect::<Vec<_>>();
+    lights.sort_by(f32::total_cmp);
+    let strong = lights[lights.len() * 86 / 100].max(1.0e-4);
+    let darker = (DARK / strong).clamp(DARKEST, LEAST_DARK);
+    for _ in 0..2 * PASSES {
+        pixels = softened(&pixels, side as usize);
+    }
+    for pixel in &mut pixels {
+        let gray = light(pixel);
+        *pixel = pixel.map(|part| (part - gray).mul_add(RICHER, gray).max(0.0));
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "held between 0 and 255"
+    )]
+    let byte = |part: f32| ((part * darker).min(1.0).powf(1.0 / 2.2) * 255.0).round() as u8;
+    let bgra = pixels
+        .iter()
+        .flat_map(|[red, green, blue]| [byte(*blue), byte(*green), byte(*red), u8::MAX])
+        .collect();
+    Ok((bgra, side))
+}
+
+/// # Errors
+/// When the picture can't be read or is larger than a cover should be.
+pub fn cover(bytes: &[u8], side: u32) -> Result<Cover, ImageError> {
+    let square = square(bytes)?;
+    let (small, out) = square.shrunk(side);
+    let png = rgb_png(&small, (out, out), Compression::Fast).ok_or(ImageError::Damaged)?;
+    let (tint, vivid) = colors(&square.shrunk(COVER_CELLS).0);
+    Ok(Cover { png, tint, vivid })
+}
+
+fn colors(rgb: &[u8]) -> ([u8; 3], [u8; 3]) {
+    const PLAIN: [u8; 3] = [150, 150, 160];
+    const RICHER: f32 = 1.5;
+    const LIGHTER: f32 = 30.0;
+    let (mut vivid, mut best) = (PLAIN, 0.0);
+    let (mut sum, mut weight) = ([0.0; 3], 0.0);
+    for pixel in rgb.as_chunks::<3>().0 {
+        let [high, low] = [pixel.iter().max(), pixel.iter().min()]
+            .map(|side| f32::from(side.copied().unwrap_or_default()) / 255.0);
+        let color = high - low;
+        if color * (0.35 + high) > best {
+            best = color * (0.35 + high);
+            vivid = *pixel;
+        }
+        let share = 0.05 + color;
+        for (sum, part) in sum.iter_mut().zip(pixel) {
+            *sum = f32::from(*part).mul_add(share, *sum);
+        }
+        weight += share;
+    }
+    let average = sum.map(|part| part / f32::max(weight, f32::EPSILON));
+    let middle = f32::midpoint(
+        average.iter().copied().fold(f32::MIN, f32::max),
+        average.iter().copied().fold(f32::MAX, f32::min),
+    );
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "held between 0 and 255"
+    )]
+    let tint = average.map(|part| {
+        (part - middle)
+            .mul_add(RICHER, middle + LIGHTER)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    });
+    (tint, vivid)
 }
 
 fn decoded(

@@ -1,0 +1,881 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 00:00:00 +0100
+Subject: [PATCH 177/195] Hook the question whether the chat is seen once
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/gpui_shortcuts.rs  |   8 +-
+ crates/runtime-desktop/src/hidden_channels.rs | 182 ++++++++----------
+ crates/runtime-desktop/src/lib.rs             |   2 +
+ crates/runtime-desktop/src/over_chat.rs       |  81 ++++++++
+ crates/sigs/src/locate.rs                     |  33 +++-
+ crates/sigs/src/locate/chat_attended.rs       |  80 ++++++++
+ crates/sigs/src/locate/hidden_channels.rs     | 150 +++------------
+ crates/sigs/src/locate/mouse_block.rs         |  51 +++++
+ crates/sigs/src/located.rs                    |  12 +-
+ 9 files changed, 371 insertions(+), 228 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/over_chat.rs
+ create mode 100644 crates/sigs/src/locate/chat_attended.rs
+ create mode 100644 crates/sigs/src/locate/mouse_block.rs
+
+diff --git a/crates/runtime-desktop/src/gpui_shortcuts.rs b/crates/runtime-desktop/src/gpui_shortcuts.rs
+index 10aa85de8d842a2d6024b8ed39d904b80008dc92..fa9db28776c95dc16e2f0a840e2db3b453781c17 100644
+--- a/crates/runtime-desktop/src/gpui_shortcuts.rs
++++ b/crates/runtime-desktop/src/gpui_shortcuts.rs
+@@ -205,7 +205,7 @@ unsafe fn backspace_input(window: *const c_void, event: *const u8, layout: &KeyD
+    // SAFETY: the caller's live event, whose tag opens it.
+    if event.is_null()
+       || unsafe { event.cast::<u32>().read_unaligned() } != layout.tag
+-      || crate::hidden_channels::covers_chat(window)
++      || crate::over_chat::covers(window)
+    {
+       return Input::Other;
+    }
+@@ -286,13 +286,13 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
+       let bare = !ctrl && alt == 0 && shift == 0 && !extra_modifier;
+       #[cfg(windows)]
+       if !ptr.is_null()
+-         && phoenix_runtime::guard!("shortcuts: hidden channel", false, unsafe {
++         && phoenix_runtime::guard!("shortcuts: over the chat", false, unsafe {
+             // SAFETY: the key string owns len live bytes until the event is
+             // dropped, and the window is the dispatcher's.
+-            crate::hidden_channels::takes_key(
++            crate::over_chat::takes_key(
+                window,
+                std::slice::from_raw_parts(ptr, len),
+-               crate::hidden_channels::Held {
++               crate::over_chat::Held {
+                   ctrl,
+                   alt: alt != 0,
+                   platform: extra_modifier,
+diff --git a/crates/runtime-desktop/src/hidden_channels.rs b/crates/runtime-desktop/src/hidden_channels.rs
+index ccc1fe91c3b6c96b2b45b49f4f60b4b316d1282c..9ba714ae595aec7773e00abe0ff472f398d9c929 100644
+--- a/crates/runtime-desktop/src/hidden_channels.rs
++++ b/crates/runtime-desktop/src/hidden_channels.rs
+@@ -67,6 +67,7 @@ use crate::{
+    },
+    members::MIN_SNOWFLAKE,
+    modal,
++   over_chat::Held,
+ };
+ 
+ type ListFn = unsafe extern "C" fn(usize, usize, u64, usize, usize, usize, usize) -> usize;
+@@ -88,7 +89,6 @@ type BodyFn = unsafe extern "C" fn(
+    usize,
+    usize,
+ ) -> *mut RawAnyElement;
+-type AttendedFn = unsafe extern "C" fn(usize, usize) -> bool;
+ type HostsFn = unsafe extern "C" fn(*const u8, usize) -> bool;
+ type PreloadFn = unsafe extern "C" fn(u64, usize, usize);
+ type PaneFn = unsafe extern "C" fn(usize, u64, usize);
+@@ -144,26 +144,25 @@ const JUSTIFY_CENTER: u8 = 4;
+ const WRAPS: u8 = 1;
+ 
+ struct Slots {
+-   list:     OnceLock<ListFn>,
+-   kept:     OnceLock<KeptFn>,
+-   ask:      OnceLock<AskFn>,
+-   granted:  OnceLock<GrantedFn>,
+-   collect:  OnceLock<CollectFn>,
+-   moves:    OnceLock<MovesFn>,
+-   record:   OnceLock<RecordFn>,
+-   state:    OnceLock<StateFn>,
+-   press:    OnceLock<PressFn>,
+-   open:     OnceLock<OpenFn>,
+-   opener:   OnceLock<OpenFn>,
+-   row:      OnceLock<RowFn>,
+-   body:     OnceLock<BodyFn>,
+-   attended: OnceLock<AttendedFn>,
+-   hosts:    OnceLock<HostsFn>,
+-   preload:  OnceLock<PreloadFn>,
+-   tick:     OnceLock<TickFn>,
+-   pane:     OnceLock<PaneFn>,
+-   jump:     OnceLock<JumpFn>,
+-   bursts:   OnceLock<BurstsFn>,
++   list:    OnceLock<ListFn>,
++   kept:    OnceLock<KeptFn>,
++   ask:     OnceLock<AskFn>,
++   granted: OnceLock<GrantedFn>,
++   collect: OnceLock<CollectFn>,
++   moves:   OnceLock<MovesFn>,
++   record:  OnceLock<RecordFn>,
++   state:   OnceLock<StateFn>,
++   press:   OnceLock<PressFn>,
++   open:    OnceLock<OpenFn>,
++   opener:  OnceLock<OpenFn>,
++   row:     OnceLock<RowFn>,
++   body:    OnceLock<BodyFn>,
++   hosts:   OnceLock<HostsFn>,
++   preload: OnceLock<PreloadFn>,
++   tick:    OnceLock<TickFn>,
++   pane:    OnceLock<PaneFn>,
++   jump:    OnceLock<JumpFn>,
++   bursts:  OnceLock<BurstsFn>,
+ }
+ 
+ struct Listed {
+@@ -191,32 +190,32 @@ struct Teller {
+ }
+ 
+ static FOUND: OnceLock<HiddenChannels> = OnceLock::new();
++static BLOCK: OnceLock<usize> = OnceLock::new();
+ 
+ pub fn hitbox_field() -> Option<usize> {
+-   FOUND.get().map(|found| found.blocks).filter(|&at| at != 0)
++   BLOCK.get().copied()
+ }
+ 
+ static CALLS: Slots = Slots {
+-   list:     OnceLock::new(),
+-   kept:     OnceLock::new(),
+-   ask:      OnceLock::new(),
+-   granted:  OnceLock::new(),
+-   collect:  OnceLock::new(),
+-   moves:    OnceLock::new(),
+-   record:   OnceLock::new(),
+-   state:    OnceLock::new(),
+-   press:    OnceLock::new(),
+-   open:     OnceLock::new(),
+-   opener:   OnceLock::new(),
+-   row:      OnceLock::new(),
+-   body:     OnceLock::new(),
+-   attended: OnceLock::new(),
+-   hosts:    OnceLock::new(),
+-   preload:  OnceLock::new(),
+-   tick:     OnceLock::new(),
+-   pane:     OnceLock::new(),
+-   jump:     OnceLock::new(),
+-   bursts:   OnceLock::new(),
++   list:    OnceLock::new(),
++   kept:    OnceLock::new(),
++   ask:     OnceLock::new(),
++   granted: OnceLock::new(),
++   collect: OnceLock::new(),
++   moves:   OnceLock::new(),
++   record:  OnceLock::new(),
++   state:   OnceLock::new(),
++   press:   OnceLock::new(),
++   open:    OnceLock::new(),
++   opener:  OnceLock::new(),
++   row:     OnceLock::new(),
++   body:    OnceLock::new(),
++   hosts:   OnceLock::new(),
++   preload: OnceLock::new(),
++   tick:    OnceLock::new(),
++   pane:    OnceLock::new(),
++   jump:    OnceLock::new(),
++   bursts:  OnceLock::new(),
+ };
+ static READY: AtomicBool = AtomicBool::new(false);
+ static BROKEN: AtomicBool = AtomicBool::new(false);
+@@ -255,7 +254,6 @@ static ROW_PRESS: RcFnVtbl = RcFnVtbl::zst(row_press as *const c_void);
+ unsafe extern "system" {
+    fn GetForegroundWindow() -> isize;
+    fn IsWindow(window: isize) -> i32;
+-   fn GetWindowThreadProcessId(window: isize, process: *mut u32) -> u32;
+ }
+ 
+ thread_local! {
+@@ -327,11 +325,20 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+          return;
+       },
+    };
++   let block = match crate::located::MOUSE_BLOCK.get(ix) {
++      Ok(block) => block,
++      Err(err) => {
++         log::warn!("hidden channels: {err}, they stay hidden");
++         return;
++      },
++   };
+    let _ = FOUND.set(found);
++   let _ = BLOCK.set(block);
+    // SAFETY: runs before Discord's threads do. The locator read what each
+    // function takes, and every detour forwards all of it.
+-   let hooked = unsafe { hook(image, &found, row) };
+-   if hooked.is_none() {
++   let hooked =
++      crate::over_chat::install(image, ix) && unsafe { hook(image, &found, row) }.is_some();
++   if !hooked {
+       log::warn!("hidden channels: not every place was hooked, they stay hidden");
+       return;
+    }
+@@ -369,7 +376,6 @@ unsafe fn hook(image: &Image<'static>, found: &HiddenChannels, row: usize) -> Op
+    entry!(opener, OpenFn, found.opener, opener_detour);
+    entry!(row, RowFn, row, row_detour);
+    entry!(body, BodyFn, found.body, body_detour);
+-   entry!(attended, AttendedFn, found.attended, attended_detour);
+    entry!(preload, PreloadFn, found.preload, preload_detour);
+    entry!(hosts, HostsFn, found.hosting.func, hosts_detour);
+    entry!(tick, TickFn, found.tick, tick_detour);
+@@ -1110,7 +1116,7 @@ unsafe fn cover(row: *mut RawAnyElement, channel: u64, window: usize) -> Option<
+       );
+    }
+    gpui::pointing(&mut over);
+-   let covers = modal::block_below(&mut over, FOUND.get()?.blocks)
++   let covers = modal::block_below(&mut over, *BLOCK.get()?)
+       && modal::swallow_presses(&mut over)
+       && modal::listen_mouse_down(
+          &mut over,
+@@ -1210,22 +1216,8 @@ fn page_lives() -> bool {
+    OPEN.load(Ordering::Acquire) != 0 && unsafe { IsWindow(FRONT.load(Ordering::Acquire)) } != 0
+ }
+ 
+-fn front_of_ours() -> Option<isize> {
+-   let mut process = 0;
+-   // SAFETY: plain questions to Windows, and `process` is a live `u32`.
+-   let front = unsafe {
+-      let front = GetForegroundWindow();
+-      GetWindowThreadProcessId(front, &raw mut process);
+-      front
+-   };
+-   (process == std::process::id()).then_some(front)
+-}
+-
+-unsafe extern "C" fn attended_detour(pane: usize, app: usize) -> bool {
+-   let covered =
+-      page_lives() && front_of_ours().is_none_or(|front| front == FRONT.load(Ordering::Acquire));
+-   // SAFETY: both of Discord's own arguments.
+-   !covered && unsafe { (CALLS.attended.wait())(pane, app) }
++pub fn lies_over() -> Option<isize> {
++   page_lives().then(|| FRONT.load(Ordering::Acquire))
+ }
+ 
+ unsafe extern "C" fn bursts_detour(
+@@ -1522,13 +1514,6 @@ fn facts(row: &PageNode) -> Option<RawDiv> {
+    Some(facts)
+ }
+ 
+-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+-pub struct Held {
+-   pub ctrl:     bool,
+-   pub alt:      bool,
+-   pub platform: bool,
+-}
+-
+ #[derive(Debug, PartialEq, Eq)]
+ enum Key {
+    Leaves,
+@@ -1575,11 +1560,14 @@ fn key_on_page(key: &[u8], held: Held) -> Key {
+    }
+ }
+ 
++pub fn keyed(window: *const c_void) {
++   KEYED.store(window.addr(), Ordering::Release);
++}
++
+ /// # Safety
+ ///
+ /// `window` is the live `&mut Window` a key is being dispatched to.
+ pub unsafe fn takes_key(window: *const c_void, key: &[u8], held: Held) -> bool {
+-   KEYED.store(window.addr(), Ordering::Release);
+    if !covers_chat(window) || modal::is_open() {
+       return false;
+    }
+@@ -1731,25 +1719,23 @@ mod tests {
+    #[test]
+    fn a_click_on_a_hidden_channel_never_reaches_discord() {
+       let _ = FOUND.set(HiddenChannels {
+-         list:     0,
+-         kept:     0,
+-         asks:     [0; 2],
+-         granted:  0,
+-         collect:  0,
+-         moves:    0,
+-         kind:     KIND,
+-         id:       ID,
+-         record:   0,
+-         state:    0,
+-         press:    0,
+-         open:     0,
+-         opener:   0,
+-         body:     0,
+-         late:     false,
+-         page:     0,
+-         attended: 0,
+-         blocks:   0,
+-         hosting:  Hosting {
++         list:    0,
++         kept:    0,
++         asks:    [0; 2],
++         granted: 0,
++         collect: 0,
++         moves:   0,
++         kind:    KIND,
++         id:      ID,
++         record:  0,
++         state:   0,
++         press:   0,
++         open:    0,
++         opener:  0,
++         body:    0,
++         late:    false,
++         page:    0,
++         hosting: Hosting {
+             func:          0,
+             rows:          0,
+             row_count:     8,
+@@ -1759,14 +1745,14 @@ mod tests {
+             id:            0x90,
+             kind:          0xB4,
+          },
+-         item:     0,
+-         preload:  0,
+-         tick:     0,
+-         pane:     0,
+-         jump:     0,
+-         bursts:   None,
+-         signed:   0,
+-         account:  8,
++         item:    0,
++         preload: 0,
++         tick:    0,
++         pane:    0,
++         jump:    0,
++         bursts:  None,
++         signed:  0,
++         account: 8,
+       });
+       let _ = CALLS.ask.set(original_ask);
+       let _ = CALLS.granted.set(original_granted);
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 8b4845edca596e6c3665159df32a9158b00ee821..03df1aea1a1bf2689bfddf24a4aa7053beb79f77 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -208,6 +208,8 @@ mod onboarding;
+ #[cfg(windows)]
+ mod original_images;
+ mod os;
++#[cfg(windows)]
++mod over_chat;
+ mod pending_delete;
+ #[cfg(windows)]
+ mod pin_confirm;
+diff --git a/crates/runtime-desktop/src/over_chat.rs b/crates/runtime-desktop/src/over_chat.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8ef0ccb4f8b082280733a0a6ac6b333650cbefaf
+--- /dev/null
++++ b/crates/runtime-desktop/src/over_chat.rs
+@@ -0,0 +1,81 @@
++use std::{
++   ffi::c_void,
++   sync::OnceLock,
++};
++
++use phoenix_hook::image::Image;
++
++use crate::hidden_channels;
++
++type AttendedFn = unsafe extern "C" fn(usize, usize) -> bool;
++
++static ATTENDED: OnceLock<AttendedFn> = OnceLock::new();
++static HOOKED: OnceLock<bool> = OnceLock::new();
++
++#[link(name = "user32")]
++unsafe extern "system" {
++   fn GetForegroundWindow() -> isize;
++   fn GetWindowThreadProcessId(window: isize, process: *mut u32) -> u32;
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Held {
++   pub ctrl:     bool,
++   pub alt:      bool,
++   pub platform: bool,
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) -> bool {
++   *HOOKED.get_or_init(|| {
++      let found = match crate::located::CHAT_ATTENDED.get(ix) {
++         Ok(found) => found,
++         Err(err) => {
++            log::warn!("over the chat: {err}");
++            return false;
++         },
++      };
++      // SAFETY: the locator checked a question about one pane, asked with the
++      // pane and the `App`, and the detour asks on with both.
++      let original = unsafe {
++         crate::hook::<AttendedFn>(
++            image,
++            found,
++            attended_detour as *const () as usize,
++            "over the chat",
++         )
++      };
++      original.is_some_and(|original| ATTENDED.set(original).is_ok())
++   })
++}
++
++pub fn front_of_ours() -> Option<isize> {
++   let mut process = 0;
++   // SAFETY: plain questions to Windows, which leaves `process` alone without
++   // a window in front.
++   let front = unsafe {
++      let front = GetForegroundWindow();
++      GetWindowThreadProcessId(front, &raw mut process);
++      front
++   };
++   (process == std::process::id()).then_some(front)
++}
++
++unsafe extern "C" fn attended_detour(pane: usize, app: usize) -> bool {
++   let covered = hidden_channels::lies_over()
++      .is_some_and(|over| front_of_ours().is_none_or(|front| front == over));
++   // SAFETY: both of Discord's own arguments.
++   !covered && unsafe { (ATTENDED.wait())(pane, app) }
++}
++
++pub fn covers(window: *const c_void) -> bool {
++   hidden_channels::covers_chat(window)
++}
++
++/// # Safety
++///
++/// `window` is the live `&mut Window` a key is being dispatched to.
++pub unsafe fn takes_key(window: *const c_void, key: &[u8], held: Held) -> bool {
++   hidden_channels::keyed(window);
++   // SAFETY: forwarded from the caller.
++   unsafe { hidden_channels::takes_key(window, key, held) }
++}
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 85b786592886c7ee00033a24f2b814b395ac7992..c5d88b5f85f4158f6b6d170e207a6995e28593d4 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -109,8 +109,12 @@ pub mod typing_line;
+ #[cfg(desktop_locators)]
+ pub mod header;
+ #[cfg(desktop_locators)]
++pub mod chat_attended;
++#[cfg(desktop_locators)]
+ pub mod hidden_channels;
+ #[cfg(desktop_locators)]
++pub mod mouse_block;
++#[cfg(desktop_locators)]
+ pub mod hosted;
+ #[cfg(desktop_locators)]
+ pub mod hover_bar;
+@@ -3367,14 +3371,38 @@ pub const LOCATORS: &[Locator] = &[
+    },
+    #[cfg(desktop_locators)]
+    Locator {
+-      name:     "hidden channels",
++      name:     "chat attended",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         let found = chat_attended::chat_attended(ix)?;
++         hookable(ix, found)?;
++         Ok(format!("{found:#x}"))
++      },
++   },
++   #[cfg(desktop_locators)]
++   Locator {
++      name:     "mouse block",
+       families: DESKTOP,
+       run:      |ix| {
+          if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
+             return Ok("windows only".to_owned());
+          }
+          let layout = gpui_layout::gpui_layouts(ix, &gpui::gpui(ix)?)?;
+-         let found = hidden_channels::hidden_channels(ix, &layout.div)?;
++         mouse_block::mouse_block(ix, &layout.div).map(|found| format!("{found:#x}"))
++      },
++   },
++   #[cfg(desktop_locators)]
++   Locator {
++      name:     "hidden channels",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         let found = hidden_channels::hidden_channels(ix)?;
+          for func in [
+             found.granted,
+             found.collect,
+@@ -3382,7 +3410,6 @@ pub const LOCATORS: &[Locator] = &[
+             found.state,
+             found.opener,
+             found.body,
+-            found.attended,
+             found.hosting.func,
+             found.preload,
+             found.tick,
+diff --git a/crates/sigs/src/locate/chat_attended.rs b/crates/sigs/src/locate/chat_attended.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..48d0e14859a9703b4c40f52ebf591560dcf0e941
+--- /dev/null
++++ b/crates/sigs/src/locate/chat_attended.rs
+@@ -0,0 +1,80 @@
++use std::collections::{
++   BTreeSet,
++   HashSet,
++};
++
++use crate::{
++   Found,
++   index::{
++      Func,
++      Index,
++      Op,
++   },
++   one,
++};
++
++const MARKS_READ: &[u8] = b"ack_automatic";
++const QUESTION: usize = 0x100;
++const QUESTION_HEAD: usize = 12;
++const FEW: usize = 60;
++
++pub fn chat_attended(ix: &Index<'_>) -> Found<usize> {
++   let mut found = BTreeSet::new();
++   for marker in ix.literal(MARKS_READ).iter() {
++      let callers = callers(ix, marker);
++      let mut asked = callers
++         .iter()
++         .map(|caller| caller.calls().into_iter().collect::<BTreeSet<_>>());
++      let Some(first) = asked.next() else { continue };
++      let shared = asked.fold(first, |shared, other| &shared & &other);
++      found.extend(
++         shared
++            .into_iter()
++            .filter(|&callee| asks_for_attention(ix, callee)),
++      );
++   }
++   one(
++      "question whether a chat is looked at",
++      &found.into_iter().collect::<Vec<_>>(),
++   )
++}
++
++fn callers<'ix>(ix: &'ix Index<'ix>, func: &Func<'_>) -> Vec<Func<'ix>> {
++   let sites = ix.call_sites(func.start);
++   if sites.len() > FEW {
++      return Vec::new();
++   }
++   let mut seen = HashSet::new();
++   sites
++      .into_iter()
++      .filter_map(|site| ix.function(site))
++      .filter(|caller| seen.insert(caller.start))
++      .collect()
++}
++
++fn asks_for_attention(ix: &Index<'_>, func: usize) -> bool {
++   let (Ok(func), Some(pane)) = (ix.func(func), ix.isa.arg(0)) else {
++      return false;
++   };
++   if func.size() >= QUESTION {
++      return false;
++   }
++   let flags = func
++      .head(QUESTION_HEAD)
++      .iter()
++      .filter_map(|step| {
++         match step.op {
++            Op::CmpMem {
++               base,
++               offset,
++               size: 1,
++               value,
++            } if base == pane => Some((offset, value)),
++            _ => None,
++         }
++      })
++      .collect::<Vec<_>>();
++   flags
++      .iter()
++      .any(|&(covered, value)| value == 0 && flags.contains(&(covered - 1, 1)))
++}
+diff --git a/crates/sigs/src/locate/hidden_channels.rs b/crates/sigs/src/locate/hidden_channels.rs
+index 9b34f6138ed4898dc50df6f1597f62d903c5046f..8274de65cd67c63d5de8bd7ed97c31ecba315f16 100644
+--- a/crates/sigs/src/locate/hidden_channels.rs
++++ b/crates/sigs/src/locate/hidden_channels.rs
+@@ -28,7 +28,6 @@ use crate::{
+    },
+    locate::{
+       channel::channel_row,
+-      gpui_layout::DivLayout,
+       voice_join::ways_to_open,
+    },
+    one,
+@@ -44,9 +43,6 @@ const JUMP: &str = "nav/chat_jump.rs";
+ const BURSTS: &str = "discord-desktop-expressions/src/chat/burst.rs";
+ const BODY_ID: &[u8] = b"app-body-row";
+ const PAGE_ID: &[u8] = b"page";
+-const MARKS_READ: &[u8] = b"ack_automatic";
+-const QUESTION: usize = 0x100;
+-const QUESTION_HEAD: usize = 12;
+ const THUNK: usize = 0x40;
+ const MODEL: usize = 0x800;
+ const SMALL: usize = 0x300;
+@@ -65,9 +61,6 @@ const UP_TO_HUB: usize = 7;
+ const FIRST_CHANNEL_ROW: u64 = 5;
+ pub const ROW: usize = 0x18;
+ const GRANTS: [u64; 2] = [0x20000, 0x2000];
+-const NO_LAYER: &[u8] = b"attempted to dereference an ArenaRef after its Arena was cleared";
+-const SETTER: usize = 0x60;
+-const LETS_SCROLL: u64 = 2;
+ const NO_RECORD: u64 = 0xFFFE;
+ const BODY: usize = 0xE8;
+ const ELEMENT: usize = 0x20;
+@@ -89,36 +82,34 @@ pub struct Hosting {
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+ pub struct HiddenChannels {
+-   pub list:     usize,
+-   pub kept:     usize,
+-   pub asks:     [usize; 2],
+-   pub granted:  usize,
+-   pub collect:  usize,
+-   pub moves:    usize,
+-   pub kind:     usize,
+-   pub id:       usize,
+-   pub record:   usize,
+-   pub state:    usize,
+-   pub press:    usize,
+-   pub open:     usize,
+-   pub opener:   usize,
+-   pub body:     usize,
+-   pub late:     bool,
+-   pub page:     usize,
+-   pub attended: usize,
+-   pub blocks:   usize,
+-   pub hosting:  Hosting,
+-   pub item:     usize,
+-   pub preload:  usize,
+-   pub tick:     usize,
+-   pub pane:     usize,
+-   pub jump:     usize,
+-   pub bursts:   Option<usize>,
+-   pub signed:   usize,
+-   pub account:  usize,
+-}
+-
+-pub fn hidden_channels(ix: &Index<'_>, div: &DivLayout) -> Found<HiddenChannels> {
++   pub list:    usize,
++   pub kept:    usize,
++   pub asks:    [usize; 2],
++   pub granted: usize,
++   pub collect: usize,
++   pub moves:   usize,
++   pub kind:    usize,
++   pub id:      usize,
++   pub record:  usize,
++   pub state:   usize,
++   pub press:   usize,
++   pub open:    usize,
++   pub opener:  usize,
++   pub body:    usize,
++   pub late:    bool,
++   pub page:    usize,
++   pub hosting: Hosting,
++   pub item:    usize,
++   pub preload: usize,
++   pub tick:    usize,
++   pub pane:    usize,
++   pub jump:    usize,
++   pub bursts:  Option<usize>,
++   pub signed:  usize,
++   pub account: usize,
++}
++
++pub fn hidden_channels(ix: &Index<'_>) -> Found<HiddenChannels> {
+    if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
+       return Err("hidden channels are found on Windows only".into());
+    }
+@@ -168,8 +159,6 @@ pub fn hidden_channels(ix: &Index<'_>, div: &DivLayout) -> Found<HiddenChannels>
+       body: body.start,
+       late: late_window(ix, &body)?,
+       page,
+-      attended: attended(ix)?,
+-      blocks: blocks(ix, div)?,
+    })
+ }
+ 
+@@ -625,41 +614,6 @@ fn bursts(ix: &Index<'_>) -> Option<usize> {
+    one("reaction effects over the chat", &found).ok()
+ }
+ 
+-fn blocks(ix: &Index<'_>, div: &DivLayout) -> Found<usize> {
+-   let mut found = BTreeSet::new();
+-   let layers = ix
+-      .text(NO_LAYER)
+-      .into_iter()
+-      .flat_map(|hit| ix.loaders(hit..hit + 1))
+-      .filter(|func| func.size() <= SETTER)
+-      .map(|func| func.start)
+-      .collect::<BTreeSet<_>>();
+-   for site in layers.into_iter().flat_map(|layer| ix.call_sites(layer)) {
+-      let Some(setter) = ix.function(site).filter(|func| func.size() <= SETTER) else {
+-         continue;
+-      };
+-      found.extend(setter.steps().iter().find_map(|step| {
+-         match step.op {
+-            Op::Store {
+-               value: Value::Imm(LETS_SCROLL),
+-               base,
+-               offset,
+-               size: 1,
+-            } if step.at > site && base == ix.isa.ret() => {
+-               usize::try_from(offset)
+-                  .ok()
+-                  .filter(|field| (div.base_style..div.interactivity_size).contains(field))
+-            },
+-            _ => None,
+-         }
+-      }));
+-   }
+-   one(
+-      "field that keeps the pointer from what is below",
+-      &found.into_iter().collect::<Vec<_>>(),
+-   )
+-}
+-
+ fn stores(steps: &[Step], keep: impl Fn(&Value) -> bool) -> Vec<(Reg, isize, u8)> {
+    steps
+       .iter()
+@@ -977,51 +931,3 @@ fn holds_second(before: &[Instruction], reg: Register, frame: Register) -> bool
+          })
+          .is_some_and(|insn| insn.op1_register() == SECOND)
+ }
+-
+-fn attended(ix: &Index<'_>) -> Found<usize> {
+-   let mut found = BTreeSet::new();
+-   for marker in ix.literal(MARKS_READ).iter() {
+-      let callers = callers(ix, marker);
+-      let mut asked = callers
+-         .iter()
+-         .map(|caller| caller.calls().into_iter().collect::<BTreeSet<_>>());
+-      let Some(first) = asked.next() else { continue };
+-      let shared = asked.fold(first, |shared, other| &shared & &other);
+-      found.extend(
+-         shared
+-            .into_iter()
+-            .filter(|&callee| asks_for_attention(ix, callee)),
+-      );
+-   }
+-   one(
+-      "question whether a chat is looked at",
+-      &found.into_iter().collect::<Vec<_>>(),
+-   )
+-}
+-
+-fn asks_for_attention(ix: &Index<'_>, func: usize) -> bool {
+-   let (Ok(func), Some(pane)) = (ix.func(func), ix.isa.arg(0)) else {
+-      return false;
+-   };
+-   if func.size() >= QUESTION {
+-      return false;
+-   }
+-   let flags = func
+-      .head(QUESTION_HEAD)
+-      .iter()
+-      .filter_map(|step| {
+-         match step.op {
+-            Op::CmpMem {
+-               base,
+-               offset,
+-               size: 1,
+-               value,
+-            } if base == pane => Some((offset, value)),
+-            _ => None,
+-         }
+-      })
+-      .collect::<Vec<_>>();
+-   flags
+-      .iter()
+-      .any(|&(covered, value)| value == 0 && flags.contains(&(covered - 1, 1)))
+-}
+diff --git a/crates/sigs/src/locate/mouse_block.rs b/crates/sigs/src/locate/mouse_block.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6f391c6936fdc81533aabe469ed40e4cd2c7ca67
+--- /dev/null
++++ b/crates/sigs/src/locate/mouse_block.rs
+@@ -0,0 +1,51 @@
++use std::collections::BTreeSet;
++
++use crate::{
++   Found,
++   index::{
++      Index,
++      Op,
++      Value,
++   },
++   locate::gpui_layout::DivLayout,
++   one,
++};
++
++const NO_LAYER: &[u8] = b"attempted to dereference an ArenaRef after its Arena was cleared";
++const SETTER: usize = 0x60;
++const LETS_SCROLL: u64 = 2;
++
++pub fn mouse_block(ix: &Index<'_>, div: &DivLayout) -> Found<usize> {
++   let mut found = BTreeSet::new();
++   let layers = ix
++      .text(NO_LAYER)
++      .into_iter()
++      .flat_map(|hit| ix.loaders(hit..hit + 1))
++      .filter(|func| func.size() <= SETTER)
++      .map(|func| func.start)
++      .collect::<BTreeSet<_>>();
++   for site in layers.into_iter().flat_map(|layer| ix.call_sites(layer)) {
++      let Some(setter) = ix.function(site).filter(|func| func.size() <= SETTER) else {
++         continue;
++      };
++      found.extend(setter.steps().iter().find_map(|step| {
++         match step.op {
++            Op::Store {
++               value: Value::Imm(LETS_SCROLL),
++               base,
++               offset,
++               size: 1,
++            } if step.at > site && base == ix.isa.ret() => {
++               usize::try_from(offset)
++                  .ok()
++                  .filter(|field| (div.base_style..div.interactivity_size).contains(field))
++            },
++            _ => None,
++         }
++      }));
++   }
++   one(
++      "field that keeps the pointer from what is below",
++      &found.into_iter().collect::<Vec<_>>(),
++   )
++}
+diff --git a/crates/sigs/src/located.rs b/crates/sigs/src/located.rs
+index 00ada7fc90408501e2f4bcd63fa6369abfa14b7c..0d964bf7b8c3f6c8d6aac2ac52a8f5ecef55add1 100644
+--- a/crates/sigs/src/located.rs
++++ b/crates/sigs/src/located.rs
+@@ -1156,9 +1156,15 @@ pub static KEPT_PLACE: Locator<locate::kept_place::KeptPlace> =
+    Locator::new("kept_place::kept_place", |ix| {
+       locate::kept_place::kept_place(ix)
+    });
++pub static CHAT_ATTENDED: Locator<usize> = Locator::new("chat_attended::chat_attended", |ix| {
++   locate::chat_attended::chat_attended(ix)
++});
++pub static MOUSE_BLOCK: Locator<usize> = Locator::new("mouse_block::mouse_block", |ix| {
++   locate::mouse_block::mouse_block(ix, &GPUI_LAYOUTS.get(ix)?.div)
++});
+ pub static HIDDEN_CHANNELS: Locator<locate::hidden_channels::HiddenChannels> =
+    Locator::new("hidden_channels::hidden_channels", |ix| {
+-      locate::hidden_channels::hidden_channels(ix, &GPUI_LAYOUTS.get(ix)?.div)
++      locate::hidden_channels::hidden_channels(ix)
+    });
+ pub static ONBOARDING_WAITS: Locator<[locate::CodePatch; 2]> =
+    Locator::new("onboarding::waits", |ix| locate::onboarding::waits(ix));
+@@ -1282,6 +1288,10 @@ static ALL: &[&dyn Prefetch] = &[
+    #[cfg(windows)]
+    &KEPT_PLACE,
+    #[cfg(windows)]
++   &CHAT_ATTENDED,
++   #[cfg(windows)]
++   &MOUSE_BLOCK,
++   #[cfg(windows)]
+    &HIDDEN_CHANNELS,
+    #[cfg(windows)]
+    &MESSAGE_DRAW,

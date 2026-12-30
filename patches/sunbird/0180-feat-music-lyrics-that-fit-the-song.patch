@@ -1,0 +1,479 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 00:00:00 +0100
+Subject: [PATCH 180/195] feat(music): lyrics that fit the song
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/music/lyrics.rs    |  18 ++-
+ .../runtime-desktop/src/music/lyrics/fetch.rs |  54 ++++++-
+ .../src/music/lyrics/stage/show.rs            |   3 +-
+ .../src/music/lyrics/timing.rs                |   9 +-
+ .../runtime-desktop/src/music/lyrics/view.rs  | 142 ++++++++++++------
+ crates/sigs/src/fixed.rs                      |  13 +-
+ 6 files changed, 177 insertions(+), 62 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/music/lyrics.rs b/crates/runtime-desktop/src/music/lyrics.rs
+index 0440dd91282a0e3172459d4f4552444178cf3980..207914735b6eec7aed9d2bef242fc289ecadc94f 100644
+--- a/crates/runtime-desktop/src/music/lyrics.rs
++++ b/crates/runtime-desktop/src/music/lyrics.rs
+@@ -16,6 +16,7 @@ use std::{
+       MutexGuard,
+       PoisonError,
+       atomic::{
++         AtomicI32,
+          AtomicU8,
+          AtomicU64,
+          Ordering,
+@@ -75,9 +76,23 @@ pub struct Shown {
+    credit: Credit,
+    two:    bool,
+    latin:  bool,
++   asked:  Arc<Asked>,
++   own:    AtomicI32,
+ }
+ 
+ impl Shown {
++   fn own(&self) -> i32 {
++      self.own.load(Ordering::Relaxed)
++   }
++
++   fn turn(&self, by: i32) {
++      let next = timing::held(self.own() + by);
++      self.own.store(next, Ordering::Relaxed);
++      if let Some(on) = on().as_ref() {
++         on.fetcher.keep_own(Arc::clone(&self.asked), next);
++      }
++   }
++
+    fn source(&self) -> String {
+       let mut source = format!("Lyrics from {}", self.credit.name);
+       if self.lyrics.timing == Timing::Lines {
+@@ -344,7 +359,8 @@ pub fn sung(number: u64, at: Duration) -> Option<(String, Option<Duration>)> {
+    let Status::Ready(words) = status(number) else {
+       return None;
+    };
+-   let lead = timing::lead(super::state(|state| state.device.clone()).as_ref());
++   let device = super::state(|state| state.device.clone());
++   let lead = timing::lead(device.as_ref()) + words.own();
+    let at = i64::try_from(at.as_millis()).ok()? + i64::from(lead);
+    let at = u32::try_from(at.max(0)).ok()?;
+    let lines = &words.lyrics.lines;
+diff --git a/crates/runtime-desktop/src/music/lyrics/fetch.rs b/crates/runtime-desktop/src/music/lyrics/fetch.rs
+index 788d591e1177054db61e5e2a0152d2beae92119e..1ccccde5b5275cde6ffbe2a8a70540e2cba42a2e 100644
+--- a/crates/runtime-desktop/src/music/lyrics/fetch.rs
++++ b/crates/runtime-desktop/src/music/lyrics/fetch.rs
+@@ -1,11 +1,13 @@
+ use std::{
+    collections::HashMap,
++   iter,
+    sync::{
+       Arc,
+       Mutex,
+       PoisonError,
+       atomic::{
+          AtomicBool,
++         AtomicI32,
+          AtomicU32,
+          Ordering,
+       },
+@@ -55,8 +57,13 @@ pub struct Wish {
+    pub song:   Asked,
+ }
+ 
++enum Told {
++   Wish(Wish),
++   Own(Arc<Asked>, i32),
++}
++
+ pub struct Fetcher {
+-   tell: Sender<Wish>,
++   tell: Sender<Told>,
+    live: Arc<AtomicBool>,
+ }
+ 
+@@ -201,7 +208,11 @@ impl Fetcher {
+    }
+ 
+    pub fn ask(&self, wish: Wish) {
+-      let _ = self.tell.send(wish);
++      let _ = self.tell.send(Told::Wish(wish));
++   }
++
++   pub fn keep_own(&self, song: Arc<Asked>, own: i32) {
++      let _ = self.tell.send(Told::Own(song, own));
+    }
+ }
+ 
+@@ -211,9 +222,27 @@ impl Drop for Fetcher {
+    }
+ }
+ 
+-fn serve(told: &Receiver<Wish>, live: &AtomicBool) {
++fn serve(told: &Receiver<Told>, live: &AtomicBool) {
+    while let Ok(first) = told.recv() {
+-      let wish = told.try_iter().last().unwrap_or(first);
++      let mut wish = None;
++      let mut own: Option<(Arc<Asked>, i32)> = None;
++      for told in iter::once(first).chain(told.try_iter()) {
++         match told {
++            Told::Wish(next) => wish = Some(next),
++            Told::Own(song, by) => {
++               if let Some((last, by)) = own.take().filter(|(last, _)| *last != song) {
++                  keep_own(&last, by);
++               }
++               own = Some((song, by));
++            },
++         }
++      }
++      if let Some((song, by)) = own {
++         keep_own(&song, by);
++      }
++      let Some(wish) = wish else {
++         continue;
++      };
+       let mut web = WEB.lock().unwrap_or_else(PoisonError::into_inner);
+       if !live.load(Ordering::Acquire) {
+          return;
+@@ -226,13 +255,19 @@ fn serve(told: &Receiver<Wish>, live: &AtomicBool) {
+    }
+ }
+ 
++fn keep_own(song: &Asked, own: i32) {
++   if let Some(Err(err)) = cache().map(|cache| cache.keep_own(song, own)) {
++      log::warn!("lyrics: the timing of a song was not saved: {}", err.kind());
++   }
++}
++
+ fn look(song: &Asked, web: &mut Web, live: &AtomicBool) -> Status {
+    let Some(cache) = cache() else {
+       return Status::Offline;
+    };
+    let cleared = CLEARED.load(Ordering::Acquire);
+-   if let Some(found) = cache.get(song) {
+-      return status(&found);
++   if let Some(kept) = cache.get(song) {
++      return status(song, &kept.found, kept.own);
+    }
+    let list = web.list(&cache, live);
+    match find(song, &list, &mut |url| web.get(url, LONGEST_ANSWER, live)) {
+@@ -245,14 +280,15 @@ fn look(song: &Asked, web: &mut Web, live: &AtomicBool) -> Status {
+          {
+             log::warn!("lyrics: they were not kept: {}", err.kind());
+          }
+-         status(&found)
++         let own = cache.get(song).map_or(0, |kept| kept.own);
++         status(song, &found, own)
+       },
+       Err(Trouble::Busy(wait)) => Status::Busy(Instant::now() + wait),
+       Err(Trouble::Offline) => Status::Offline,
+    }
+ }
+ 
+-fn status(found: &Found) -> Status {
++fn status(song: &Asked, found: &Found, own: i32) -> Status {
+    match found {
+       Found::Wordless => Status::Wordless,
+       Found::Nothing => Status::Nothing,
+@@ -264,6 +300,8 @@ fn status(found: &Found) -> Status {
+                latin: lyrics.lines.iter().any(|line| line.latin.is_some()),
+                lyrics,
+                credit: file.credit.clone(),
++               asked: Arc::new(song.clone()),
++               own: AtomicI32::new(own),
+             }))
+          })
+       },
+diff --git a/crates/runtime-desktop/src/music/lyrics/stage/show.rs b/crates/runtime-desktop/src/music/lyrics/stage/show.rs
+index c1ba165bcb9a2660a88ef584c35325d9abec99d9..99c6786a8aa43aa53536bad823e59a5ef1e595fd 100644
+--- a/crates/runtime-desktop/src/music/lyrics/stage/show.rs
++++ b/crates/runtime-desktop/src/music/lyrics/stage/show.rs
+@@ -28,6 +28,7 @@ use windows_numerics::Matrix3x2;
+ 
+ use super::{
+    Scene,
++   TOP,
+    Tools,
+    rect,
+    roll::{
+@@ -428,7 +429,7 @@ impl Show {
+          share: if self.timed() {
+             scene.stands
+          } else {
+-            UNTIMED * scene.scale / high.max(1.0)
++            UNTIMED.mul_add(scene.scale / high.max(1.0), TOP)
+          },
+          focus,
+          gap,
+diff --git a/crates/runtime-desktop/src/music/lyrics/timing.rs b/crates/runtime-desktop/src/music/lyrics/timing.rs
+index 93e0883da89ee6cf3bc6bbf3c386f43e7d6b7f7f..8c7f9db6c8aec582ced43f6414a179a5bbd4d0c1 100644
+--- a/crates/runtime-desktop/src/music/lyrics/timing.rs
++++ b/crates/runtime-desktop/src/music/lyrics/timing.rs
+@@ -13,7 +13,8 @@ use serde::{
+ };
+ 
+ pub const STEP: i32 = 50;
+-const MOST: i32 = 2_000;
++pub const SONG_STEP: i32 = 100;
++const MOST: i32 = 5_000;
+ const EARLY: i32 = 70;
+ const WIRELESS: i32 = -150;
+ const MOST_DEVICES: usize = 64;
+@@ -73,8 +74,12 @@ pub fn lead(device: Option<&Device>) -> i32 {
+    shift(device) + EARLY
+ }
+ 
++pub fn held(shift: i32) -> i32 {
++   shift.clamp(-MOST, MOST)
++}
++
+ pub fn turn(device: &Device, by: i32) {
+-   let next = (shift(Some(device)) + by).clamp(-MOST, MOST);
++   let next = held(shift(Some(device)) + by);
+    with(|kept| {
+       if kept.devices.len() >= MOST_DEVICES && !kept.devices.contains_key(&device.key) {
+          kept.devices.pop_first();
+diff --git a/crates/runtime-desktop/src/music/lyrics/view.rs b/crates/runtime-desktop/src/music/lyrics/view.rs
+index 4209b1c7f91f7f7ab8233b015e9a58ab036d7e90..e65f9c352d074cbd7a8393dde9eb7284af93d418 100644
+--- a/crates/runtime-desktop/src/music/lyrics/view.rs
++++ b/crates/runtime-desktop/src/music/lyrics/view.rs
+@@ -147,6 +147,8 @@ const AGAIN: usize = 10;
+ const VIDEO: usize = 11;
+ const READINGS: usize = 12;
+ const WORDS: usize = 13;
++const SONG_EARLIER: usize = 14;
++const SONG_LATER: usize = 15;
+ const LINES: usize = 1_000;
+ 
+ const MORE: &str = r##"<svg viewBox="0 0 24 24"><path d="M6 12h.01M12 12h.01M18 12h.01" fill="none" stroke="#000" stroke-width="3.4" stroke-linecap="round"/></svg>"##;
+@@ -425,6 +427,7 @@ impl View {
+       ];
+       let mut next = (came < 1.0).then(|| now + FRAME);
+       self.words = None;
++      let lead = self.lead;
+       let inside = match &player {
+          _ if !allowed() => {
+             say(
+@@ -462,10 +465,12 @@ impl View {
+          Some(player) => {
+             match super::status(player.song.number) {
+                Status::Ready(words) if self.films => {
++                  self.lead = lead + words.own();
+                   self.words = Some(words);
+                   Some(sheet()?)
+                },
+                Status::Ready(words) => {
++                  self.lead = lead + words.own();
+                   self.words = Some(Arc::clone(&words));
+                   let (page, soon) = self.page(&words, player, &skin, size, text_at, moves, now)?;
+                   next = next.into_iter().chain(soon).min();
+@@ -586,7 +591,7 @@ impl View {
+          layer = push_div(layer, back);
+       }
+       if self.menu {
+-         layer = push_div(layer, self.unfolded(device.is_some(), wide)?);
++         layer = push_div(layer, self.unfolded(device.as_ref(), wide)?);
+       }
+       let drifts = self
+          .drifted
+@@ -1035,52 +1040,7 @@ impl View {
+       Some(row)
+    }
+ 
+-   fn timed(&self, over: [f32; 4], strong: [f32; 4], muted: [f32; 4]) -> Option<RawDiv> {
+-      let mut all = v_stack(0.0)?;
+-      style_div(&mut all, |s| {
+-         s.length(s.at.size[0], W_FULL);
+-         s.length(s.at.padding[2], gpui_px(8.0));
+-      });
+-      let mut row = h_row(4.0, true)?;
+-      style_div(&mut row, |s| {
+-         s.length(s.at.size[0], W_FULL);
+-         s.length(s.at.size[1], gpui_px(36.0));
+-      });
+-      row = push_div(row, padded("Timing", strong, 14.0, 18.0, 500.0)?);
+-      let mut both = h_row(2.0, false)?;
+-      #[expect(clippy::cast_precision_loss, reason = "a few seconds")]
+-      let shift = (self.lead - 70) as f32 / 1_000.0;
+-      for (token, sign, label) in [
+-         (LATER, "\u{2212}", "Words later"),
+-         (0, "", ""),
+-         (EARLIER, "+", "Words earlier"),
+-      ] {
+-         if token == 0 {
+-            let mut held = h_row(0.0, false)?;
+-            style_div(&mut held, |s| {
+-               s.length(s.at.size[0], gpui_px(64.0));
+-               s.set(s.at.justify_content, JUSTIFY_CENTER);
+-            });
+-            let told = format!("{shift:+.2} s");
+-            both = push_div(both, push_div(held, text(&told, 14.0, 28.0, 400.0, strong)?));
+-            continue;
+-         }
+-         let mut cell = h_row(0.0, false)?;
+-         style_div(&mut cell, |s| {
+-            s.lengths(&s.at.size, gpui_px(28.0));
+-            s.lengths(&s.at.corner_radii, gpui_px(6.0));
+-            s.set(s.at.justify_content, JUSTIFY_CENTER);
+-         });
+-         gpui::hover_background(&mut cell, label, over);
+-         cell = push_div(cell, text(sign, 18.0, 26.0, 400.0, strong)?);
+-         both = push_div(both, pressed(cell, token, id(token), label, true)?);
+-      }
+-      all = push_div(all, push_div(row, both));
+-      let kept = "Kept for these headphones or speakers";
+-      Some(push_div(all, padded(kept, muted, 12.0, 16.0, 400.0)?))
+-   }
+-
+-   fn unfolded(&self, device: bool, wide: f32) -> Option<RawDiv> {
++   fn unfolded(&self, device: Option<&timing::Device>, wide: f32) -> Option<RawDiv> {
+       const WIDTH: f32 = 284.0;
+       let palette = mana_theme::sunbird_palette();
+       let strong = color_to_hsla(palette.strong, None);
+@@ -1101,8 +1061,18 @@ impl View {
+       modal::set_div_id(&mut menu, "plumecord-lyrics-menu-popout");
+       guard::covers(&mut menu);
+       modal::swallow_presses(&mut menu);
+-      if device {
+-         menu = push_div(menu, self.timed(over, strong, muted)?);
++      let song = self
++         .words
++         .as_ref()
++         .filter(|words| words.lyrics.timing != Timing::None)
++         .map(|words| ("This song", words.own(), [SONG_LATER, SONG_EARLIER], 1));
++      let device = device.map(|device| {
++         let shift = timing::shift(Some(device));
++         ("This device", shift, [LATER, EARLIER], 2)
++      });
++      if song.is_some() || device.is_some() {
++         let rows = song.into_iter().chain(device);
++         menu = push_div(menu, timed(rows, over, strong, muted)?);
+       }
+       let larger = if timing::larger() {
+          "Smaller Words"
+@@ -1179,6 +1149,66 @@ fn sheet() -> Option<RawDiv> {
+    Some(sheet)
+ }
+ 
++fn timed(
++   rows: impl Iterator<Item = (&'static str, i32, [usize; 2], usize)>,
++   over: [f32; 4],
++   strong: [f32; 4],
++   muted: [f32; 4],
++) -> Option<RawDiv> {
++   let mut all = v_stack(0.0)?;
++   style_div(&mut all, |s| {
++      s.length(s.at.size[0], W_FULL);
++      s.lengths(&[s.at.padding[0], s.at.padding[2]], gpui_px(8.0));
++   });
++   all = push_div(all, padded("Timing", muted, 12.0, 16.0, 600.0)?);
++   for (label, shift, [later, earlier], digits) in rows {
++      let mut row = h_row(4.0, true)?;
++      style_div(&mut row, |s| {
++         s.length(s.at.size[0], W_FULL);
++         s.length(s.at.size[1], gpui_px(36.0));
++      });
++      row = push_div(row, padded(label, strong, 14.0, 18.0, 500.0)?);
++      let mut both = h_row(2.0, false)?;
++      both = push_div(both, step("\u{2212}", later, "Words later", over, strong)?);
++      let mut held = h_row(0.0, false)?;
++      style_div(&mut held, |s| {
++         s.length(s.at.size[0], gpui_px(64.0));
++         s.set(s.at.justify_content, JUSTIFY_CENTER);
++      });
++      #[expect(clippy::cast_precision_loss, reason = "a few seconds")]
++      let told = match shift {
++         0 => "0 s".to_owned(),
++         _ => format!("{:+.digits$} s", shift as f32 / 1_000.0),
++      };
++      both = push_div(
++         both,
++         push_div(held, text(&told, 14.0, 28.0, 400.0, strong)?),
++      );
++      both = push_div(both, step("+", earlier, "Words earlier", over, strong)?);
++      all = push_div(all, push_div(row, both));
++   }
++   let tells = "Press + when the words come too late";
++   Some(push_div(all, padded(tells, muted, 12.0, 16.0, 400.0)?))
++}
++
++fn step(
++   sign: &str,
++   token: usize,
++   label: &'static str,
++   over: [f32; 4],
++   strong: [f32; 4],
++) -> Option<RawDiv> {
++   let mut cell = h_row(0.0, false)?;
++   style_div(&mut cell, |s| {
++      s.lengths(&s.at.size, gpui_px(28.0));
++      s.lengths(&s.at.corner_radii, gpui_px(6.0));
++      s.set(s.at.justify_content, JUSTIFY_CENTER);
++   });
++   gpui::hover_background(&mut cell, label, over);
++   cell = push_div(cell, text(sign, 18.0, 26.0, 400.0, strong)?);
++   pressed(cell, token, id(token), label, true)
++}
++
+ fn padded(words: &str, color: [f32; 4], size: f32, high: f32, weight: f32) -> Option<RawDiv> {
+    let mut div = text(words, size, high, weight, color)?;
+    style_div(&mut div, |s| {
+@@ -1530,6 +1560,8 @@ const fn id(token: usize) -> &'static str {
+       BACK => "plumecord-lyrics-back",
+       EARLIER => "plumecord-lyrics-earlier",
+       LATER => "plumecord-lyrics-later",
++      SONG_EARLIER => "plumecord-lyrics-song-earlier",
++      SONG_LATER => "plumecord-lyrics-song-later",
+       LARGER => "plumecord-lyrics-larger",
+       READINGS => "plumecord-lyrics-readings",
+       SOURCE => "plumecord-lyrics-source",
+@@ -1642,6 +1674,18 @@ fn act(token: usize) {
+             timing::turn(&device, by);
+          }
+       },
++      SONG_EARLIER | SONG_LATER => {
++         keeps_menu = true;
++         let by = if token == SONG_EARLIER {
++            timing::SONG_STEP
++         } else {
++            -timing::SONG_STEP
++         };
++         let words = VIEW.with_borrow(|view| view.as_ref()?.words.clone());
++         if let Some(words) = words {
++            words.turn(by);
++         }
++      },
+       LARGER => timing::turn_larger(),
+       READINGS => timing::turn_readings(),
+       _ => {},
+diff --git a/crates/sigs/src/fixed.rs b/crates/sigs/src/fixed.rs
+index 2d1e1c206871706fb77007ff4ef8c7ca672555b8..8e2141a99148e743d4143d3cebf555dcd98c01b2 100644
+--- a/crates/sigs/src/fixed.rs
++++ b/crates/sigs/src/fixed.rs
+@@ -210,6 +210,8 @@ pub static FIXED: &[&[Fixed]] = &[
+    )]),
+    &all("picture draw", "runtime-desktop/src/elements/own.rs", [
+       ("OPACITY", 11),
++      ("BOUNDS", 12),
++      ("MASK", 16),
+       ("RADII", 20),
+    ]),
+    &all("scene draw", "runtime-desktop/src/elements/under.rs", [
+@@ -299,7 +301,16 @@ mod tests {
+       ("music/pose.rs", &["PIECES"]),
+       ("music/source.rs", &["MARK"]),
+       ("music/lyrics/view.rs", &[
+-         "POOL", "LARGER", "SOURCE", "AGAIN", "VIDEO", "READINGS", "LINES",
++         "POOL",
++         "LARGER",
++         "SOURCE",
++         "AGAIN",
++         "VIDEO",
++         "READINGS",
++         "WORDS",
++         "SONG_EARLIER",
++         "SONG_LATER",
++         "LINES",
+       ]),
+       ("node_tips.rs", &["VALUE"]),
+       ("notices.rs", &["NOTE_SHORT"]),

@@ -1,7 +1,7 @@
 use plumecord_manifest::{Backend, Index, Module, Status, Toggle};
 
 const SHORT: usize = 3;
-const ALSO_CALLED: [(&str, &str); 11] = [
+const ALSO_CALLED: [(&str, &str); 13] = [
     (
         "DesktopThemes",
         "wallpaper engine background dark mode custom css",
@@ -19,6 +19,8 @@ const ALSO_CALLED: [(&str, &str); 11] = [
     ("SessionNotifier", "security hacked"),
     ("NewGuildSettings", "mute"),
     ("Translate", "language"),
+    ("Lyrics", "karaoke songtext sing words subtitles"),
+    ("MusicPanel", "now playing song player volume tidal youtube"),
 ];
 
 #[must_use]

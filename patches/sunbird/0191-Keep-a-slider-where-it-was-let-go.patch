@@ -1,0 +1,178 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 00:00:00 +0100
+Subject: [PATCH 191/195] Keep a slider where it was let go
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ .../src/gpui/themes/setting.rs                |  8 ++-
+ crates/runtime-desktop/src/gpui/themes/tab.rs |  4 +-
+ crates/runtime-desktop/src/modal.rs           | 55 +++++++++++++++----
+ 3 files changed, 50 insertions(+), 17 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/gpui/themes/setting.rs b/crates/runtime-desktop/src/gpui/themes/setting.rs
+index ff2ffd33f225f8e22893f46e8d4b673ce4515d79..24d4aae1b0a1f13133993780aec5840a6aad042c 100644
+--- a/crates/runtime-desktop/src/gpui/themes/setting.rs
++++ b/crates/runtime-desktop/src/gpui/themes/setting.rs
+@@ -445,6 +445,7 @@ fn contrast(color: Color, light: bool) -> Option<bool> {
+ }
+ 
+ const MOST_STEPS: f64 = 200.0;
++const FINEST_STEP: f64 = 0.001;
+ const PERCENTS: [&str; 2] = ["volume", "messageSaturation"];
+ 
+ struct Page<'a> {
+@@ -484,7 +485,7 @@ pub(in crate::gpui) fn block(
+          min,
+          max,
+          step,
+-      } if (max - min) / step <= MOST_STEPS => {
++      } if *step >= FINEST_STEP && (max - min) / step <= MOST_STEPS => {
+          return Some(page.steps(*value, (*min, *max, *step)));
+       },
+       _ => return None,
+@@ -505,7 +506,7 @@ impl Page<'_> {
+    )]
+    fn steps(&self, now: f64, (min, max, step): (f64, f64, f64)) -> RawDiv {
+       let b = self.b;
+-      let unit = if PERCENTS.contains(&self.spot.key.as_str()) {
++      let unit = if max >= 100.0 && PERCENTS.contains(&self.spot.key.as_str()) {
+          "%"
+       } else {
+          ""
+@@ -537,7 +538,8 @@ impl Page<'_> {
+             })))
+          },
+       );
+-      let title = format!("{} {now}{unit}", self.title);
++      let parts = if step < 0.01 { 1000.0 } else { 100.0 };
++      let title = format!("{} {}{unit}", self.title, (now * parts).round() / parts);
+       b.push_div(
+          b.push_div(b.v_stack(10.0), self.heading(&title, self.text)),
+          track,
+diff --git a/crates/runtime-desktop/src/gpui/themes/tab.rs b/crates/runtime-desktop/src/gpui/themes/tab.rs
+index 844420805d2a42c1dc8f5bce4aceb8db1ef2b913..a9acaa18c35a8c09c5e2d2593b08064668c2f1bd 100644
+--- a/crates/runtime-desktop/src/gpui/themes/tab.rs
++++ b/crates/runtime-desktop/src/gpui/themes/tab.rs
+@@ -515,10 +515,10 @@ fn discords(b: &Builder, slider: &Slider<'_>, acts: &Arc<[Act]>) -> Option<RawDi
+       value(slider.at),
+    ];
+    let id = format!("plumecord-slider-{}", slider.name);
+-   let (mut element, moved) = modal::page_slider(app_here(), &id, range, &marks)?;
++   let (mut element, moved, waiting) = modal::page_slider(app_here(), &id, range, &marks)?;
+    let next = moved
+       .map(|value| stop_at(value, slider.unit, slider.count))
+-      .filter(|at| *at != slider.at)
++      .filter(|at| waiting || *at != slider.at)
+       .and_then(|at| acts.get(at).cloned());
+    if let Some(next) = next {
+       modal::page_work(move || super::work::act(next, std::ptr::null_mut()));
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index fc482d23f54f8fd5feb5c711b0515e7630cc5fa0..5dbc67c4d7c9aaf0c34959adc4e3378690099444 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -1594,6 +1594,23 @@ struct PageSliderState {
+    entity: RawEntity,
+    set:    [f32; 4],
+    seen:   f32,
++   handed: Vec<(f32, Instant)>,
++}
++
++const SAVES_WITHIN: Duration = Duration::from_secs(3);
++
++impl PageSliderState {
++   fn saved(&mut self, value: f32) -> bool {
++      let half = self.set[2].abs() * 0.5;
++      let at = self
++         .handed
++         .iter()
++         .position(|(handed, _)| (handed - value).abs() <= half);
++      if let Some(at) = at {
++         self.handed.drain(..=at);
++      }
++      at.is_some()
++   }
+ }
+ 
+ /// Page sliders by node id, and the states of closed pages' sliders, which
+@@ -1709,7 +1726,7 @@ pub fn page_slider(
+    id: &str,
+    set: [f32; 4],
+    marks: &[(f32, Option<&str>)],
+-) -> Option<(RawAnyElement, Option<f32>)> {
++) -> Option<(RawAnyElement, Option<f32>, bool)> {
+    if app.is_null() {
+       return None;
+    }
+@@ -1748,6 +1765,7 @@ pub fn page_slider(
+          entity,
+          set: [f32::NAN; 4],
+          seen: set[3],
++         handed: Vec::new(),
+       });
+    }
+    let slider = sliders.get_mut(id)?;
+@@ -1758,16 +1776,28 @@ pub fn page_slider(
+    }
+    let [min, max, step, value] = set;
+    let mut moved = None;
+-   if slider.set.map(f32::to_bits) == set.map(f32::to_bits) {
+-      // SAFETY: `state` is the live `SliderState`, whose value sits at
+-      // `layout.value` behind a `u32` tag, 0 for a single value.
+-      let dragged = unsafe {
+-         (state.add(layout.tag).cast::<u32>().read_unaligned() == 0)
+-            .then(|| state.add(layout.value).cast::<f32>().read_unaligned())
+-      };
+-      moved = dragged.filter(|dragged| dragged.to_bits() != slider.seen.to_bits());
+-      slider.seen = moved.unwrap_or(slider.seen);
++   // SAFETY: `state` is the live `SliderState`, whose value sits at
++   // `layout.value` behind a `u32` tag, 0 for a single value.
++   let thumb = unsafe {
++      (state.add(layout.tag).cast::<u32>().read_unaligned() == 0)
++         .then(|| state.add(layout.value).cast::<f32>().read_unaligned())
++   };
++   let same = |from: usize, to: usize| {
++      slider.set[from..to].iter().map(|part| part.to_bits()).eq(set[from..to].iter().map(|part| part.to_bits()))
++   };
++   let (range, whole) = (same(0, 3), same(0, 4));
++   slider.handed.retain(|(_, at)| at.elapsed() < SAVES_WITHIN);
++   let mut waiting = false;
++   if whole || (range && slider.saved(value)) {
++      waiting = !slider.handed.is_empty();
++      slider.set = set;
++      moved = thumb.filter(|thumb| thumb.to_bits() != slider.seen.to_bits());
++      if let Some(moved) = moved {
++         slider.seen = moved;
++         slider.handed.push((moved, Instant::now()));
++      }
+    } else {
++      slider.handed.clear();
+       // SAFETY: as above; these are the state's `f32` fields.
+       unsafe {
+          state.add(layout.min).cast::<f32>().write_unaligned(min);
+@@ -1783,7 +1813,7 @@ pub fn page_slider(
+    drop(guard);
+    // SAFETY: `entity` is a live `Entity<SliderState>` handle.
+    let element = unsafe { gpui::hosted::slider(id, (&raw const entity).cast(), marks) }?;
+-   Some((element, moved))
++   Some((element, moved, waiting))
+ }
+ 
+ type PageJob = Box<dyn FnOnce() + Send>;
+@@ -6613,7 +6643,7 @@ impl Tree<'_> {
+          .iter()
+          .map(|mark| (mark.value, mark.label.as_deref()))
+          .collect::<Vec<_>>();
+-      let (mut element, dragged) = page_slider(self.app, &self.id(node), set, &marks)?;
++      let (mut element, dragged, _) = page_slider(self.app, &self.id(node), set, &marks)?;
+       if let Some(dragged) = dragged {
+          let on_event = Arc::clone(self.on_event);
+          let key = node.key;
+@@ -8304,6 +8334,7 @@ mod tests {
+             },
+             set:    [0.0; 4],
+             seen:   0.0,
++            handed: Vec::new(),
+          }
+       };
+       let slider = |key| {

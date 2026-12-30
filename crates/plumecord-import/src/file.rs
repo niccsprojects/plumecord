@@ -45,6 +45,8 @@ const NOTICES: [(&str, bool, &str); 14] = [
     ("KeywordNotify", true, "more messages ping you"),
     ("MusicRichPresence", true, "others see what you listen to"),
 ];
+const LYRICS: &str = "Lyrics";
+const SUNG_LINE: (&str, &str) = ("music", "sungLine");
 const LOG: &str = "message-logger";
 const LOG_KEEPS: [&str; 10] = [
     "keepAcrossRestarts",
@@ -578,6 +580,24 @@ fn readable_text(text: &str) -> Option<String> {
     readable(&value)
 }
 
+fn looks_up_every_song(now: &Now<'_>, saved: &Saved) -> Option<String> {
+    let (plugin, key) = SUNG_LINE;
+    let (row, _) = now.rows.iter().find(|(row, _)| row.id == LYRICS)?;
+    let was = now.setting(plugin, key);
+    let will = saved
+        .settings
+        .get(plugin)
+        .map_or(was, |settings| settings.get(key));
+    let on = saved.features.get(LYRICS).copied().unwrap_or(row.enabled);
+    let yes = Some(&Value::Bool(true));
+    (usable(row) && on && will == yes && !(row.enabled && was == yes)).then(|| {
+        format!(
+            "{} sends every song you play to lrclib.net, also while they're closed",
+            row.title
+        )
+    })
+}
+
 fn counted(title: &str, count: usize, one: &str, many: &str) -> String {
     let what = if count == 1 { one } else { many };
     format!("{title}, {count} {what}")
@@ -764,6 +784,7 @@ pub fn load(
             let turns = if *on { "on" } else { "off" };
             Some(format!("{} turns {turns}, {what}", change.title))
         })
+        .chain(looks_up_every_song(&now, saved))
         .collect();
     let section = |title, note, lines| Section { title, note, lines };
     loading.report = [

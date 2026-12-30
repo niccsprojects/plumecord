@@ -16,6 +16,7 @@ pub mod mapping;
 pub mod player;
 mod scene;
 pub mod slots;
+pub mod song;
 pub mod store;
 pub mod text;
 pub mod theme;

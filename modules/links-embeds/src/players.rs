@@ -43,7 +43,7 @@ pub fn settings() -> Vec<Spec> {
     specs.push(fields::number(
         VOLUME,
         "Volume",
-        "From 0 to 100 percent, for players you open next",
+        "For players you open next",
         VOLUME_DEFAULT,
     ));
     specs

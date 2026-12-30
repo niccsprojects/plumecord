@@ -52,6 +52,17 @@ fn index() -> Index {
                     "backend": { "sunbird-plugin": { "name": "words" } }
                 }))
             ]
+        }, {
+            "id": "music",
+            "name": "Music",
+            "summary": "What is playing",
+            "tier": "P2",
+            "version": "0.1.0",
+            "authors": [],
+            "toggle": [toggle("Lyrics", &json!({
+                "risk": ["third-party"],
+                "confirm": "Titles of songs go to another service. Turn it on anyway?"
+            }))]
         }]
     });
     Index::from_json(&serde_json::to_vec(&index).unwrap()).unwrap()
@@ -75,6 +86,13 @@ fn specs() -> Specs {
             ]),
         ),
         ("risky".to_owned(), kinds(&[])),
+        (
+            "music".to_owned(),
+            kinds(&[
+                ("Lyrics", SettingKind::Switch),
+                ("sungLine", SettingKind::Switch),
+            ]),
+        ),
         (
             "words".to_owned(),
             kinds(&[
@@ -307,6 +325,32 @@ fn a_risky_feature_waits_for_a_yes() {
         json!(["risky"])
     );
     assert_eq!(pc.written(&loading, &[])["enabled"], json!([]));
+}
+
+#[test]
+fn a_file_says_when_it_has_every_song_looked_up() {
+    let playing = |on: bool, sung: bool| {
+        let mut pc = Pc::fresh();
+        pc.plugins.push(PluginView {
+            name: "music".to_owned(),
+            on: true,
+            bundled: true,
+            switches: BTreeMap::from([("Lyrics".to_owned(), on)]),
+            ..PluginView::default()
+        });
+        pc.choices = json!({
+            "enabled": ["music"],
+            "settings": { "music": { "Lyrics": on, "sungLine": sung } }
+        });
+        pc
+    };
+    let told = |here: Pc, file: Pc| {
+        !section(&here.load(&file.save().0), "Others can notice this").is_empty()
+    };
+    assert!(told(playing(true, false), playing(true, true)));
+    assert!(told(playing(false, true), playing(true, true)));
+    assert!(!told(playing(true, true), playing(true, true)));
+    assert!(!told(playing(true, false), playing(false, true)));
 }
 
 const PERSON: &str = "343383572805058560";

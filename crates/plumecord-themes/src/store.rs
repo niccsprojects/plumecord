@@ -120,6 +120,7 @@ impl fmt::Display for Id {
 pub struct State {
     pub theme: Option<Id>,
     pub advanced: bool,
+    pub song: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -209,12 +210,19 @@ pub fn state(dirs: &Dirs) -> State {
     State {
         theme: raw.get("theme").and_then(Value::as_str).and_then(Id::parse),
         advanced: raw.get("advanced").and_then(Value::as_bool) == Some(true),
+        song: raw.get("song").and_then(Value::as_bool) == Some(true),
     }
 }
 
 pub fn set_advanced(on: bool, dirs: &Dirs) -> Result<(), StoreError> {
     let mut raw = raw_state(dirs)?;
     raw.insert("advanced".to_owned(), Value::Bool(on));
+    save_state(&raw, dirs)
+}
+
+pub fn set_song(on: bool, dirs: &Dirs) -> Result<(), StoreError> {
+    let mut raw = raw_state(dirs)?;
+    raw.insert("song".to_owned(), Value::Bool(on));
     save_state(&raw, dirs)
 }
 

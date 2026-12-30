@@ -131,6 +131,7 @@ Translate's language lists and the player scripts of Better YouTube embeds and Q
 | Load missing replies | ValidReply | newwares |
 | Message link embeds | MessageLinkEmbeds | sunnie, Vendicated, RyanCaoDev |
 | More in role menus | BetterRoleContext | Vendicated, goodbee, NightmareSan |
+| Music panel | SpotifyControls | Vendicated, afn, KraXen72, Av32000, nin0dev |
 | Mutual groups | MutualGroupDMs | amia |
 | No gap under code blocks | FixCodeblockGap | Grzesiek11 |
 | No image grid | NoMosaic | AutumnVN |
@@ -210,6 +211,7 @@ Emoji set loads its pictures from [BetterDiscordAddons](https://github.com/mwitt
 - ReviewDB by mantikafasi
 - DeArrow by Ajay Ramachandran and its community
 - Badges from other mods by Equicord
+- Lyrics from [LRCLIB](https://lrclib.net) by tranxuanthang and its contributors, and from the [AMLL TTML database](https://github.com/amll-dev/amll-ttml-db) by its authors. The words belong to their writers and publishers
 
 ## Libraries
 

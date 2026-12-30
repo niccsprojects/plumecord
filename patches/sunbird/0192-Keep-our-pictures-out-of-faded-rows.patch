@@ -1,0 +1,352 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 00:00:00 +0100
+Subject: [PATCH 192/195] Keep our pictures out of faded rows
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/elements/mod.rs    |  1 -
+ crates/runtime-desktop/src/elements/own.rs    | 35 +++++++++++-----
+ crates/runtime-desktop/src/elements/sharp.rs  | 40 ++++++++++++++++---
+ crates/runtime-desktop/src/frames.rs          |  3 --
+ crates/runtime-desktop/src/modal.rs           |  2 -
+ crates/runtime-desktop/src/music/card.rs      |  1 -
+ .../src/music/lyrics/stage/sheet.rs           |  2 -
+ crates/runtime-desktop/src/scrolling.rs       |  2 -
+ crates/sigs/src/locate/picture_draw.rs        | 29 ++++++++++----
+ 9 files changed, 82 insertions(+), 33 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/elements/mod.rs b/crates/runtime-desktop/src/elements/mod.rs
+index 6a2ec9c598ec7c3b30b089d6d855d789e0abcca8..34b8b1a9df3150835d2b257fc3caf85a30cd3ea7 100644
+--- a/crates/runtime-desktop/src/elements/mod.rs
++++ b/crates/runtime-desktop/src/elements/mod.rs
+@@ -726,7 +726,6 @@ struct Flushed {
+    recording:  bool,
+    /// Extra paints needed outside a theme.
+    paints:     (bool, bool, bool, bool),
+-   /// Whether they went in for the body's padding, and for the server row.
+    padding:    (bool, bool),
+ }
+ 
+diff --git a/crates/runtime-desktop/src/elements/own.rs b/crates/runtime-desktop/src/elements/own.rs
+index 006036bd6d551cd6b8bab8e0d1a09c8b681bb54b..96b4b734a78a64c2e5b97654bcbd8bb3a5eabdf0 100644
+--- a/crates/runtime-desktop/src/elements/own.rs
++++ b/crates/runtime-desktop/src/elements/own.rs
+@@ -455,13 +455,26 @@ pub fn next(scene: usize, from: usize, till: usize) -> Option<(usize, usize)> {
+    })
+ }
+ 
+-pub unsafe fn draw(place: usize, sampler: usize, pass: impl FnOnce() -> usize) -> usize {
++pub unsafe fn draw(
++   place: usize,
++   sampler: usize,
++   at: usize,
++   pass: impl FnOnce() -> usize,
++) -> usize {
+    use crate::music::cost;
+    // SAFETY: forwarded from the caller.
+-   cost::timed(cost::Part::Cover, || unsafe { paint(place, sampler, pass) })
++   cost::timed(cost::Part::Cover, || unsafe { paint(place, sampler, at, pass) })
+ }
+ 
+-unsafe fn paint(place: usize, sampler: usize, pass: impl FnOnce() -> usize) -> usize {
++unsafe fn paint(
++   place: usize,
++   sampler: usize,
++   at: usize,
++   pass: impl FnOnce() -> usize,
++) -> usize {
++   let Ok(at) = u32::try_from(at) else {
++      return 0;
++   };
+    // SAFETY: the renderer's live sampler.
+    let made = unsafe { made(place, sampler) };
+    let (device, view) = match made {
+@@ -484,20 +497,24 @@ unsafe fn paint(place: usize, sampler: usize, pass: impl FnOnce() -> usize) -> u
+       let mut targets = [const { None }; 1];
+       let mut depth = None;
+       context.OMGetRenderTargets(Some(&mut targets), Some(&raw mut depth));
+-      context.PSSetShaderResources(0, Some(&[None]));
++      context.PSSetSamplers(0, Some(&[None]));
+       context.OMSetRenderTargets(None, None);
+       let failed = pass();
+       context.OMSetRenderTargets(Some(&targets), depth.as_ref());
+       if failed != 0 {
+          return failed;
+       }
+-      let mut bound = [const { None }; 1];
+-      context.PSGetShaderResources(0, Some(&mut bound));
+-      if bound[0].is_some() {
++      let mut smooth = [const { None }; 1];
++      context.PSGetSamplers(0, Some(&mut smooth));
++      if smooth[0].is_some() {
++         let mut theirs = [const { None }; 1];
++         context.PSGetShaderResources(0, Some(&mut theirs));
+          let ours = [Some(view)];
+          context.VSSetShaderResources(0, Some(&ours));
+          context.PSSetShaderResources(0, Some(&ours));
+-         context.DrawInstanced(4, 1, 0, 0);
++         context.DrawInstanced(4, 1, 0, at);
++         context.VSSetShaderResources(0, Some(&theirs));
++         context.PSSetShaderResources(0, Some(&theirs));
+       }
+    }
+    0
+@@ -699,7 +716,7 @@ mod tests {
+             let changed = std::ptr::with_exposed_provenance::<[Sprite; 3]>(list[1]).read();
+             assert_eq!(changed[1][TILE..TILE + 4], [1, 1, side, side]);
+             assert_eq!((changed[0], changed[2]), (before[0], before[2]));
+-            let failed = draw(0, sampler.as_raw().expose_provenance(), || {
++            let failed = draw(0, sampler.as_raw().expose_provenance(), 1, || {
+                assert!(bound().is_none());
+                0
+             });
+diff --git a/crates/runtime-desktop/src/elements/sharp.rs b/crates/runtime-desktop/src/elements/sharp.rs
+index 59d2453efa648797989ebc96196abe7a0d79799c..178525870977057c284488642dbfd25eacfc5044 100644
+--- a/crates/runtime-desktop/src/elements/sharp.rs
++++ b/crates/runtime-desktop/src/elements/sharp.rs
+@@ -25,11 +25,15 @@ const POINT: u32 = 0;
+ /// drew.
+ type DrawFn = unsafe extern "C" fn(usize, u32, u32, usize, usize) -> usize;
+ 
++type UploadFn = unsafe extern "C" fn(usize, usize, usize, usize) -> usize;
++
+ static HOOKED: OnceLock<(DrawFn, PictureDraw)> = OnceLock::new();
++static UPLOAD: OnceLock<UploadFn> = OnceLock::new();
+ 
+ thread_local! {
+    /// The scene being drawn, 0 for none.
+    static SCENE: Cell<usize> = const { Cell::new(0) };
++   static INNER: Cell<bool> = const { Cell::new(false) };
+    /// Whether the frame painted a marked picture.
+    static PAINTED: Cell<bool> = const { Cell::new(false) };
+    /// The renderer's sampler and its unsmoothed copy.
+@@ -44,6 +48,20 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+          return;
+       },
+    };
++   // SAFETY: runs before Discord's threads; the detour has the upload's ABI and
++   // forwards its arguments.
++   let upload = unsafe {
++      crate::hook::<UploadFn>(
++         image,
++         found.upload,
++         upload_detour as *const () as usize,
++         "sharp pictures: upload hook failed",
++      )
++   };
++   let Some(upload) = upload else {
++      return;
++   };
++   let _ = UPLOAD.set(upload);
+    // SAFETY: runs before Discord's threads; the detour has the draw's ABI and
+    // forwards its arguments.
+    let draw = unsafe {
+@@ -73,20 +91,32 @@ pub fn painted(on: bool) {
+ }
+ 
+ /// Notes the scene being drawn until dropped.
+-pub struct Drawn(usize);
++pub struct Drawn(usize, bool);
+ 
+ impl Drawn {
+    pub fn enter(scene: usize) -> Self {
+-      Self(SCENE.replace(scene))
++      Self(SCENE.replace(scene), INNER.replace(false))
+    }
+ }
+ 
+ impl Drop for Drawn {
+    fn drop(&mut self) {
+       SCENE.set(self.0);
++      INNER.set(self.1);
+    }
+ }
+ 
++fn loaded() -> usize {
++   if INNER.get() { 0 } else { SCENE.get() }
++}
++
++unsafe extern "C" fn upload_detour(renderer: usize, scene: usize, c: usize, d: usize) -> usize {
++   INNER.set(scene != SCENE.get());
++   let upload = UPLOAD.wait();
++   // SAFETY: forwards the upload's own arguments.
++   unsafe { upload(renderer, scene, c, d) }
++}
++
+ unsafe extern "C" fn draw_detour(
+    renderer: usize,
+    texture: u32,
+@@ -97,7 +127,7 @@ unsafe extern "C" fn draw_detour(
+    let (draw, found) = HOOKED.wait();
+    let end = start.saturating_add(len);
+    let mut from = start;
+-   while let Some((at, place)) = super::own::next(SCENE.get(), from, end) {
++   while let Some((at, place)) = super::own::next(loaded(), from, end) {
+       if at > from {
+          // SAFETY: a part of the draw's own run.
+          let failed = unsafe { draw_run(renderer, texture, kind, from, at - from) };
+@@ -108,7 +138,7 @@ unsafe extern "C" fn draw_detour(
+       // SAFETY: the renderer's own sampler, and one picture of the draw's run.
+       let failed = unsafe {
+          let sampler = ((renderer + found.sampler) as *const usize).read();
+-         super::own::draw(place, sampler, || draw(renderer, texture, kind, at, 1))
++         super::own::draw(place, sampler, at, || draw(renderer, texture, kind, at, 1))
+       };
+       if failed != 0 {
+          return failed;
+@@ -131,7 +161,7 @@ unsafe fn draw_run(renderer: usize, texture: u32, kind: u32, start: usize, len:
+       .get()
+       .then(|| {
+          // SAFETY: the scene this thread is drawing.
+-         unsafe { marked(SCENE.get(), found.pictures, start, len) }
++         unsafe { marked(loaded(), found.pictures, start, len) }
+       })
+       .flatten();
+    let Some(at) = marked else {
+diff --git a/crates/runtime-desktop/src/frames.rs b/crates/runtime-desktop/src/frames.rs
+index 20380619b5a89f64664fb16a1f52f9674d2ce4f7..e9885ff4992a5c6d2f388d521f84e1f5b46331c0 100644
+--- a/crates/runtime-desktop/src/frames.rs
++++ b/crates/runtime-desktop/src/frames.rs
+@@ -85,7 +85,6 @@ mod imp {
+    static PUMPING: AtomicBool = AtomicBool::new(false);
+    /// What Phoenix's damage switch held before animation turned it off.
+    static DAMAGE_BEFORE: Mutex<Option<u8>> = Mutex::new(None);
+-   /// Frames in a row that couldn't ask for the next one.
+    static MISSED: AtomicU8 = AtomicU8::new(0);
+    const MOST_MISSED: u8 = 30;
+    /// The entry that runs `gpui::Window::present`, once hooked.
+@@ -112,9 +111,7 @@ mod imp {
+    /// Where an `Rc`'s value starts, after its strong and weak counts.
+    const RC_VALUE: usize = 2 * size_of::<usize>();
+ 
+-   /// Phoenix's damage switch once `off` was read.
+    const OFF: u8 = 1;
+-   /// The highest value it holds, for `verify`.
+    const VERIFY: u8 = 3;
+ 
+    type PresentFn = unsafe extern "C" fn(usize);
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index 5dbc67c4d7c9aaf0c34959adc4e3378690099444..c1a94fba562b534b69a964c6af508f8e98b6ab34 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -4533,8 +4533,6 @@ unsafe extern "C" fn overlay_render_detour(
+ static NOT_A_VEC: AtomicBool = AtomicBool::new(false);
+ static MAIN_WINDOW: AtomicUsize = AtomicUsize::new(0);
+ 
+-/// The address of the `Window` Discord's main window last drew its overlays
+-/// with, 0 before the first.
+ #[cfg(windows)]
+ pub fn main_window() -> usize {
+    MAIN_WINDOW.load(Ordering::Acquire)
+diff --git a/crates/runtime-desktop/src/music/card.rs b/crates/runtime-desktop/src/music/card.rs
+index b894a65725b217159589fa3e9a5ef404d6e090c6..ccbd60c33cafc031877c18967c93f4da64c711ba 100644
+--- a/crates/runtime-desktop/src/music/card.rs
++++ b/crates/runtime-desktop/src/music/card.rs
+@@ -94,7 +94,6 @@ pub const BUTTON: f32 = 32.0;
+ const LEFT_FOR_CHANNELS: f32 = 200.0;
+ const RADIUS: f32 = 8.0;
+ 
+-/// How high Discord's title bar is at its zoom, whatever size a card has.
+ pub fn titlebar() -> f32 {
+    crate::headers::chrome_px(32.0)
+ }
+diff --git a/crates/runtime-desktop/src/music/lyrics/stage/sheet.rs b/crates/runtime-desktop/src/music/lyrics/stage/sheet.rs
+index 8e45b016d66173702b4f2a424d6384a342d7e5f7..78491ef8d8bd4759024bb504dc687a9e14a40e2c 100644
+--- a/crates/runtime-desktop/src/music/lyrics/stage/sheet.rs
++++ b/crates/runtime-desktop/src/music/lyrics/stage/sheet.rs
+@@ -108,7 +108,6 @@ struct Segment {
+    run:       Run,
+ }
+ 
+-/// Where a word lies in the words the light runs through without a stop.
+ #[derive(Clone, Copy, Default)]
+ struct Run {
+    first: usize,
+@@ -474,7 +473,6 @@ impl Sheet {
+       (sung / long.max(0.01)).clamp(0.0, 1.0)
+    }
+ 
+-   /// Where the light ends in each word, seen from the word's own start.
+    fn lights(&self, at: u32, soft: f32) -> Vec<f32> {
+       let mut ends = Vec::with_capacity(self.segments.len());
+       let mut from = 0;
+diff --git a/crates/runtime-desktop/src/scrolling.rs b/crates/runtime-desktop/src/scrolling.rs
+index e2c25961d83fbc1e7fc1af6a3d2f1c9a577b49f3..79c0d7521dc36c6b5e6965b83a045bb170cb28e1 100644
+--- a/crates/runtime-desktop/src/scrolling.rs
++++ b/crates/runtime-desktop/src/scrolling.rs
+@@ -86,8 +86,6 @@ impl Handle {
+    }
+ 
+    #[cfg(windows)]
+-   /// Where the tracked box lay in the window in its last frame, `x`, `y`,
+-   /// width and height, on the UI thread.
+    pub fn bounds(self) -> Option<[f32; 4]> {
+       let layout = LAYOUT.get()?;
+       // SAFETY: the handle's `Rc` is never given back, and `bounds` is a plain
+diff --git a/crates/sigs/src/locate/picture_draw.rs b/crates/sigs/src/locate/picture_draw.rs
+index 3a769bc418db1b443208f96f1a566543b772588e..b05a1744a93bd62ddd34d765ef1783935db5c027 100644
+--- a/crates/sigs/src/locate/picture_draw.rs
++++ b/crates/sigs/src/locate/picture_draw.rs
+@@ -33,6 +33,7 @@ pub struct PictureDraw {
+    /// `draw_polychrome_sprites(&mut renderer, texture index, texture kind,
+    /// start, len)`, whose result is null when it drew.
+    pub draw:     usize,
++   pub upload:   usize,
+    /// `Scene::polychrome_sprites`, its `cap`, `ptr` and `len`.
+    pub pictures: usize,
+    /// The renderer's `ID3D11SamplerState`.
+@@ -81,13 +82,29 @@ pub fn picture_draw(ix: &Index<'_>, scene: &SceneDraw) -> Found<PictureDraw> {
+                   if pipeline.contains(&offset))
+             })
+       })
++      .flat_map(|(at, steps)| {
++         samplers_in(ix, steps, samplers)
++            .into_iter()
++            .map(|sampler| (*at, sampler))
++      })
+       .collect::<Vec<_>>();
+-   let (draw, steps) = one("the pictures' draw", &draws)?;
++   let (draw, sampler) = one("the pictures' draw", &draws)?;
+    // `sharp`'s detour forwards five arguments.
+-   if crate::locate::stack_arity(ix, &ix.func(*draw)?) != Some(5) {
++   if crate::locate::stack_arity(ix, &ix.func(draw)?) != Some(5) {
+       return Err("the pictures' draw takes other than five arguments".to_owned());
+    }
++   if crate::locate::stack_arity(ix, &ix.func(upload)?).is_some_and(|count| count > 4) {
++      return Err("the pictures' upload takes more than four arguments".to_owned());
++   }
++   Ok(PictureDraw {
++      draw,
++      upload,
++      pictures,
++      sampler,
++   })
++}
+ 
++fn samplers_in(ix: &Index<'_>, steps: &[Step], arg: Reg) -> Vec<usize> {
+    let mut found = calls(steps)
+       .filter(|&(_, callee)| {
+          ix.func(callee).is_ok_and(|callee| {
+@@ -102,7 +119,7 @@ pub fn picture_draw(ix: &Index<'_>, scene: &SceneDraw) -> Found<PictureDraw> {
+          })
+       })
+       .filter_map(|(at, _)| {
+-         match written(ix.isa, &steps[..at], samplers)? {
++         match written(ix.isa, &steps[..at], arg)? {
+             Op::Offset { offset, .. } => usize::try_from(offset).ok(),
+             _ => None,
+          }
+@@ -110,11 +127,7 @@ pub fn picture_draw(ix: &Index<'_>, scene: &SceneDraw) -> Found<PictureDraw> {
+       .collect::<Vec<_>>();
+    found.sort_unstable();
+    found.dedup();
+-   Ok(PictureDraw {
+-      draw: *draw,
+-      pictures,
+-      sampler: one("the renderer's sampler", &found)?,
+-   })
++   found
+ }
+ 
+ /// Each direct call in `steps`: its index and target.

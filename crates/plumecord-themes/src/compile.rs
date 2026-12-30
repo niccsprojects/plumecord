@@ -6,6 +6,7 @@ use phoenix_themes::Color;
 use crate::derive::{index, over_picture, resolve, token};
 use crate::mapping::{Cap, SLOTS, Support};
 use crate::slots::is_color_slot;
+use crate::song::SONG;
 use crate::store::is_sha;
 use crate::text::{capped, plain};
 use crate::theme::{
@@ -101,7 +102,7 @@ pub fn painted(root: &BTreeMap<String, String>) -> Option<Painted> {
             .map(|value| value.trim())
     };
     let sha = get("")?.trim_matches('"');
-    if !is_sha(sha) {
+    if !is_sha(sha) && sha != SONG {
         return None;
     }
     let word = |name: &str| get(name).unwrap_or_default();
@@ -360,6 +361,9 @@ fn window(theme: &Theme) -> Option<&Wallpaper> {
 fn wallpaper(theme: &Theme) -> Option<(&Wallpaper, String)> {
     let wallpaper = theme.wallpaper.as_ref()?;
     let image = wallpaper.image.as_deref()?;
+    if image == SONG {
+        return Some((wallpaper, SONG.to_owned()));
+    }
     let sha: String = image.chars().filter(char::is_ascii_hexdigit).collect();
     (sha.len() == 64).then_some((wallpaper, sha))
 }
