@@ -14,6 +14,7 @@ use crate::rules::{
 };
 use crate::saving::{
     Kept, LOAD_SLICE, SavedRow, bound, changed, cutoff, kept_rows, merge, restored_row,
+    rows_to_share,
 };
 use crate::sunbird::plugin::host::{current_user, now, sleep};
 use crate::sunbird::plugin::json::{Kind, Value as Json};
@@ -89,7 +90,7 @@ pub async fn save_log() {
         return;
     };
     bound(account).await;
-    let Kept { count, json, .. } = kept_rows(account, &Options::load()).await;
+    let Kept { count, json, .. } = rows_to_share(account).await;
     if count == 0 {
         toast("The log is empty");
         return;

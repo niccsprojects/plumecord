@@ -53,6 +53,10 @@ const ELSEWHERE: &[(&str, &str)] = &[
         "BetterSessions: names you gave your devices stay in the old app, so please name them again",
     ),
     (
+        "CustomSounds",
+        "CustomSounds: your sound files stay in the old app, so please pick them again",
+    ),
+    (
         "KeywordNotify",
         "KeywordNotify: Equicord keeps your keywords in its browser database, which Plumecord doesn't read, so please add them again",
     ),

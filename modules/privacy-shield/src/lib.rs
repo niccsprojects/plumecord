@@ -55,6 +55,8 @@ enum Hook {
 const TOTALS: &str = "blocked:totals";
 const SHOW_BLOCKED: &str = "showBlocked";
 const NO_RPC: &str = "no-rpc-server";
+const STREAMER_MODE: &str = "streamer-mode-while-streaming";
+const STREAMER_MODE_UNAVAILABLE: &str = "Discord's streamer mode was not found in this Discord version, so turn it on yourself before you stream";
 const NO_RPC_UNAVAILABLE: &str = "Discord's RPC server could not be turned off in this Discord version, so it starts as usual and apps can still reach it";
 const NOTHING_YET: &str = "Nothing blocked yet. Use Discord for a moment and look again";
 
@@ -66,7 +68,7 @@ enum Held {
     NoTrack(Vec<Interceptor>),
     ClearUrls([Subscription; 2], SendHook, [Interceptor; 2]),
     FileNames(Vec<Interceptor>, file_names::Buttons),
-    NoRpc(tweaks::Held),
+    Tweak(tweaks::Held),
 }
 
 struct Page {
@@ -231,8 +233,11 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
             Ok(Held::FileNames(file_names::hooks(), file_names::buttons()))
         }
         Toggle::NoRPC => tweaks::take(NO_RPC)
-            .map(Held::NoRpc)
+            .map(Held::Tweak)
             .map_err(|_| NO_RPC_UNAVAILABLE.into()),
+        Toggle::StreamerModeOnStream => tweaks::take(STREAMER_MODE)
+            .map(Held::Tweak)
+            .map_err(|_| STREAMER_MODE_UNAVAILABLE.into()),
     }
 }
 

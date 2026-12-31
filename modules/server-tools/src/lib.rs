@@ -1,6 +1,8 @@
 mod hidden;
 mod info;
 mod paused;
+mod permissions;
+mod rights;
 
 use std::cell::RefCell;
 
@@ -37,7 +39,10 @@ plumecord_sdk::tags! {
         HiddenVoice,
         HiddenPart,
         HiddenPage,
-        ..InfoPerson
+        Rights,
+        RightsDialog,
+        RightsPart,
+        ..Row
     }
 }
 
@@ -46,6 +51,7 @@ enum Held {
     Info(Action),
     Paused(paused::Hooks),
     Hidden(hidden::Hooks),
+    Permissions(Vec<Action>),
 }
 
 thread_local! {
@@ -66,6 +72,9 @@ fn redraw(guild: Option<u64>) {
 
 fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
     match toggle {
+        Toggle::PermissionsViewer => {
+            return permissions::enable().map(Held::Permissions);
+        }
         Toggle::ServerInfo => info::row().map(Held::Info),
         Toggle::ShowHiddenThings => paused::hooks().map(Held::Paused),
         Toggle::ShowHiddenChannels => hidden::hooks().map(Held::Hidden),
@@ -77,6 +86,9 @@ fn sync() -> Status {
     let status = SWITCHBOARD.with_borrow_mut(|switchboard| switchboard.sync(host::wanted, enable));
     if !is_on(Toggle::ServerInfo) {
         info::close();
+    }
+    if !is_on(Toggle::PermissionsViewer) {
+        permissions::close();
     }
     if !is_on(Toggle::ShowHiddenThings) {
         paused::forget();
@@ -125,6 +137,7 @@ module! {
         async fn account_switched(_user: u64) {
             info::close();
             hidden::close();
+            permissions::close();
             host::report(&sync());
             load().await;
         }
@@ -147,7 +160,11 @@ module! {
                 (Hook::InfoTabs, UiEvent::Input(value)) => info::picked(&value),
                 (Hook::InfoDialog, UiEvent::Dismissed) => info::close(),
                 (Hook::InfoOwner, UiEvent::Press) => info::open_owner(),
-                (Hook::InfoPerson(index), UiEvent::Press) => info::open_person(index),
+                (Hook::Row(index), UiEvent::Press) if index >= permissions::ENTRIES => {
+                    permissions::pressed(index);
+                }
+                (Hook::Row(index), UiEvent::Press) => info::open_person(index),
+                (Hook::RightsDialog, UiEvent::Dismissed) => permissions::close(),
                 (Hook::InfoIcon | Hook::InfoBanner, UiEvent::Press) => {
                     info::enlarge(tag == Hook::InfoIcon);
                 }
@@ -161,13 +178,17 @@ module! {
         async fn menu_action(tag: Hook, _child: Option<u32>, target: MenuTarget, id: u64) {
             match (tag, target) {
                 (Hook::ServerInfo, MenuTarget::Guild) => info::show(id).await,
+                (Hook::Rights, target) => permissions::show(target, id).await,
                 (Hook::HiddenAway | Hook::HiddenBack, MenuTarget::Guild) => hidden::turn(id),
                 (Hook::HiddenPress, MenuTarget::Channel) => hidden::show(id).await,
                 _ => {}
             }
         }
 
-        fn menu_action_visible(tag: Hook, _target: MenuTarget, id: u64) -> bool {
+        fn menu_action_visible(tag: Hook, target: MenuTarget, id: u64) -> bool {
+            if tag == Hook::Rights {
+                return permissions::row_shown(target);
+            }
             hidden::row_shown(tag, id)
         }
     }

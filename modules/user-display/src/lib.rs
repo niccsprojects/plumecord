@@ -1,3 +1,4 @@
+mod name_colors;
 mod platforms;
 mod presence;
 mod role_art;
@@ -5,6 +6,7 @@ mod role_members;
 mod roles;
 mod tag_rules;
 mod tags;
+mod time_zones;
 mod typing;
 
 use std::cell::RefCell;
@@ -16,7 +18,7 @@ use sunbird::plugin::log::{Level, write};
 use sunbird::plugin::settings::{Spec, Value, get as setting};
 use sunbird::plugin::tweaks::{Held as Switch, take};
 use sunbird::plugin::types::Place;
-use sunbird::plugin::ui::{MenuTarget, Rendered};
+use sunbird::plugin::ui::{Action, MenuTarget, Rendered};
 
 include!(concat!(env!("OUT_DIR"), "/module.rs"));
 
@@ -55,7 +57,26 @@ plumecord_sdk::tags! {
         TagRole,
         TagServer,
         TagRoom,
-        ..RolePerson
+        NamePicked,
+        NameSteady,
+        NameRow,
+        NameDialog,
+        NamePart,
+        NamePicker,
+        NameSave,
+        NameReset,
+        NameBack,
+        ZoneRow,
+        ZoneCard,
+        ZoneTab,
+        ZoneTick,
+        ZoneBeside,
+        ZoneDialog,
+        ZonePart,
+        ZoneSearch,
+        ZoneRemove,
+        ZoneBack,
+        ..Row
     }
 }
 
@@ -64,6 +85,8 @@ enum Held {
     Platforms,
     Switch(Switch),
     Roles(roles::Menu),
+    NameColors(Option<Action>),
+    TimeZones(Action),
 }
 
 thread_local! {
@@ -83,6 +106,8 @@ fn switch(name: &str, missing: &str) -> Result<Held, Unavailable> {
 
 fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
     match toggle {
+        Toggle::IrcColors => name_colors::enable().map(Held::NameColors),
+        Toggle::Timezones => time_zones::enable().map(Held::TimeZones),
         Toggle::PlatformIndicators => platforms::enable()
             .map(|()| Held::Platforms)
             .map_err(Unavailable),
@@ -143,6 +168,8 @@ async fn sync() -> Status {
     let status = SWITCHBOARD.with_borrow_mut(|switchboard| switchboard.sync(host::wanted, enable));
     platforms::sync();
     tags::sync();
+    name_colors::sync();
+    time_zones::sync();
     sync_at_symbol();
     typing::sync(is_on(Toggle::TypingTweaks));
     if had_roles != is_on(Toggle::BetterRoleContext) {
@@ -163,6 +190,8 @@ module! {
             settings.extend(tags::settings());
             settings.extend(roles::settings());
             settings.extend(typing::settings());
+            settings.extend(name_colors::settings());
+            settings.extend(time_zones::settings());
             host::define(settings);
             host::report(&sync().await);
             Ok(())
@@ -172,7 +201,17 @@ module! {
             host::report(&sync().await);
         }
 
+        async fn setting_pressed(key: String) {
+            if key == name_colors::LIST && is_on(Toggle::IrcColors) {
+                name_colors::list().await;
+            } else if key == time_zones::LIST && is_on(Toggle::Timezones) {
+                time_zones::list().await;
+            }
+        }
+
         async fn account_switched(user: u64) {
+            name_colors::close();
+            time_zones::close();
             platforms::switched(user);
             tags::switched();
             role_members::close();
@@ -195,6 +234,8 @@ module! {
         fn render(tag: Hook, id: u64) -> Option<Rendered> {
             match tag {
                 Hook::TagMessages | Hook::TagLists | Hook::TagProfiles => tags::render(tag, id),
+                Hook::NamePicked | Hook::NameSteady => name_colors::render(tag, id),
+                Hook::ZoneCard | Hook::ZoneBeside => time_zones::render(tag, id),
                 _ => platforms::render(tag, id),
             }
         }
@@ -203,6 +244,7 @@ module! {
             match tag {
                 Hook::TagAsk => tags::ask().await,
                 Hook::Supplemental => platforms::settled(id).await,
+                Hook::ZoneTick => time_zones::tick(id).await,
                 _ => platforms::ask().await,
             }
         }
@@ -211,17 +253,35 @@ module! {
             match (tag, event) {
                 (Hook::Page, UiEvent::Dismissed) => roles::close(),
                 (Hook::RoleMembers, UiEvent::Dismissed) => role_members::close(),
-                (Hook::RolePerson(index), UiEvent::Press) => role_members::open_person(index),
-                _ => {}
+                (Hook::Row(index), UiEvent::Press) if index >= time_zones::PLACES => {
+                    time_zones::row(index).await;
+                }
+                (Hook::Row(index), UiEvent::Press) if index >= name_colors::PEOPLE => {
+                    name_colors::person(index).await;
+                }
+                (Hook::Row(index), UiEvent::Press) => role_members::open_person(index),
+                (
+                    tag @ (Hook::ZoneTab
+                    | Hook::ZoneSearch
+                    | Hook::ZoneRemove
+                    | Hook::ZoneBack
+                    | Hook::ZoneDialog),
+                    event,
+                ) => time_zones::event(tag, event).await,
+                (tag, event) => name_colors::event(tag, event).await,
             }
         }
 
         fn menu_action_visible(tag: Hook, _target: MenuTarget, id: u64) -> bool {
-            roles::shows(tag, id)
+            matches!(tag, Hook::NameRow | Hook::ZoneRow) || roles::shows(tag, id)
         }
 
         async fn menu_action(tag: Hook, _child: Option<u32>, _target: MenuTarget, id: u64) {
-            if tag == Hook::ViewMembers {
+            if tag == Hook::NameRow {
+                name_colors::pick(id).await;
+            } else if tag == Hook::ZoneRow {
+                time_zones::pick(id).await;
+            } else if tag == Hook::ViewMembers {
                 role_members::show(id).await;
             } else {
                 roles::press(tag, id);

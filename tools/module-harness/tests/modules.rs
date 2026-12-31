@@ -28,6 +28,8 @@ mod profiles_friends;
 mod reading;
 #[path = "../../../modules/server-tools/tests/harness.rs"]
 mod server_tools;
+#[path = "../../../modules/sidebar/tests/harness.rs"]
+mod sidebar;
 #[path = "../../../modules/sound-studio/tests/harness.rs"]
 mod sound_studio;
 #[path = "../../../modules/uploads/tests/harness.rs"]

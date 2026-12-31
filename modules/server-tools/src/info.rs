@@ -325,7 +325,7 @@ fn fact(title: &str, value: &str, owner: Option<&String>) -> Option<Node> {
 
 fn person_row(index: usize, person: &Person) -> Option<Node> {
     let row = pressed(
-        Hook::InfoPerson(u32::try_from(index).ok()?),
+        Hook::Row(u32::try_from(index).ok()?),
         &parts::row(Space::Md, false),
     )?;
     mark(&row, "row");

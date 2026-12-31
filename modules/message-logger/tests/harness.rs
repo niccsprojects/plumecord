@@ -384,6 +384,36 @@ scenario!(ignored_user_is_not_logged, |app| {
     assert_eq!(drawn(app, 900), []);
 });
 
+scenario!(exports_no_name_given_to_someone, beside: "edit-users", |app| {
+    app.setting("MessageLogger").switch(true);
+    let (known, unknown) = (app.user(), app.user());
+    known.display_name("Rita");
+    for user in [known, unknown] {
+        let _ = app.command("editname", &format!("<@{}> Boss", user.id()));
+    }
+    for (id, user) in [(900, known), (901, unknown)] {
+        let server = app.server();
+        let channel = server.channel().id();
+        let message = Message::new(id)
+            .in_server(server)
+            .in_channel(channel)
+            .by(user.id())
+            .saying("hi");
+        app.cache(&message);
+        let mut named = serde_json::to_value(&message).unwrap();
+        named["author"]["global_name"] = "Boss".into();
+        app.gateway_json(Event::MessageCreate, &named.to_string());
+        assert!(app.receive(Event::MessageDelete, &message).is_none());
+    }
+
+    let copied = export(app);
+
+    assert!(!copied.contains("Boss"), "{copied}");
+    for name in [r#"\"global_name\":\"Rita\""#, r#"\"global_name\":null"#] {
+        assert!(copied.contains(name), "{copied}");
+    }
+});
+
 scenario!(export_copies_the_front_accounts_log, |app| {
     app.setting("MessageLogger").switch(true);
     delete_logged(app, &in_known_channel(app, 900));

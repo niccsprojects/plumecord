@@ -1,0 +1,636 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 00:00:00 +0100
+Subject: [PATCH 197/201] Rows for ignored calls, idle time and a message
+ preview
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ .../tests/plugins/ignore_calls.rs             |  26 +-
+ plugins/custom-idle/src/lib.rs                |  11 +-
+ plugins/ignore-calls/src/lib.rs               | 317 ++++++++++++++----
+ plugins/preview-message/src/lib.rs            |  27 +-
+ 4 files changed, 316 insertions(+), 65 deletions(-)
+
+diff --git a/crates/plugin-harness/tests/plugins/ignore_calls.rs b/crates/plugin-harness/tests/plugins/ignore_calls.rs
+index 4ea7875fa1b36a7c4a76780a2d07c58f1361e784..73f355ce15ae18557f43eb555f761012ab4d3e05 100644
+--- a/crates/plugin-harness/tests/plugins/ignore_calls.rs
++++ b/crates/plugin-harness/tests/plugins/ignore_calls.rs
+@@ -112,6 +112,26 @@ scenario!(silences_a_later_ring_from_a_listed_caller, |app| {
+    assert!(!app.rung_again(dm));
+ });
+ 
++scenario!(rings_while_somebody_in_the_call_is_not_ignored, |app| {
++   app.change(Change::SignedIn);
++   let (ignored, other) = (app.user(), app.user());
++   let group = app.group_dm(&[ignored, other]);
++   app.setting("ids").text(&ignored.id().to_string());
++
++   assert!(app.called(group, other));
++   app.change(Change::Voice {
++      user:    ignored.id(),
++      channel: Some(group.id()),
++   });
++   assert!(app.rung_again(group));
++
++   app.change(Change::Voice {
++      user:    other.id(),
++      channel: None,
++   });
++   assert!(!app.rung_again(group));
++});
++
+ scenario!(silences_every_call_quietly_with_the_notice_off, |app| {
+    app.change(Change::SignedIn);
+    app.setting("all").switch(true);
+@@ -133,7 +153,7 @@ scenario!(ignores_and_forgives_a_person_from_their_menu, |app| {
+       panic!("{} rows on the menu", rows.len());
+    };
+    assert_eq!(ignore.label(), "Ignore Calls");
+-   assert_eq!(stop.label(), "Stop Ignoring Calls");
++   assert_eq!(stop.label(), "Let Calls Ring Again");
+    assert!(ignore.shown_on(caller) && !stop.shown_on(caller));
+ 
+    ignore.press(caller);
+@@ -144,7 +164,7 @@ scenario!(ignores_and_forgives_a_person_from_their_menu, |app| {
+    assert!(app.rung_again(dm));
+ 
+    assert_eq!(app.toasts(), [
+-      "Added them to the ignore list, so their calls won't ring",
+-      "Took them off the ignore list",
++      "Their calls won't ring anymore",
++      "Their calls ring again",
+    ]);
+ });
+diff --git a/plugins/custom-idle/src/lib.rs b/plugins/custom-idle/src/lib.rs
+index 16a373a44e0765842df25932f42eef36b86aeb22..74fa356e166a6c2bb6bf678206222a621047617d 100644
+--- a/plugins/custom-idle/src/lib.rs
++++ b/plugins/custom-idle/src/lib.rs
+@@ -19,10 +19,12 @@ const DISCORD_MINUTES: u16 = 10;
+ struct Options {
+    #[setting(
+       key = "minutes",
+-      title = "Minutes before idle",
+-      description = "How long without input before Discord sets you idle, from 10 minutes up. 0 \
+-                     never sets you idle",
+-      default = 30.0
++      title = "Minutes until idle",
++      description = "0 means never. Discord itself waits at least 10 minutes",
++      default = 30.0,
++      min = 0.0,
++      max = 120.0,
++      step = 10.0
+    )]
+    minutes: f64,
+ }
+@@ -58,6 +60,7 @@ struct CustomIdle;
+    grants: [],
+    description: "Sets how long Discord waits without input before setting you idle, or never (Windows)",
+    version: "0.1.0",
++   min_sunbird: "2026.12.19.2012",
+    author: "sodaqs",
+ )]
+ impl Plugin for CustomIdle {
+diff --git a/plugins/ignore-calls/src/lib.rs b/plugins/ignore-calls/src/lib.rs
+index e520cbfc414e04e1985f4633c279cda12e1264d0..b8024c4e8586b79de4af280fcbb4b0126eddb5bb 100644
+--- a/plugins/ignore-calls/src/lib.rs
++++ b/plugins/ignore-calls/src/lib.rs
+@@ -33,7 +33,7 @@ use sunbird::plugin::{
+       defer,
+    },
+    json::{
+-      Kind,
++      Kind as JsonKind,
+       Value,
+    },
+    log::{
+@@ -44,12 +44,24 @@ use sunbird::plugin::{
+       intercept,
+       set_raw_json,
+    },
++   settings::{
++      Kind,
++      Spec,
++      SwitchSpec,
++      Value as Setting,
++      define,
++      get,
++      set,
++   },
+    storage,
+    stores::{
+       self,
+       sql,
+    },
+-   types::Place,
++   types::{
++      Icon,
++      Place,
++   },
+    ui::{
+       Action,
+       Choice,
+@@ -57,6 +69,7 @@ use sunbird::plugin::{
+       MenuTarget,
+       UiError,
+       add_menu_action,
++      choose,
+       notify,
+       toast,
+    },
+@@ -71,35 +84,78 @@ const IGNORED: &str = "ignored";
+ /// toggle doesn't overwrite it.
+ const UNREADABLE: &str = "ignored.unreadable";
+ /// Added to a reply when the change couldn't be saved.
+-const UNSAVED: &str = " (couldn't save it, so it lasts until Discord restarts)";
++const UNSAVED: &str = ". It couldn't be saved, so it lasts until Discord restarts";
++
++const ALL: &str = "all";
++const SHOW: &str = "show";
++const IDS: &str = "ids";
++const NOTICE: &str = "notice";
++const GROUPS: &str = "SELECT json_extract(CAST(v AS TEXT), '$.id') FROM channels WHERE \
++                      json_extract(CAST(v AS TEXT), '$.type') = 3";
+ 
+-#[derive(sunbird_sdk::Settings)]
+ struct Options {
+-   #[setting(
+-      key = "all",
+-      title = "Ignore every call",
+-      description = "Never ring for any incoming call. Calls still show in their DM, where you \
+-                     can join them",
+-      default = false
+-   )]
+    all:    bool,
+-   #[setting(
+-      key = "ids",
+-      title = "Also ignore these IDs",
+-      description = "User or channel IDs, separated by commas or spaces. /ignorecalls in a DM, or \
+-                     Ignore Calls on a person's menu on Desktop, keeps its own list",
+-      default = ""
+-   )]
+    ids:    String,
+-   #[setting(
+-      key = "notice",
+-      title = "Show a notice",
+-      description = "Show a toast when a call is silenced, so it isn't missed entirely",
+-      default = true
+-   )]
+    notice: bool,
+ }
+ 
++impl Options {
++   fn load() -> Self {
++      Self {
++         all:    matches!(get(ALL), Setting::Switch(true)),
++         ids:    match get(IDS) {
++            Setting::Text(ids) => ids,
++            _ => String::new(),
++         },
++         notice: !matches!(get(NOTICE), Setting::Switch(false)),
++      }
++   }
++
++   fn define() {
++      let switch = |default| {
++         Kind::Switch(SwitchSpec {
++            default,
++            holds: None,
++         })
++      };
++      let spec = |key: &str, title: &str, description: &str, kind| {
++         Spec {
++            key: key.to_owned(),
++            title: title.to_owned(),
++            description: Some(description.to_owned()),
++            kind,
++         }
++      };
++      define(&[
++         spec(
++            SHOW,
++            "Whose calls you ignore",
++            "See who it is and let them ring again",
++            Kind::Button(None),
++         ),
++         spec(
++            ALL,
++            "Ignore every call",
++            "Nothing rings. You can still join from the chat",
++            switch(false),
++         ),
++         spec(
++            NOTICE,
++            "Tell me when a call was silenced",
++            "A small note, once for each call",
++            switch(true),
++         ),
++         spec(
++            IDS,
++            "Also ignore these IDs",
++            "IDs of people or chats, separated by commas. Right-clicking a person or group is \
++             easier",
++            Kind::Text(String::new()),
++         ),
++      ]);
++   }
++}
++
+ #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
+ enum Hook {
+    CallCreate,
+@@ -110,6 +166,7 @@ enum Hook {
+    Ignore,
+    Unignore,
+    Notice,
++   Groups,
+ }
+ 
+ #[derive(sunbird_sdk::FromJson, sunbird_sdk::ToJson)]
+@@ -133,6 +190,8 @@ struct State {
+    callers: HashMap<u64, Vec<u64>>,
+    /// Calls already announced, so each repeated ring doesn't toast again.
+    noticed: HashSet<u64>,
++   groups:  HashSet<u64>,
++   looked:  HashSet<u64>,
+ }
+ 
+ thread_local! {
+@@ -234,7 +293,125 @@ fn set_ignored(id: u64, on: bool) -> bool {
+    })
+ }
+ 
++fn is_listed(id: u64) -> bool {
++   ignored(id) || typed_ids(&Options::load().ids).contains(&id)
++}
++
++fn let_ring(id: u64) -> bool {
++   let saved = set_ignored(id, false);
++   let typed = typed_ids(&Options::load().ids);
++   if !typed.contains(&id) {
++      return saved;
++   }
++   let left = typed
++      .iter()
++      .filter(|&&known| known != id)
++      .map(u64::to_string)
++      .collect::<Vec<_>>()
++      .join(", ");
++   set(IDS, &Setting::Text(left)) && saved
++}
++
++async fn chats(query: String) -> Option<Vec<u64>> {
++   let rows = sql(query, Vec::new())
++      .await
++      .map_err(|err| {
++         write(
++            Level::Warn,
++            &format!("ignore-calls: reading the chats: {err}"),
++         );
++      })
++      .ok()?
++      .rows;
++   Some(
++      rows
++         .into_iter()
++         .filter_map(|row| {
++            match row.into_iter().next()? {
++               stores::Cell::Text(id) => id.parse().ok(),
++               _ => None,
++            }
++         })
++         .collect(),
++   )
++}
++
++async fn learn_groups() {
++   if let Some(groups) = chats(GROUPS.to_owned()).await {
++      STATE.with_borrow_mut(|state| state.groups = groups.into_iter().collect());
++   }
++}
++
++async fn chats_with(person: u64) -> Vec<u64> {
++   chats(format!(
++      "SELECT json_extract(CAST(v AS TEXT), '$.id') FROM channels WHERE json_extract(CAST(v AS \
++       TEXT), '$.type') = 1 AND CAST(json_extract(CAST(v AS TEXT), '$.recipient_ids[0]') AS TEXT) \
++       = '{person}'"
++   ))
++   .await
++   .unwrap_or_default()
++}
++
++fn is_group(channel: u64) -> bool {
++   let (group, new) = STATE.with_borrow_mut(|state| {
++      let group = state.groups.contains(&channel);
++      (group, !group && state.looked.insert(channel))
++   });
++   if new {
++      defer(Hook::Groups.into(), channel);
++   }
++   group
++}
++
++async fn show_ignored() {
++   let options = Options::load();
++   let mut people = STATE.with_borrow(|state| state.ignored.clone());
++   people.extend(typed_ids(&options.ids));
++   let mut seen = HashSet::new();
++   people.retain(|&id| seen.insert(id));
++   if people.is_empty() {
++      toast(if options.all {
++         "You ignore every call"
++      } else {
++         "You ignore nobody's calls"
++      });
++      return;
++   }
++   let mut rows = Vec::with_capacity(people.len());
++   for &id in &people {
++      rows.push(Choice {
++         label:  short_name(id).await.unwrap_or_else(|| id.to_string()),
++         icon:   Some(Icon::Mana("PhoneCall".to_owned())),
++         danger: false,
++      });
++   }
++   let picked = choose(
++      Some("Press one to let it ring again".to_owned()),
++      None,
++      rows,
++   )
++   .await;
++   let Some(&id) = picked
++      .and_then(|at| usize::try_from(at).ok())
++      .and_then(|at| people.get(at))
++   else {
++      return;
++   };
++   let saved = let_ring(id);
++   toast(&format!(
++      "They ring again{}{}",
++      unsaved(saved),
++      still_silenced()
++   ));
++}
++
+ async fn named(id: u64) -> String {
++   short_name(id)
++      .await
++      .map_or_else(|| id.to_string(), |name| format!("{name} ({id})"))
++}
++
++async fn short_name(id: u64) -> Option<String> {
+    let query = format!(
+       "WITH people AS (SELECT k, coalesce(json_extract(CAST(v AS TEXT), '$.global_name'), \
+        json_extract(CAST(v AS TEXT), '$.username')) AS name FROM users) SELECT coalesce((SELECT \
+@@ -251,15 +428,15 @@ async fn named(id: u64) -> String {
+       },
+    };
+    match rows.as_slice() {
+-      [row] if let [stores::Cell::Text(name)] = row.as_slice() => format!("{name} ({id})"),
+-      _ => id.to_string(),
++      [row] if let [stores::Cell::Text(name)] = row.as_slice() => Some(name.clone()),
++      _ => None,
+    }
+ }
+ 
+ /// What else still silences calls once the saved list no longer does.
+ fn still_silenced() -> &'static str {
+    if Options::load().all {
+-      ". Ignore every call is still on"
++      ", but you still ignore every call"
+    } else {
+       ""
+    }
+@@ -268,7 +445,7 @@ fn still_silenced() -> &'static str {
+ /// Follows people into and out of the calls `callers` knows, so a ring from
+ /// someone who joined after `CALL_CREATE` is still matched.
+ fn track(json: &Value, me: u64) {
+-   if json.kind() == Kind::Array {
++   if json.kind() == JsonKind::Array {
+       for item in json.items() {
+          track(&item, me);
+       }
+@@ -348,18 +525,18 @@ fn subscribe(hooks: &mut Vec<Subscription>, tag: Hook, event: &str) -> Result<()
+    }
+ }
+ 
+-fn row(tag: Hook, label: &str) -> Option<Action> {
++fn row(tag: Hook, target: MenuTarget, label: &str, icon: &str) -> Option<Action> {
+    let action = MenuAction {
+       row:         Choice {
+          label:  label.to_owned(),
+-         icon:   None,
++         icon:   Some(Icon::Mana(icon.to_owned())),
+          danger: false,
+       },
+       priority:    0,
+       conditional: true,
+       children:    Vec::new(),
+    };
+-   match add_menu_action(tag.into(), MenuTarget::User, &action) {
++   match add_menu_action(tag.into(), target, &action) {
+       Ok(row) => Some(row),
+       // Phones have no person menu, so they use the command alone.
+       Err(UiError::NotOnThisPlatform) => None,
+@@ -377,7 +554,6 @@ struct IgnoreCalls;
+ 
+ #[sunbird_sdk::plugin(
+    tags: Hook,
+-   settings: Options,
+    grants: [rewrite],
+    description: "Silences incoming calls from people or DMs you pick, or every call",
+    version: "0.1.1",
+@@ -385,6 +561,7 @@ struct IgnoreCalls;
+ )]
+ impl Plugin for IgnoreCalls {
+    async fn init() -> Result<(), String> {
++      Options::define();
+       STATE.with_borrow_mut(|state| state.ignored = load());
+       let mut hooks = Vec::new();
+       subscribe(&mut hooks, Hook::CallCreate, Event::CallCreate.name())?;
+@@ -414,21 +591,36 @@ impl Plugin for IgnoreCalls {
+       )
+       .map_err(|err| write(Level::Warn, &format!("ignore-calls: no command: {err:?}")))
+       .ok();
+-      let rows = [
+-         row(Hook::Ignore, "Ignore Calls"),
+-         row(Hook::Unignore, "Stop Ignoring Calls"),
+-      ]
+-      .into_iter()
+-      .flatten()
+-      .collect();
++      let rows = [MenuTarget::User, MenuTarget::Channel]
++         .into_iter()
++         .flat_map(|target| {
++            [
++               row(Hook::Ignore, target, "Ignore Calls", "PhoneHangUp"),
++               row(Hook::Unignore, target, "Let Calls Ring Again", "PhoneCall"),
++            ]
++         })
++         .flatten()
++         .collect();
+       HELD.set(Some(Held {
+          _hooks:   hooks,
+          _command: command,
+          _rows:    rows,
+       }));
++      learn_groups().await;
+       Ok(())
+    }
+ 
++   async fn account_switched(_user: u64) {
++      STATE.with_borrow_mut(|state| state.looked.clear());
++      learn_groups().await;
++   }
++
++   async fn setting_pressed(key: String) {
++      if key == SHOW {
++         show_ignored().await;
++      }
++   }
++
+    fn rewrite(tag: Hook, payload: &Payload) -> Verdict {
+       let json = payload.json();
+       if tag == Hook::Voice {
+@@ -477,7 +669,7 @@ impl Plugin for IgnoreCalls {
+             state
+                .callers
+                .get(&channel)
+-               .is_some_and(|users| users.iter().any(|&id| listed(id)))
++               .is_some_and(|users| !users.is_empty() && users.iter().all(|&id| listed(id)))
+          });
+       if !silence {
+          return Verdict::Keep;
+@@ -493,8 +685,10 @@ impl Plugin for IgnoreCalls {
+    }
+ 
+    async fn deferred(tag: Hook, _id: u64) {
+-      if tag == Hook::Notice {
+-         notify("Silenced an incoming call", None, false);
++      match tag {
++         Hook::Notice => notify("Silenced an incoming call", None, false),
++         Hook::Groups => learn_groups().await,
++         _ => {},
+       }
+    }
+ 
+@@ -525,8 +719,12 @@ impl Plugin for IgnoreCalls {
+          _ => {
+             match (place.guild, place.channel) {
+                (None, Some(channel)) => {
+-                  let now = !ignored(channel);
+-                  let saved = set_ignored(channel, now);
++                  let now = !is_listed(channel);
++                  let saved = if now {
++                     set_ignored(channel, true)
++                  } else {
++                     let_ring(channel)
++                  };
+                   let reply = if now {
+                      "Added this DM to the ignore list, so its calls won't ring"
+                   } else {
+@@ -541,26 +739,33 @@ impl Plugin for IgnoreCalls {
+       }
+    }
+ 
+-   fn menu_action_visible(tag: Hook, _target: MenuTarget, id: u64) -> bool {
++   fn menu_action_visible(tag: Hook, target: MenuTarget, id: u64) -> bool {
++      if current_user() == Some(id) || (target == MenuTarget::Channel && !is_group(id)) {
++         return false;
++      }
+       match tag {
+-         Hook::Ignore => !ignored(id),
+-         Hook::Unignore => ignored(id),
++         Hook::Ignore => !is_listed(id),
++         Hook::Unignore => is_listed(id),
+          _ => false,
+       }
+    }
+ 
+-   async fn menu_action(tag: Hook, _child: Option<u32>, _target: MenuTarget, id: u64) {
++   async fn menu_action(tag: Hook, _child: Option<u32>, target: MenuTarget, id: u64) {
+       let (now, text) = match tag {
+-         Hook::Ignore => {
+-            (
+-               true,
+-               "Added them to the ignore list, so their calls won't ring",
+-            )
+-         },
+-         Hook::Unignore => (false, "Took them off the ignore list"),
++         Hook::Ignore => (true, "Their calls won't ring anymore"),
++         Hook::Unignore => (false, "Their calls ring again"),
+          _ => return,
+       };
+-      let saved = set_ignored(id, now);
++      let mut saved = if now {
++         set_ignored(id, true)
++      } else {
++         let_ring(id)
++      };
++      if !now && target == MenuTarget::User {
++         for chat in chats_with(id).await {
++            saved &= let_ring(chat);
++         }
++      }
+       let after = if now { "" } else { still_silenced() };
+       toast(&format!("{text}{}{after}", unsaved(saved)));
+    }
+diff --git a/plugins/preview-message/src/lib.rs b/plugins/preview-message/src/lib.rs
+index 94a141801d044f84c919bdd23eeb25eef3af5c11..99c75c0207bcfb30affba7b3877f216a5895de63 100644
+--- a/plugins/preview-message/src/lib.rs
++++ b/plugins/preview-message/src/lib.rs
+@@ -3,12 +3,21 @@ use std::cell::{
+    RefCell,
+ };
+ 
+-use exports::sunbird::plugin::ui_handler::Event;
++use exports::sunbird::plugin::{
++   messages_handler::Verdict,
++   ui_handler::Event,
++};
+ use sunbird::plugin::{
+-   host::current_user,
++   host::{
++      current_user,
++      defer,
++   },
+    messages::{
+       LocalMessage,
++      SendHook,
+       composer_text,
++      hook_send,
++      is_preview,
+       sent_as,
+       show_local,
+    },
+@@ -42,6 +51,7 @@ const GLYPH: &str = concat!(
+ 
+ thread_local! {
+    static BUTTON: RefCell<Option<(Node, Mounted)>> = const { RefCell::new(None) };
++   static SEND: RefCell<Option<SendHook>> = const { RefCell::new(None) };
+    static PRESS: Cell<u64> = const { Cell::new(0) };
+    static PREVIEW: RefCell<Option<LocalMessage>> = const { RefCell::new(None) };
+ }
+@@ -70,9 +80,22 @@ impl Plugin for PreviewMessage {
+       let mounted = mount(Slot::ComposerActions.name(), &button)
+          .map_err(|err| format!("no composer button: {}", err.name()))?;
+       BUTTON.set(Some((button, mounted)));
++      SEND.set(Some(hook_send(0)));
+       Ok(())
+    }
+ 
++   fn send(_tag: u32, _text: String, _place: Place) -> Verdict {
++      if !is_preview() {
++         defer(0, 0);
++      }
++      Verdict::Keep
++   }
++
++   async fn deferred(_tag: u32, _id: u64) {
++      PRESS.set(PRESS.get().wrapping_add(1));
++      drop(PREVIEW.take());
++   }
++
+    async fn ui_event(_tag: u32, event: Event, place: Place) {
+       if !matches!(event, Event::Press) {
+          return;

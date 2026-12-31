@@ -28,7 +28,7 @@ Each of these is contacted only after you turn the feature on.
 
 | Feature | Service | What it gets |
 |---|---|---|
-| Translate | Google by default, translate-pa.googleapis.com | The text of each message you translate. In channels you list for it, every new message, also from other people. With Auto translate on, every message you send, before it goes out |
+| Translate | Google by default, translate-pa.googleapis.com | The text of each message you translate. In channels you list for it, every new message, also from other people. With Auto translate on, every message you send, before it goes out, and every one you preview |
 | Translate with Kagi | translate.kagi.com | The same text and your Kagi session token. Without a token or when Kagi's quota is used up, the text goes to Google |
 | Translate with DeepL | api.deepl.com or api-free.deepl.com | The same text and your DeepL key. Without a key or when DeepL's quota is used up, the text goes to Google |
 | DeArrow | sponsor.ajay.app and dearrow-thumb.ajay.app | The ID of each YouTube video in a message Discord loads or gets, also in channels you don't have open, or only of those you pick if you turn DeArrow by default off |
@@ -94,11 +94,12 @@ Who you blocked or ignored, your friends, the group chats you share with someone
 - Direct file download gets the file you press from Discord's file server, after you chose where to save it
 - Pressing the arrow on a zip downloads that file from Discord's file server to list what is inside and to show its texts and pictures. A file is saved only if you press Download there and pick a place
 - Opening Server Info loads the server's icon and banner and the avatars it lists from Discord's file server. Everything else in it comes from what Discord already keeps on your PC
+- Permissions viewer reads only what Discord already keeps on your PC. While its window is open it loads the role icons and profile pictures it lists from Discord's file server, and the windows of Name colors and Time zones those of the people in them
 - The log window of Message Logger loads the profile pictures and up to four pictures of each message it lists from Discord's file server, while it is open
 - Full quality images loads larger copies of the pictures in chat from Discord's file server, or uncompressed ones if you turn that on
 - Typing in channel list, Message link embeds, View icons, Removal alerts and ReviewDB also show profile pictures and icons from Discord's file server
 - Pictures in mentions makes Discord load the small profile picture or role icon of whoever a message mentions, from Discord's file server. Which picture it is comes from what Discord already keeps on your PC
-- Typing tweaks makes Discord load the small profile picture of people who are typing where you are, and the list of Keyword notify those of the people in it while it is open, both from Discord's file server
+- Typing tweaks makes Discord load the small profile picture of people who are typing where you are, and the lists of Keyword notify and Private names those of the people in them while they are open, all from Discord's file server
 - Pressing the copy button under a text file downloads that file from Discord's file server and copies its text. Nothing is saved
 - Download all attachments downloads the files of that message from Discord's file server, after you chose where to save them. Export message saves one message as text. Neither writes anything before you picked a place. Windows treats the saved files as downloads, except on drives that can't store that, such as FAT sticks, and then the message after saving says so
 
@@ -113,7 +114,15 @@ Who you blocked or ignored, your friends, the group chats you share with someone
 - Custom commands keeps your tags in a file that is not encrypted, also when you turn it off, until you delete them. A tag leaves your PC only as the message you send with it. Discord saves the answers only you see, so Custom commands notes their IDs and takes them out at the next start, or when you turn it off
 - Keep current channel has Discord note the place you have open in its own settings on this PC, one per account. In the Shop it also notes what you searched for. After you turn it off, the note is cleared the next time you open something in that account
 - Keyword notify keeps your keywords and the last 50 messages that had one, more or fewer if you change that, one list per account, in files that are not encrypted. Turning it off does not delete them. Clear all in the list deletes the messages, and you delete keywords one by one. The IDs of up to 500 matches you removed stay, so they do not come back when Discord loads the message again. It asks Discord for no messages
+- Name colors keeps the IDs of the people you pick a color for and that color, for all your accounts, in a file that is not encrypted, until you reset them. Nobody is told
+- Time zones keeps the IDs of the people you pick and their time zone in the same way, until you remove them. The times come from Windows, nothing is looked up online
 - Silence users and Reply ping control keep the IDs of the people you pick, also when you turn them off. Nobody is told that you silence them
+- Your own sounds copies each file you pick into its folder on this PC and keeps its name, also when you turn the feature off. Remove File deletes the copy. Nothing is uploaded, only you hear them
+- Own folder icons keeps a small copy of each picture you pick in its folder on this PC, also when you turn the feature off. Remove Icon deletes the copy. Nothing is uploaded, only you see them
+- Hide servers keeps the IDs of the servers and folders you hide, one list per account, also when you turn it off, until you show them again. To notice new mentions there it reads the counts Discord already has on this PC. Nobody is told
+- Streamer mode while you stream keeps your account's ID in a file while it holds Discord's streamer mode on, so it can turn it off again even after a crash. Discord saves its own setting as always
+- Message preview shows your text only to you. If Discord closes while a preview is open, it can stay in the chat on this PC until you dismiss it
+- Ignore calls keeps the IDs of the people and chats you pick, also when you turn it off, until you take them off the list. Nobody is told
 - Hide media keeps the IDs of what you hid and a copy of the file links and embeds, so it can show them again. The copies stay until you do, also when you turn Hide media off or the message is deleted. Hide messages keeps the IDs of messages, and of the DMs and people you hid, only with Keep messages and DMs hidden after a restart on, otherwise it forgets them when Discord closes. Nobody is told what you hide, but showing hidden messages again can load them from Discord one by one
 - Translate keys and the ReviewDB token are kept in files that are not encrypted either, also when you turn the feature off. Logging out of ReviewDB deletes its token. Emptying the field deletes a key here, older copies of your settings can still hold it, see the next point
 - Before an import, loading a settings file, Go Back and Turn everything off, Plumecord copies your settings so you can go back. It keeps the last three copies, not encrypted, with your Translate keys and the IDs in your lists. All but the ones from an import also hold your keywords and your own commands. What you delete later stays in those copies until newer ones replace them
@@ -122,6 +131,7 @@ Who you blocked or ignored, your friends, the group chats you share with someone
 - Music panel reads the song, its cover and how far it has played from the media controls of Windows, for every player listed there. None of it is saved or written to a log, and nothing is sent, except what Lyrics looks up once you turn that on
 - Colors of the song, a choice for the wallpaper, reads the same media controls while it is on, takes its colors from the cover on your PC and saves nothing
 - Lyrics keeps the words of the last 200 songs in files that are not encrypted, until you press Clear or newer ones replace them. The names of the files don't show the songs. The words belong to their writers and publishers, Plumecord doesn't own them and gives nobody rights to them. It also keeps the timing you set for a song and for each headphone or speaker
+- Private names keeps the names you give people, with their IDs and their own names, for all accounts on this PC, in a file that is not encrypted, also when you undo them or turn it off. Discord's cache on this PC and messages Message Logger keeps can have them too. The kept list is how a log you save or copy and the data in View raw show people's own names instead, or none where Plumecord doesn't know them. Nobody is told, and the names are not sent
 - Favorite files, GIF names, text rules, the words for Block keywords and the places for Silent typing are kept there too, until you remove them or uninstall
 - New login alerts keeps the IDs Discord has for your signed-in devices, one list per account, also when you turn it off. Block Discord analytics, Clean links and Anonymous file names share a count of what they changed, without links or names, until you press Clear in Show what was blocked
 

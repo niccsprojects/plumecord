@@ -9,6 +9,7 @@ use crate::entries::{
 use crate::filters::{excluded, excluded_entry, pings};
 use crate::keeping::{look_later, reconcile, save_held};
 use crate::options::Options;
+use crate::private_names::PrivateNames;
 use crate::rules::{
     CAPS, Caps, DAY, Rows, SAVE_EVERY_MS, Size, clipped, elements, export, keep, owed, read_back,
     save_due, shown_to,
@@ -118,6 +119,14 @@ pub struct Kept {
 }
 
 pub async fn kept_rows(account: u64, options: &Options) -> Kept {
+    rows_with(account, options, None).await
+}
+
+pub async fn rows_to_share(account: u64) -> Kept {
+    rows_with(account, &Options::load(), Some(&PrivateNames::load())).await
+}
+
+async fn rows_with(account: u64, options: &Options, names: Option<&PrivateNames>) -> Kept {
     let cutoff = cutoff(options);
     let mut order = STATE.with_borrow(|state| {
         state
@@ -137,17 +146,23 @@ pub async fn kept_rows(account: u64, options: &Options) -> Kept {
     order.sort_by_key(|(bot, at, _)| (*bot, std::cmp::Reverse(*at)));
     let (people, bots) = order.split_at(order.partition_point(|(bot, ..)| !bot));
     let mut rows = Rows::new(SAVED_CAPS, SAVED_LEN.get() + SAVED_SLACK);
-    write_rows(&mut rows, people, account, options).await;
+    write_rows(&mut rows, people, account, options, names).await;
     let from_people = rows.bytes();
     rows.share(SAVED_CAPS.for_bots());
-    write_rows(&mut rows, bots, account, options).await;
+    write_rows(&mut rows, bots, account, options, names).await;
     let bots = rows.bytes() - from_people;
     let (count, json) = rows.finish();
     SAVED_LEN.set(json.len());
     Kept { count, json, bots }
 }
 
-async fn write_rows(rows: &mut Rows, order: &[(bool, u64, u64)], account: u64, options: &Options) {
+async fn write_rows(
+    rows: &mut Rows,
+    order: &[(bool, u64, u64)],
+    account: u64,
+    options: &Options,
+    names: Option<&PrivateNames>,
+) {
     for slice in order.chunks(SAVE_SLICE) {
         if rows.full() {
             break;
@@ -160,7 +175,14 @@ async fn write_rows(rows: &mut Rows, order: &[(bool, u64, u64)], account: u64, o
                         && has_history(entry)
                         && !excluded_entry(options, entry, Some(account))
                 }) {
-                    rows.add(|out| saved_row(*id, entry).write_json(out));
+                    let mut row = saved_row(*id, entry);
+                    if let Some(message) = names
+                        .zip(entry.message.as_deref())
+                        .and_then(|(names, message)| names.taken_out(message))
+                    {
+                        row.message = Some(message);
+                    }
+                    rows.add(|out| row.write_json(out));
                 }
             }
         });
@@ -202,7 +224,7 @@ pub async fn export_log() {
         return;
     };
     bound(account).await;
-    let Kept { count, json, .. } = kept_rows(account, &Options::load()).await;
+    let Kept { count, json, .. } = rows_to_share(account).await;
     copy(&export(account, now(), &json));
     let ending = if count == 1 { "" } else { "s" };
     toast(&format!("Copied {count} logged message{ending}"));

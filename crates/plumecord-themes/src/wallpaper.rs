@@ -565,11 +565,16 @@ impl Square {
 }
 
 fn square(bytes: &[u8]) -> Result<Square, ImageError> {
-    let kind = sniff(bytes).ok_or(ImageError::Type)?;
     let (width, height) = dimensions(bytes)?;
     if width.max(height) > COVER_SIDE {
         return Err(ImageError::TooLarge);
     }
+    middle(bytes)
+}
+
+fn middle(bytes: &[u8]) -> Result<Square, ImageError> {
+    let kind = sniff(bytes).ok_or(ImageError::Type)?;
+    let (width, height) = dimensions(bytes)?;
     let (pixels, channels) = decoded(bytes, kind, (width, height))?;
     let edge = width.min(height);
     let line = width as usize * channels;
@@ -679,6 +684,36 @@ pub fn cover(bytes: &[u8], side: u32) -> Result<Cover, ImageError> {
     let png = rgb_png(&small, (out, out), Compression::Fast).ok_or(ImageError::Damaged)?;
     let (tint, vivid) = colors(&square.shrunk(COVER_CELLS).0);
     Ok(Cover { png, tint, vivid })
+}
+
+pub fn icon(bytes: &[u8], side: u32) -> Result<Vec<u8>, ImageError> {
+    let square = middle(bytes)?;
+    let (rgb, out) = square.shrunk(side);
+    if square.channels.is_multiple_of(2) {
+        let whole = (square.edge, square.edge);
+        let clear = square
+            .pixels
+            .chunks_exact(square.channels)
+            .filter_map(|pixel| pixel.last().copied())
+            .collect::<Vec<_>>();
+        let clear = shrink(&clear, 1, whole, (out, out));
+        let rgba = rgb
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(clear.as_chunks::<3>().0)
+            .flat_map(|(color, &[alpha, ..])| {
+                let [red, green, blue] = color.map(|part| match alpha {
+                    0 => 0,
+                    _ => u8::try_from(u32::from(part) * 255 / u32::from(alpha)).unwrap_or(u8::MAX),
+                });
+                [red, green, blue, alpha]
+            })
+            .collect::<Vec<_>>();
+        return encoded(&rgba, (out, out), ColorType::Rgba, Compression::Fast)
+            .ok_or(ImageError::Damaged);
+    }
+    rgb_png(&rgb, (out, out), Compression::Fast).ok_or(ImageError::Damaged)
 }
 
 fn colors(rgb: &[u8]) -> ([u8; 3], [u8; 3]) {
@@ -1210,12 +1245,21 @@ fn strip_of(bytes: &[u8]) -> Option<Strip> {
 
 pub(crate) fn rgb_png(
     pixels: &[u8],
+    size: (u32, u32),
+    compression: Compression,
+) -> Option<Vec<u8>> {
+    encoded(pixels, size, ColorType::Rgb, compression)
+}
+
+fn encoded(
+    pixels: &[u8],
     (width, height): (u32, u32),
+    color: ColorType,
     compression: Compression,
 ) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut encoder = png::Encoder::new(&mut bytes, width, height);
-    encoder.set_color(ColorType::Rgb);
+    encoder.set_color(color);
     encoder.set_depth(BitDepth::Eight);
     encoder.set_compression(compression);
     let mut writer = encoder.write_header().ok()?;

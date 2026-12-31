@@ -1,0 +1,1062 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 00:00:00 +0100
+Subject: [PATCH 196/201] Play own files for Discord's sounds
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/plugin-harness/src/app.rs            |  22 +
+ crates/plugin-harness/src/recorder.rs       |  29 +-
+ crates/runtime-desktop/src/custom_sounds.rs | 423 +++++++++++++++++++-
+ crates/runtime-desktop/src/sound_names.rs   | 176 ++++++++
+ crates/runtime-desktop/src/sound_volume.rs  |  16 +-
+ crates/runtime/src/sound_files.rs           |  38 ++
+ crates/sigs/src/locate/sounds.rs            | 111 +++++
+ 7 files changed, 790 insertions(+), 25 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/sound_names.rs
+ create mode 100644 crates/runtime/src/sound_files.rs
+
+diff --git a/crates/plugin-harness/src/app.rs b/crates/plugin-harness/src/app.rs
+index 32d50256cbb3db4d875c35f51bdc149ebd97cf25..ce2577d3d3f225acc61bc5bb1a510c7e5e1f31d4 100644
+--- a/crates/plugin-harness/src/app.rs
++++ b/crates/plugin-harness/src/app.rs
+@@ -2481,6 +2481,11 @@ impl App {
+       RECORDER.sound(name)
+    }
+ 
++   #[must_use]
++   pub fn played(&self) -> Vec<(String, SoundSource)> {
++      RECORDER.played()
++   }
++
+    /// Scripts the next sound picker result. Unscripted picks cancel.
+    pub fn pick_sound(&self, result: Result<bool, phoenix_runtime::UiRefusal>) {
+       RECORDER.pick_sound(result);
+@@ -3178,6 +3183,23 @@ impl App {
+       serde_json::from_str(&message?).ok()
+    }
+ 
++   #[must_use]
++   pub fn renamed(&self) -> Option<String> {
++      while self.session.taken().is_some() {}
++      self.change(Change::Typing {
++         user:    ACCOUNT + 1,
++         channel: 1,
++      });
++      let mut last = self.session.taken()?;
++      let mut person = None;
++      while let Some(next) = self.session.taken() {
++         person = Some(last);
++         last = next;
++      }
++      let person = serde_json::from_str::<serde_json::Value>(&person?).ok()?;
++      Some(person.get("global_name")?.as_str()?.to_owned())
++   }
++
+    pub fn show_device(&self, id: u64, os: &str, platform: &str, used: u64) {
+       phoenix_runtime::devices::show(id, phoenix_runtime::devices::Device {
+          os:       os.to_owned(),
+diff --git a/crates/plugin-harness/src/recorder.rs b/crates/plugin-harness/src/recorder.rs
+index 0dc776b12a5324aa8ca0b201a53e9bc9a6684199..9811b0fe90e292a37bd370c611d9b20dc5d99f7b 100644
+--- a/crates/plugin-harness/src/recorder.rs
++++ b/crates/plugin-harness/src/recorder.rs
+@@ -147,6 +147,7 @@ struct State {
+    looks:    Vec<(u64, Look)>,
+    sounds:   Vec<(u64, String, SoundSource)>,
+    imported: Vec<String>,
++   played:   Vec<(String, SoundSource)>,
+    file:     Option<Result<bool, UiRefusal>>,
+    /// The tweaks the plugins hold.
+    tweaks:   Vec<(u64, Tweak)>,
+@@ -372,6 +373,7 @@ impl Recorder {
+             looks:    Vec::new(),
+             sounds:   Vec::new(),
+             imported: Vec::new(),
++            played:   Vec::new(),
+             file:     None,
+             tweaks:   Vec::new(),
+             hidden:   Vec::new(),
+@@ -655,6 +657,10 @@ impl Recorder {
+       self.with(|state| state.file = Some(result));
+    }
+ 
++   pub fn played(&self) -> Vec<(String, SoundSource)> {
++      self.with(|state| state.played.clone())
++   }
++
+    pub fn sound(&self, name: &str) -> Option<SoundSource> {
+       self.with(|state| {
+          state.sounds.iter().rev().find(|(_, sound, _)| sound == name).map(|(_, _, source)| *source)
+@@ -1700,6 +1706,25 @@ impl Platform for Recorder {
+       })
+    }
+ 
++   fn sound_file(&self, name: &str) -> Option<String> {
++      self.with(|state| {
++         state
++            .imported
++            .iter()
++            .any(|sound| sound == name)
++            .then(|| format!("{name}.mp3"))
++      })
++   }
++
++   fn forget_sound(&self, name: &str) {
++      self.with(|state| state.imported.retain(|sound| sound != name));
++   }
++
++   fn play_sound(&self, name: &str, source: SoundSource) -> Result<(), UiRefusal> {
++      self.with(|state| state.played.push((name.to_owned(), source)));
++      Ok(())
++   }
++
+    fn replace_sound(
+       &self,
+       plugin: &str,
+@@ -1707,8 +1732,10 @@ impl Platform for Recorder {
+       source: SoundSource,
+    ) -> Result<Holding, UiRefusal> {
+       self.asked(format!("replace_sound {plugin:?} {name:?} {source:?}"), Host::desktop_ui)?;
++      let (name, file) = name.split_once('=').unwrap_or((name, name));
++      let own = matches!(source, SoundSource::Imported | SoundSource::ImportedAt(_));
+       let holding = self.with(|state| {
+-         if source == SoundSource::Imported && !state.imported.iter().any(|sound| sound == name) {
++         if own && !state.imported.iter().any(|sound| sound == file) {
+             return Err(UiRefusal::Failed);
+          }
+          let held = state.next();
+diff --git a/crates/runtime-desktop/src/custom_sounds.rs b/crates/runtime-desktop/src/custom_sounds.rs
+index 90e766977e2e678fd39c7a00b4fc897e4c758b04..41ac347b981626466a600d3a05cb5c784e5cfd32 100644
+--- a/crates/runtime-desktop/src/custom_sounds.rs
++++ b/crates/runtime-desktop/src/custom_sounds.rs
+@@ -43,7 +43,7 @@ use crate::holds::{
+ 
+ /// What the lookup writes into its return slot: `{FOUND, ptr, len}`.
+ #[repr(C)]
+-struct Found {
++pub struct Found {
+    tag: isize,
+    ptr: *const u8,
+    len: usize,
+@@ -51,11 +51,23 @@ struct Found {
+ 
+ const FOUND: isize = -1;
+ 
++#[cfg(windows)]
++impl Found {
++   pub const fn new(bytes: &'static [u8]) -> Self {
++      Self {
++         tag: FOUND,
++         ptr: bytes.as_ptr(),
++         len: bytes.len(),
++      }
++   }
++}
++
+ /// The return slot first on every platform, as `hook_sret` takes it.
+ type Lookup = unsafe extern "C" fn(*mut Found, *const u8, usize) -> *mut Found;
+ 
+ /// Larger files are refused, so a bad pick never fills memory.
+ const MAX_FILE_BYTES: usize = 4 << 20;
++const MAX_SECONDS: usize = 300;
+ 
+ /// 13 frames of MPEG-1 Layer III, 32 kbps mono at 48 kHz, whose side info is
+ /// all zero: 312 ms of silence. The start-up self-test decodes call sounds, so
+@@ -76,6 +88,12 @@ const fn silence() -> [u8; FRAME * 13] {
+    clip
+ }
+ 
++#[derive(Clone, PartialEq, Eq)]
++pub struct Change {
++   clip:    Option<Clip>,
++   percent: u8,
++}
++
+ /// Each hold keeps the file it chose, even after a new import.
+ #[derive(Clone)]
+ pub struct Clip(Arc<Mutex<Cow<'static, [u8]>>>);
+@@ -101,6 +119,8 @@ impl Clip {
+          Cow::Owned(data) => {
+             let slice = Box::leak(std::mem::take(data).into_boxed_slice());
+             *bytes = Cow::Borrowed(slice);
++            #[cfg(windows)]
++            named::serve(slice);
+             slice
+          },
+       }
+@@ -115,8 +135,25 @@ struct Sound {
+ 
+ #[derive(Clone, Default)]
+ struct Slot {
+-   replacement: Option<Clip>,
+-   loaded:      bool,
++   change: Option<Change>,
++   loaded: bool,
++   #[cfg(windows)]
++   clean:  Option<&'static str>,
++   #[cfg(windows)]
++   short:  Option<&'static str>,
++}
++
++#[cfg(windows)]
++impl Slot {
++   fn listened(&mut self, name: &str, cut: bool) -> Option<&'static str> {
++      if !cut {
++         return self.clean;
++      }
++      let short = self
++         .short
++         .get_or_insert_with(|| named::leak(format!("{name}-short")));
++      Some(*short)
++   }
+ }
+ 
+ static SOUNDS: OnceLock<Vec<Sound>> = OnceLock::new();
+@@ -147,6 +184,10 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+          })
+          .collect(),
+    );
++   #[cfg(windows)]
++   if !crate::sound_names::install_repeat(image, ix) {
++      return log::warn!("custom sounds: Discord's players weren't hooked, sounds stay Discord's");
++   }
+    // SAFETY: runs before Discord's threads, and `lookup` takes the lookup's
+    // arguments with its return slot first, as `hook_sret` passes them.
+    let hooked = unsafe {
+@@ -194,34 +235,42 @@ fn sound(name: &str) -> Result<(u16, &'static Sound), UiRefusal> {
+ }
+ 
+ pub fn replace(plugin: &str, name: &str, source: SoundSource) -> Result<Holding, UiRefusal> {
+-   let (index, sound) = sound(name)?;
+-   let clip = match source {
+-      SoundSource::Silence => Clip::new(Cow::Borrowed(&SILENCE)),
+-      SoundSource::Imported => sound.imported().ok_or(UiRefusal::Failed)?,
++   let (name, file) = name.split_once('=').unwrap_or((name, name));
++   let (index, _) = sound(name)?;
++   let own = || sound(file)?.1.imported().map(Some).ok_or(UiRefusal::Failed);
++   let (clip, percent) = match source {
++      SoundSource::Silence => (Some(Clip::new(Cow::Borrowed(&SILENCE))), 100),
++      SoundSource::Imported => (own()?, 100),
++      SoundSource::ImportedAt(percent) => (own()?, percent),
++      SoundSource::DiscordAt(percent) => (None, percent),
+    };
+-   holds::take(plugin, Hold::Sound(index, clip))
++   holds::take(plugin, Hold::Sound(index, Change { clip, percent }))
+       .map(Holding::Tweak)
+       .ok_or(UiRefusal::NotFoundInThisBuild)
+ }
+ 
+ /// The newest hold on each sound wins.
+-pub fn set<'a>(held: impl IntoIterator<Item = (u16, &'a Clip)>) {
++pub fn set<'a>(held: impl IntoIterator<Item = (u16, &'a Change)>) {
+    let Some(sounds) = SOUNDS.get() else {
+       return;
+    };
+    let mut slots = lock(&SLOTS);
+-   let mut replacements = vec![None; slots.len()];
+-   for (index, clip) in held {
+-      replacements[usize::from(index)] = Some(clip.clone());
++   let mut changes = vec![None; slots.len()];
++   for (index, change) in held {
++      changes[usize::from(index)] = Some(change.clone());
+    }
+-   for ((slot, clip), sound) in slots.iter_mut().zip(replacements).zip(sounds) {
+-      if slot.loaded && slot.replacement != clip {
++   for ((slot, change), sound) in slots.iter_mut().zip(changes).zip(sounds) {
++      #[cfg(windows)]
++      if slot.clean.is_none() && change.as_ref().is_some_and(|change| change.clip.is_some()) {
++         slot.clean = Some(named::leak(format!("{}.0", short(&sound.name))));
++      }
++      if cfg!(not(windows)) && slot.loaded && slot.change != change {
+          log::info!(
+             "custom sounds: {} already loaded, its change applies after a restart",
+             sound.name
+          );
+       }
+-      slot.replacement = clip;
++      slot.change = change;
+    }
+ }
+ 
+@@ -252,9 +301,295 @@ pub fn import(name: &str) -> Result<bool, UiRefusal> {
+    }
+    *file = Some(Clip::new(Cow::Owned(bytes)));
+    drop(file);
++   let name = picked
++      .file_name()
++      .map(|name| name.to_string_lossy().into_owned());
++   if let Err(err) = fs::write(path.with_extension(NAME), name.unwrap_or_default()) {
++      log::warn!("custom sounds: keeping the name of the file: {err}");
++   }
+    Ok(true)
+ }
+ 
++const NAME: &str = "name";
++
++pub fn file_name(name: &str) -> Option<String> {
++   let (_, sound) = sound(name).ok()?;
++   let path = sound.path()?;
++   if !path.is_file() {
++      return None;
++   }
++   Some(fs::read_to_string(path.with_extension(NAME)).unwrap_or_default())
++}
++
++#[expect(
++   clippy::significant_drop_tightening,
++   reason = "a new file waits until the old one is gone"
++)]
++pub fn forget(name: &str) {
++   let Ok((_, sound)) = sound(name) else {
++      return;
++   };
++   let Some(path) = sound.path() else {
++      return;
++   };
++   let mut file = lock(&sound.file);
++   *file = None;
++   for path in [path.with_extension(NAME), path] {
++      match fs::remove_file(&path) {
++         Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
++            log::warn!("custom sounds: deleting {}: {err}", path.display());
++         },
++         _ => {},
++      }
++   }
++}
++
++#[cfg(not(windows))]
++pub fn listen(_name: &str, _source: SoundSource) -> Result<(), UiRefusal> {
++   Err(UiRefusal::NotOnThisPlatform)
++}
++
++#[cfg(windows)]
++pub use named::{
++   Heard,
++   heard,
++   listen,
++};
++
++#[cfg(windows)]
++mod named {
++   use std::sync::atomic::{
++      AtomicUsize,
++      Ordering,
++   };
++
++   use super::{
++      FOUND,
++      Found,
++      Mutex,
++      ORIGINAL,
++      SILENCE,
++      SLOTS,
++      SOUNDS,
++      SoundSource,
++      UiRefusal,
++      frames,
++      lock,
++      pages,
++      slice,
++      sound,
++   };
++
++   const SECONDS: usize = 10;
++   const REPEATED: [&str; 4] = [
++      "call_ringing",
++      "call_calling",
++      "stage_waiting",
++      "vibing_wumpus",
++   ];
++
++   struct Served {
++      at:    usize,
++      name:  &'static str,
++      short: &'static str,
++   }
++
++   static SERVED: Mutex<Vec<Served>> = Mutex::new(Vec::new());
++   static NEXT: AtomicUsize = AtomicUsize::new(1);
++
++   pub struct Heard {
++      pub name:   Option<&'static str>,
++      pub volume: f32,
++   }
++
++   impl Default for Heard {
++      fn default() -> Self {
++         Self {
++            name:   None,
++            volume: 1.0,
++         }
++      }
++   }
++
++   pub(super) fn leak(name: String) -> &'static str {
++      Box::leak(name.into_boxed_str())
++   }
++
++   pub(super) fn serve(bytes: &'static [u8]) {
++      let next = NEXT.fetch_add(1, Ordering::Relaxed);
++      lock(&SERVED).push(Served {
++         at:    bytes.as_ptr() as usize,
++         name:  leak(format!("own-{next}")),
++         short: leak(format!("own-{next}-short")),
++      });
++   }
++
++   fn served(at: usize, short: bool) -> Option<&'static str> {
++      if at == SILENCE.as_ptr() as usize {
++         return Some("own-silence");
++      }
++      lock(&SERVED)
++         .iter()
++         .find(|served| served.at == at)
++         .map(|served| if short { served.short } else { served.name })
++   }
++
++   pub fn heard(name: &[u8], bytes: &Found) -> Option<Heard> {
++      let own = (bytes.tag == FOUND)
++         .then(|| served(bytes.ptr as usize, false))
++         .flatten();
++      let (index, _) = sound(std::str::from_utf8(name).ok()?).ok()?;
++      let slot = lock(&SLOTS).get(usize::from(index))?.clone();
++      Some(Heard {
++         name:   own.or(slot.clean),
++         volume: slot
++            .change
++            .map_or(1.0, |change| f32::from(change.percent) / 100.0),
++      })
++   }
++
++   pub fn listen(name: &str, source: SoundSource) -> Result<(), UiRefusal> {
++      let (index, sound) = sound(name)?;
++      let (clip, percent) = match source {
++         SoundSource::Silence => return Ok(()),
++         SoundSource::Imported => (sound.imported(), 100),
++         SoundSource::ImportedAt(percent) => (sound.imported(), percent),
++         SoundSource::DiscordAt(percent) => (None, percent),
++      };
++      let own = !matches!(source, SoundSource::DiscordAt(_));
++      let bytes = match clip {
++         Some(clip) => clip.serve(),
++         None if own => return Err(UiRefusal::Failed),
++         None => discords(&sound.name).ok_or(UiRefusal::NotFoundInThisBuild)?,
++      };
++      let shown = &bytes[..short(bytes)];
++      let cut = shown.len() < bytes.len();
++      let known = served(bytes.as_ptr() as usize, cut)
++         .or_else(|| {
++            lock(&SLOTS)
++               .get_mut(usize::from(index))
++               .and_then(|slot| slot.listened(name, cut))
++         })
++         .or_else(|| sound_name(index));
++      let repeats = REPEATED.iter().any(|repeated| name.contains(repeated));
++      let played =
++         known.is_some_and(|known| crate::sound_names::listen(known, shown, repeats, percent));
++      played.then_some(()).ok_or(UiRefusal::NotFoundInThisBuild)
++   }
++
++   fn sound_name(index: u16) -> Option<&'static str> {
++      SOUNDS
++         .get()?
++         .get(usize::from(index))
++         .map(|sound| super::short(&sound.name))
++   }
++
++   fn discords(name: &str) -> Option<&'static [u8]> {
++      let mut found = Found {
++         tag: 0,
++         ptr: std::ptr::null(),
++         len: 0,
++      };
++      // SAFETY: the lookup borrows the name for the call and writes its 24-byte
++      // result into the slot.
++      unsafe { ORIGINAL.get()?(&raw mut found, name.as_ptr(), name.len()) };
++      // SAFETY: a found sound borrows bytes compiled into the executable.
++      (found.tag == FOUND && !found.ptr.is_null())
++         .then(|| unsafe { slice::from_raw_parts(found.ptr, found.len) })
++   }
++
++   fn short(bytes: &[u8]) -> usize {
++      let cut = if bytes.starts_with(b"OggS") {
++         pages(bytes, SECONDS)
++      } else {
++         frames(bytes, SECONDS)
++      };
++      cut.unwrap_or(bytes.len())
++   }
++}
++
++fn pages(bytes: &[u8], seconds: usize) -> Option<usize> {
++   let rate = u32::from_le_bytes(bytes.get(40..44)?.try_into().ok()?);
++   let most = u64::from(rate) * seconds as u64;
++   let mut at = 0;
++   loop {
++      let page = bytes.get(at..)?;
++      let header = page.get(..27).filter(|page| page.starts_with(b"OggS"))?;
++      let reached = u64::from_le_bytes(header[6..14].try_into().ok()?);
++      let segments = usize::from(header[26]);
++      let size = page
++         .get(27..27 + segments)?
++         .iter()
++         .map(|&size| usize::from(size))
++         .sum::<usize>();
++      at += 27 + segments + size;
++      if reached != u64::MAX && reached >= most {
++         return (at <= bytes.len()).then_some(at);
++      }
++   }
++}
++
++fn frames(bytes: &[u8], seconds: usize) -> Option<usize> {
++   const FIRST: [usize; 15] = [
++      0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
++   ];
++   const SECOND: [usize; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
++   let mut at = if bytes.starts_with(b"ID3") {
++      let size = bytes
++         .get(6..10)?
++         .iter()
++         .fold(0, |size, &byte| (size << 7) + usize::from(byte & 0x7F));
++      10 + size
++   } else {
++      0
++   };
++   let mut samples = 0;
++   loop {
++      let &[0xFF, flags, rates, ..] = bytes.get(at..at + 4)? else {
++         return None;
++      };
++      let (halved, first) = match flags & 0x18 {
++         0x18 => (0, true),
++         0x10 => (1, false),
++         0 => (2, false),
++         _ => return None,
++      };
++      if flags & 0xE6 != 0xE2 {
++         return None;
++      }
++      let rate = *[44_100, 48_000, 32_000].get(usize::from(rates >> 2 & 3))? >> halved;
++      let table = if first { &FIRST } else { &SECOND };
++      let bits = table.get(usize::from(rates >> 4))? * 1000;
++      let (spread, count) = if first { (144, 1152) } else { (72, 576) };
++      let size = spread * bits / rate + usize::from(rates >> 1 & 1);
++      if bits == 0 {
++         return None;
++      }
++      at += size;
++      samples += count;
++      if samples >= rate * seconds {
++         return (at <= bytes.len()).then_some(at);
++      }
++   }
++}
++
++fn fits(bytes: &[u8]) -> bool {
++   if bytes.starts_with(b"OggS") {
++      return pages(bytes, MAX_SECONDS).is_none();
++   }
++   if bytes.starts_with(b"fLaC") {
++      return flac_fits(bytes).unwrap_or(false);
++   }
++   frames(bytes, MAX_SECONDS).is_none()
++}
++
++fn flac_fits(bytes: &[u8]) -> Option<bool> {
++   let info = u64::from_be_bytes(bytes.get(18..26)?.try_into().ok()?);
++   let (rate, channels, samples) = (info >> 44, (info >> 41 & 7) + 1, info & 0xF_FFFF_FFFF);
++   let most = MAX_SECONDS as u64;
++   Some(samples != 0 && samples <= rate * most && samples * channels <= most * 96_000)
++}
++
+ impl Sound {
+    fn path(&self) -> Option<PathBuf> {
+       Some(
+@@ -287,7 +622,7 @@ fn read(path: &Path) -> Option<Vec<u8>> {
+       .take(MAX_FILE_BYTES as u64 + 1)
+       .read_to_end(&mut bytes)
+       .ok()?;
+-   (bytes.len() <= MAX_FILE_BYTES && audio_header(&bytes)).then_some(bytes)
++   (bytes.len() <= MAX_FILE_BYTES && audio_header(&bytes) && fits(&bytes)).then_some(bytes)
+ }
+ 
+ fn audio_header(bytes: &[u8]) -> bool {
+@@ -342,15 +677,19 @@ fn wave_header(bytes: &[u8]) -> bool {
+    let Some(mut chunks) = rest.strip_prefix(b"WAVE") else {
+       return false;
+    };
+-   let (mut formatted, mut has_data) = (false, false);
++   let (mut most, mut data) = (None, 0);
+    while let Some((id, payload, rest)) = chunk(chunks) {
+       match id {
+-         b"fmt " => formatted |= payload.len() >= 16,
+-         b"data" => has_data |= !payload.is_empty(),
++         b"fmt " if payload.len() >= 16 => {
++            let second = payload[8..12].iter().rev();
++            most =
++               Some(second.fold(0, |all, &byte| all << 8 | u64::from(byte)) * MAX_SECONDS as u64);
++         },
++         b"data" => data = data.max(payload.len() as u64),
+          _ => {},
+       }
+-      if formatted && has_data {
+-         return true;
++      if let Some(most) = most.filter(|_| data > 0) {
++         return data <= most;
+       }
+       chunks = rest;
+    }
+@@ -371,7 +710,7 @@ fn replacement(name: *const u8, len: usize) -> Option<&'static [u8]> {
+    let mut slots = lock(&SLOTS);
+    let slot = slots.get_mut(index)?;
+    slot.loaded = true;
+-   let clip = slot.replacement.clone();
++   let clip = slot.change.as_ref().and_then(|change| change.clip.clone());
+    drop(slots);
+    clip.as_ref().map(Clip::serve)
+ }
+@@ -421,6 +760,46 @@ mod tests {
+       assert!(audio_header(&tagged));
+    }
+ 
++   #[test]
++   fn hours_of_silence_are_refused() {
++      assert!(fits(&SILENCE.repeat(900)));
++      assert!(!fits(&SILENCE.repeat(1000)));
++
++      let flac = |seconds: u64| {
++         let info = 48_000 << 44 | 1 << 41 | 15 << 36 | (seconds * 48_000);
++         [
++            b"fLaC\0\0\0\x22".as_slice(),
++            &[0; 10],
++            &info.to_be_bytes(),
++            &[0; 17],
++         ]
++         .concat()
++      };
++      assert!(audio_header(&flac(60)) && fits(&flac(60)));
++      assert!(!fits(&flac(7200)) && !fits(&flac(0)));
++
++      let page = |seconds: u64, body: &[u8]| {
++         let reached = (seconds * 48_000).to_le_bytes();
++         let size = u8::try_from(body.len()).unwrap();
++         [b"OggS\0\0".as_slice(), &reached, &[0; 12], &[1, size], body].concat()
++      };
++      let mut head = [0; 30];
++      head[..7].copy_from_slice(b"\x01vorbis");
++      head[11..16].copy_from_slice(&[2, 0x80, 0xBB, 0, 0]);
++      let ogg = |seconds| [page(0, &head), page(seconds, &[0; 9])].concat();
++      assert!(audio_header(&ogg(60)) && fits(&ogg(60)));
++      assert!(!fits(&ogg(7200)));
++
++      let mut wav =
++         b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x02\0\0\0\x02\0\0\0\x01\0\x08\0data".to_vec();
++      wav.extend(600_u32.to_le_bytes());
++      wav.extend([0; 600]);
++      assert!(audio_header(&wav));
++      wav[40..44].copy_from_slice(&602_u32.to_le_bytes());
++      wav.extend([0; 2]);
++      assert!(!audio_header(&wav));
++   }
++
+    #[test]
+    fn wav_metadata_cannot_stand_in_for_samples() {
+       // Mono 16-bit PCM at 8 kHz, an odd-sized metadata chunk and one sample.
+diff --git a/crates/runtime-desktop/src/sound_names.rs b/crates/runtime-desktop/src/sound_names.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..cb7a5eabbd0540c9f3ac167e336ec7a8ac690bf1
+--- /dev/null
++++ b/crates/runtime-desktop/src/sound_names.rs
+@@ -0,0 +1,176 @@
++use std::{
++   ffi::c_void,
++   panic::{
++      self,
++      AssertUnwindSafe,
++   },
++   slice,
++   sync::{
++      OnceLock,
++      atomic::{
++         AtomicU32,
++         Ordering,
++      },
++   },
++};
++
++use phoenix_hook::image::Image;
++
++use crate::{
++   custom_sounds::{
++      self,
++      Found,
++   },
++   located::{
++      LazyIndex,
++      SOUND_NAMED,
++   },
++   sound_volume::factor,
++};
++
++type Play = unsafe extern "C" fn(*const u8, usize, *mut Found, f32, u8, usize, usize, u8);
++type Repeat =
++   unsafe extern "C" fn(*mut c_void, *mut c_void, *const u8, usize, f32, *mut Found) -> *mut c_void;
++
++const QUIET: f32 = 0.4;
++
++static PLAY: OnceLock<Play> = OnceLock::new();
++static REPEAT: OnceLock<Repeat> = OnceLock::new();
++static HEARD: AtomicU32 = AtomicU32::new(QUIET.to_bits());
++
++pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>, target: usize) -> bool {
++   let named = match SOUND_NAMED.get(ix) {
++      Ok(named) if named.once == target => named,
++      Ok(_) => return false,
++      Err(err) => {
++         log::warn!("sound names: {err}, sounds stay Discord's");
++         return false;
++      },
++   };
++   // SAFETY: runs before Discord's threads, and the locator checked that the
++   // target takes the arguments of `Play`.
++   let hooked =
++      unsafe { crate::hook::<Play>(image, named.once, play as *const () as usize, "sound names") };
++   hooked.is_some_and(|original| PLAY.set(original).is_ok())
++}
++
++pub fn install_repeat(image: &Image<'static>, ix: &LazyIndex<'_>) -> bool {
++   let Some(named) = SOUND_NAMED.get(ix).ok().filter(|_| PLAY.get().is_some()) else {
++      return false;
++   };
++   // SAFETY: the locator checked that the target takes the arguments of
++   // `Repeat`.
++   let hooked = unsafe {
++      crate::hook::<Repeat>(
++         image,
++         named.looped,
++         repeat as *const () as usize,
++         "sound names: repeating",
++      )
++   };
++   hooked.is_some_and(|original| REPEAT.set(original).is_ok())
++}
++
++pub fn listen(name: &'static str, bytes: &'static [u8], repeats: bool, percent: u8) -> bool {
++   let Some(original) = PLAY.get() else {
++      return false;
++   };
++   let heard = f32::from_bits(HEARD.load(Ordering::Acquire));
++   let heard = if repeats { heard / QUIET } else { heard };
++   let volume = (heard * f32::from(percent) / 100.0).clamp(0.0, 1.0) * factor();
++   let mut found = Found::new(bytes);
++   // SAFETY: the player formats the name before it returns and takes the
++   // borrowed bytes, which live as long as the process. A zero for the first of
++   // the two optional numbers is what Discord passes for none.
++   unsafe {
++      original(
++         name.as_ptr(),
++         name.len(),
++         &raw mut found,
++         volume,
++         1,
++         0,
++         0,
++         0,
++      );
++   }
++   true
++}
++
++/// # Safety
++///
++/// `name` and `bytes` are what Discord passes to its players.
++unsafe fn changed(
++   name: *const u8,
++   len: usize,
++   bytes: *const Found,
++) -> Option<custom_sounds::Heard> {
++   if name.is_null() || bytes.is_null() || len > 64 {
++      return None;
++   }
++   // SAFETY: forwarded from the caller, both live for the call.
++   let (name, bytes) = unsafe { (slice::from_raw_parts(name, len), &*bytes) };
++   panic::catch_unwind(AssertUnwindSafe(|| custom_sounds::heard(name, bytes)))
++      .ok()
++      .flatten()
++}
++
++fn note(name: *const u8, len: usize, volume: f32) {
++   if name.is_null() || len > 64 || !(volume > 0.0 && volume <= 1.0) {
++      return;
++   }
++   // SAFETY: the caller passes the `&str` Discord passed, live for the call.
++   let name = unsafe { slice::from_raw_parts(name, len) };
++   if name.starts_with(b"message") || name.starts_with(b"mention") {
++      HEARD.store(volume.to_bits(), Ordering::Release);
++   }
++}
++
++unsafe extern "C" fn play(
++   name: *const u8,
++   len: usize,
++   bytes: *mut Found,
++   volume: f32,
++   enabled: u8,
++   from: usize,
++   started: usize,
++   last: u8,
++) {
++   note(name, len, volume);
++   // SAFETY: Discord's own arguments.
++   let heard = unsafe { changed(name, len, bytes) }.unwrap_or_default();
++   let (name, len) = heard
++      .name
++      .map_or((name, len), |name| (name.as_ptr(), name.len()));
++   // SAFETY: the trampoline takes the arguments the caller passed, a changed
++   // name lives as long as the process.
++   unsafe {
++      PLAY.wait()(
++         name,
++         len,
++         bytes,
++         volume * heard.volume * factor(),
++         enabled,
++         from,
++         started,
++         last,
++      );
++   }
++}
++
++unsafe extern "C" fn repeat(
++   out: *mut c_void,
++   engine: *mut c_void,
++   name: *const u8,
++   len: usize,
++   volume: f32,
++   bytes: *mut Found,
++) -> *mut c_void {
++   // SAFETY: Discord's own arguments.
++   let heard = unsafe { changed(name, len, bytes) }.unwrap_or_default();
++   let (name, len) = heard
++      .name
++      .map_or((name, len), |name| (name.as_ptr(), name.len()));
++   // SAFETY: as in `play`.
++   unsafe { REPEAT.wait()(out, engine, name, len, volume * heard.volume, bytes) }
++}
+diff --git a/crates/runtime-desktop/src/sound_volume.rs b/crates/runtime-desktop/src/sound_volume.rs
+index 3593f8b90fa9552c47ea7919f86c28c96e5c98f6..b92cc2192f240c148f28d8c85d8070cca8fe675a 100644
+--- a/crates/runtime-desktop/src/sound_volume.rs
++++ b/crates/runtime-desktop/src/sound_volume.rs
+@@ -31,8 +31,15 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+          // SAFETY: runs before Discord's threads, and the shim keeps the
+          // player's ABI.
+          let hooked =
+-            unsafe { crate::hook::<usize>(image, play, shim as *const () as usize, "sounds") };
+-         if let Some(trampoline) = hooked {
++            || unsafe { crate::hook::<usize>(image, play, shim as *const () as usize, "sounds") };
++         #[cfg(windows)]
++         if crate::sound_names::install(image, ix, play) {
++            HOOKED.store(true, Ordering::Release);
++            log::info!("sound volume: hooked by name @ {play:#x}");
++            install_ring(image, ix);
++            return;
++         }
++         if let Some(trampoline) = hooked() {
+             PLAY.store(trampoline, Ordering::Release);
+             HOOKED.store(true, Ordering::Release);
+             log::info!("sound volume: hooked @ {play:#x}");
+@@ -91,6 +98,11 @@ unsafe fn turn_down(volume: *mut f32) {
+    unsafe { volume.write_unaligned(volume.read_unaligned() * factor) }
+ }
+ 
++#[cfg(windows)]
++pub fn factor() -> f32 {
++   f32::from_bits(FACTOR.load(Ordering::Acquire))
++}
++
+ pub fn ready() -> bool {
+    HOOKED.load(Ordering::Acquire)
+ }
+diff --git a/crates/runtime/src/sound_files.rs b/crates/runtime/src/sound_files.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..19ac556cf445c9003fea82852b8eed0e82a20eaf
+--- /dev/null
++++ b/crates/runtime/src/sound_files.rs
+@@ -0,0 +1,38 @@
++use crate::SoundSource;
++
++const MODULE: &str = "sound-studio";
++const KEY: &str = "plumecord:sound/";
++const PLAY: &str = "play";
++
++fn asked<'key>(plugin: &str, key: &'key str) -> Option<&'key str> {
++   key.strip_prefix(KEY).filter(|_| plugin == MODULE)
++}
++
++pub fn owns(plugin: &str, key: &str) -> bool {
++   asked(plugin, key).is_some()
++}
++
++pub fn read(plugin: &str, key: &str) -> Option<String> {
++   let file = crate::platform()?.sound_file(asked(plugin, key)?)?;
++   serde_json::to_string(&file).ok()
++}
++
++pub fn play(plugin: &str, key: &str, json: &str) -> Option<bool> {
++   let what = asked(plugin, key)?;
++   let played = serde_json::from_str::<String>(json).is_ok_and(|sound| {
++      let (name, source) = SoundSource::asked(&sound);
++      what == PLAY
++         && crate::platform().is_some_and(|platform| platform.play_sound(name, source).is_ok())
++   });
++   Some(played)
++}
++
++pub fn forget(plugin: &str, key: &str) -> bool {
++   let Some(name) = asked(plugin, key) else {
++      return false;
++   };
++   if let Some(platform) = crate::platform() {
++      platform.forget_sound(name);
++   }
++   true
++}
+diff --git a/crates/sigs/src/locate/sounds.rs b/crates/sigs/src/locate/sounds.rs
+index 7cdc23bd970712fd41b3e0ea232901953d17ade5..686abc78f105e76657144799607c4eca12268ba7 100644
+--- a/crates/sigs/src/locate/sounds.rs
++++ b/crates/sigs/src/locate/sounds.rs
+@@ -12,6 +12,7 @@
+ //! A call's ring loops and is a command of its own. The function that starts it
+ //! puts the volume into that command too and hands it to the same sender.
+ 
++use iced_x86::Register;
+ use phoenix_hook::image::Image;
+ 
+ use crate::{
+@@ -288,6 +289,42 @@ pub fn ring_choice(ix: &Index<'_>) -> Found<usize> {
+    dice::site(ix, &ring)
+ }
+ 
++const PATH: &[u8] = b"\x07sounds/\xc0\x04.mp3";
++const PLAYED: [(i64, usize); 4] = [(0x28, 1), (0x30, 8), (0x38, 8), (0x40, 1)];
++const LOOPED: [(i64, usize); 2] = [(0x28, 4), (0x30, 8)];
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct Named {
++   pub once:   usize,
++   pub looped: usize,
++}
++
++pub fn named(ix: &Index<'_>) -> Found<Named> {
++   if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
++      return Err("the names of played sounds are only known on Windows".to_owned());
++   }
++   let paths = ix.literal(PATH);
++   let start = play(ix)?;
++   let once = ix
++      .literal(PATH)
++      .filter(|func| func.start == start)
++      .one("sound player with a path")?;
++   let looped = paths
++      .and(&ix.literal(b"call sounds"))
++      .one("player of repeating sounds")?;
++   let (rcx, rdx) = (Register::RCX, Register::RDX);
++   if !x86::takes(ix, &once, (rcx, rdx), &PLAYED) || !x86::reads_bytes(ix, &once) {
++      return Err(format!("{once:?} takes other arguments"));
++   }
++   if !x86::takes(ix, &looped, (Register::R8, Register::R9), &LOOPED) {
++      return Err(format!("{looped:?} takes other arguments"));
++   }
++   Ok(Named {
++      once:   once.start,
++      looped: looped.start,
++   })
++}
++
+ /// The floating-point register the volume arrives in: the fourth argument's
+ /// `xmm3` on Win64, the first float argument's `xmm0` or `s0` elsewhere.
+ const fn volume_register(isa: Isa) -> u8 {
+@@ -389,6 +426,80 @@ mod x86 {
+       Index,
+    };
+ 
++   pub(super) fn takes(
++      ix: &Index<'_>,
++      func: &Func<'_>,
++      (text, len): (Register, Register),
++      stacked: &[(i64, usize)],
++   ) -> bool {
++      let body = crate::locate::mosaic::insns(ix, func);
++      stack_reads(&body).as_deref() == Some(stacked) && keeps_text(&body, text, len)
++   }
++
++   pub(super) fn reads_bytes(ix: &Index<'_>, func: &Func<'_>) -> bool {
++      crate::locate::mosaic::insns(ix, func).iter().any(|insn| {
++         insn.mnemonic() == Mnemonic::Cmp
++            && insn.op0_kind() == OpKind::Memory
++            && insn.memory_base() == Register::R8
++            && insn.memory_index() == Register::None
++            && insn.memory_displacement64() == 0
++            && insn.memory_size().size() == 8
++            && insn.immediate(1) == u64::MAX
++      })
++   }
++
++   fn stack_reads(body: &[Instruction]) -> Option<Vec<(i64, usize)>> {
++      let mut down = 0_i64;
++      let mut at = 0;
++      while body.get(at)?.mnemonic() == Mnemonic::Push {
++         down += 8;
++         at += 1;
++      }
++      let (sub, lea) = (body.get(at)?, body.get(at + 1)?);
++      let moves = sub.mnemonic() == Mnemonic::Sub
++         && sub.op0_kind() == OpKind::Register
++         && sub.op0_register() == Register::RSP;
++      let framed = lea.mnemonic() == Mnemonic::Lea
++         && lea.op0_register() == Register::RBP
++         && lea.memory_base() == Register::RSP
++         && lea.memory_index() == Register::None;
++      if !moves || !framed {
++         return None;
++      }
++      down += i64::try_from(sub.immediate(1)).ok()?;
++      let up = lea.memory_displacement64().cast_signed();
++      let mut reads = body[at + 2..]
++         .iter()
++         .filter(|insn| insn.memory_base() == Register::RBP)
++         .map(|insn| {
++            let from = insn.memory_displacement64().cast_signed() + up - down;
++            (from, insn.memory_size().size())
++         })
++         .filter(|&(from, _)| from >= 0)
++         .collect::<Vec<_>>();
++      reads.sort_unstable();
++      reads.dedup();
++      Some(reads)
++   }
++
++   fn keeps_text(body: &[Instruction], text: Register, len: Register) -> bool {
++      let stores = |insn: &Instruction, register: Register| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.op0_kind() == OpKind::Memory
++            && insn.op1_kind() == OpKind::Register
++            && insn.op1_register() == register
++      };
++      body.windows(2).any(|pair| {
++         stores(&pair[0], text)
++            && stores(&pair[1], len)
++            && pair[0].memory_base() == pair[1].memory_base()
++            && pair[1]
++               .memory_displacement64()
++               .wrapping_sub(pair[0].memory_displacement64())
++               == 8
++      })
++   }
++
+    pub(super) fn sent_volume(ix: &Index<'_>, func: &Func<'_>, site: usize) -> Option<usize> {
+       let body = crate::locate::mosaic::insns(ix, func);
+       let at = body.iter().position(|insn| insn.ip() == site as u64)?;

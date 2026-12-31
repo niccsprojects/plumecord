@@ -1,0 +1,3262 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 00:00:00 +0100
+Subject: [PATCH 198/201] Open folders in a bar of their own
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/folder_column.rs   | 890 +++++++++++++++---
+ .../src/folder_column/slide.rs                | 461 +++++++++
+ crates/runtime-desktop/src/folder_icons.rs    |  41 +-
+ crates/runtime-desktop/src/folder_pictures.rs |  98 ++
+ crates/runtime-desktop/src/hidden_servers.rs  | 420 +++++++++
+ crates/runtime-desktop/src/server_list.rs     | 158 +++-
+ crates/runtime/src/folder_files.rs            |  43 +
+ crates/sigs/src/locate/folder_icon.rs         |   2 +-
+ crates/sigs/src/locate/folder_toggle.rs       |  78 +-
+ crates/sigs/src/locate/rail.rs                | 311 +++++-
+ 10 files changed, 2292 insertions(+), 210 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/folder_column/slide.rs
+ create mode 100644 crates/runtime-desktop/src/folder_pictures.rs
+ create mode 100644 crates/runtime-desktop/src/hidden_servers.rs
+ create mode 100644 crates/runtime/src/folder_files.rs
+
+diff --git a/crates/runtime-desktop/src/folder_column.rs b/crates/runtime-desktop/src/folder_column.rs
+index 269d7a8893b7acae817c2403d06b01be89a6db78..5575a77efec12f7ab088932028891eed5625caac 100644
+--- a/crates/runtime-desktop/src/folder_column.rs
++++ b/crates/runtime-desktop/src/folder_column.rs
+@@ -14,15 +14,14 @@
+ //! rail, so the published column gives the column back to them, all but the
+ //! calls that add the rail back for the sidebar's edge.
+ //!
+-//! A folder also opens and closes at once while the tweak is held: the
+-//! folder drawer's open transition reads as already settled, so neither the
+-//! rail's tile nor the column's servers slide. In the rail, where an open
+-//! folder's servers are hidden, its server area is sized as a closed one's,
+-//! since Discord keeps one gap of it even with no servers.
+ 
+ #[cfg(arm64_desktop)] use std::sync::atomic::AtomicUsize;
+ use std::{
+-   cell::Cell,
++   cell::{
++      Cell,
++      RefCell,
++   },
++   collections::HashMap,
+    ffi::c_void,
+    mem::MaybeUninit,
+    sync::{
+@@ -30,25 +29,33 @@ use std::{
+       atomic::{
+          AtomicBool,
+          AtomicU32,
+-         AtomicU64,
+          Ordering,
+       },
+    },
++   time::Instant,
+ };
+ 
+ use phoenix_hook::image::Image;
+ use phoenix_sigs::locate::{
+    channel::PublishedColumn,
+    rail::{
++      Drops,
+       FolderArea,
+       Folders,
+    },
++   vec_push::VecPush,
+ };
+ 
++mod slide;
++
++use slide::Look;
++
+ use crate::gpui::{
+    self,
+    RawAnyElement,
+    RawDiv,
++   RcFnVtbl,
++   VecPusher,
+    W_FULL,
+    gpui_px,
+    push_any,
+@@ -71,6 +78,8 @@ type ColumnFn = unsafe extern "C" fn(usize, usize, usize) -> f32;
+ /// [`ColumnFn`] behind an sret caller, return slot first.
+ #[cfg(arm64_desktop)]
+ type ColumnFn = unsafe extern "C" fn(*mut u8, usize, usize, usize) -> f32;
++#[cfg(not(arm64_desktop))]
++type RailFn = unsafe extern "C" fn() -> f32;
+ /// `fn(out, id, open: bool, cx, window, config) -> out`, the folder drawer's
+ /// open transition, forwarded as its six argument words.
+ type TransitionFn = unsafe extern "C" fn(*mut u8, usize, usize, usize, usize, usize) -> *mut u8;
+@@ -78,6 +87,34 @@ type TransitionFn = unsafe extern "C" fn(*mut u8, usize, usize, usize, usize, us
+ /// sizes an open folder's server area.
+ type AreaFn = unsafe extern "C" fn(*mut u8, usize, usize, *const f32, *const f32) -> *mut u8;
+ 
++pub enum List {
++   Div(*mut u8),
++   #[cfg(windows)]
++   Node(usize),
++}
++
++impl List {
++   const fn is_there(&self) -> bool {
++      match *self {
++         Self::Div(out) => !out.is_null(),
++         #[cfg(windows)]
++         Self::Node(node) => node != 0,
++      }
++   }
++
++   fn restyle(&mut self, look: impl FnOnce(&gpui::Style)) {
++      match self {
++         // SAFETY: the slot holds the render's finished `Div`.
++         Self::Div(out) => unsafe { gpui::restyle(*out, look) },
++         #[cfg(windows)]
++         Self::Node(node) => {
++            *node = crate::inside::styled(std::ptr::with_exposed_provenance_mut(*node), look)
++               .expose_provenance();
++         },
++      }
++   }
++}
++
+ /// The same operation with all three parameters borrowed in a closure.
+ #[repr(C)]
+ struct Captures {
+@@ -87,6 +124,25 @@ struct Captures {
+ }
+ 
+ type ClosureFn = unsafe extern "C" fn(*mut u8, usize, *const Captures) -> *mut u8;
++type NodeAreaFn = unsafe extern "C" fn(usize, *const Captures) -> usize;
++type DropsFn = unsafe extern "C" fn(*mut u8, *mut u8);
++
++const HANDLE_WORDS: usize = 4;
++type Handle = [usize; HANDLE_WORDS];
++
++#[derive(Clone, Copy)]
++struct Taken {
++   dragged: [usize; 2],
++   handle:  Handle,
++   call:    usize,
++}
++
++#[repr(C)]
++struct DropListener {
++   dragged: [usize; 2],
++   data:    *const Handle,
++   vtable:  *const RcFnVtbl,
++}
+ 
+ /// A tile's servers' capacity for a lone server, and for no tile at all.
+ const LONE: u64 = u64::MAX;
+@@ -102,17 +158,25 @@ const PAD_PX: f32 = 12.0;
+ /// `AlignItems::Center`.
+ const ALIGN_CENTER: u8 = 4;
+ const OVERFLOW_SCROLL: u8 = 3;
+-/// How long the column asks for frames after its folders change, so the
+-/// drawer's 150 ms open transitions run to the end.
+-const SETTLE_MS: u64 = 600;
++const TILE: f32 = 56.0 / 72.0;
++const COMES_PX: f32 = 8.0;
+ 
+ static FOLDERS: OnceLock<Folders> = OnceLock::new();
+ static CONTAINS: OnceLock<ContainsFn> = OnceLock::new();
++static OPEN_COUNT: OnceLock<isize> = OnceLock::new();
+ static BOXED: OnceLock<BoxFn> = OnceLock::new();
+ static COLUMN: OnceLock<ColumnFn> = OnceLock::new();
++#[cfg(not(arm64_desktop))]
++static READ: OnceLock<ColumnFn> = OnceLock::new();
++#[cfg(not(arm64_desktop))]
++static MENU_RAIL: OnceLock<RailFn> = OnceLock::new();
+ static TRANSITION: OnceLock<TransitionFn> = OnceLock::new();
+ static AREA: OnceLock<AreaFn> = OnceLock::new();
+ static CLOSURE: OnceLock<ClosureFn> = OnceLock::new();
++#[cfg(windows)]
++static NODE_AREA: OnceLock<NodeAreaFn> = OnceLock::new();
++static DROPS: OnceLock<(DropsFn, Drops)> = OnceLock::new();
++static DROP_VTBL: OnceLock<RcFnVtbl> = OnceLock::new();
+ /// Whether the published column and every call adding the rail back to it are
+ /// hooked, so the sidebar may publish its width past the column.
+ static SPANS: AtomicBool = AtomicBool::new(false);
+@@ -130,14 +194,12 @@ static PANEL_RETURN: AtomicUsize = AtomicUsize::new(0);
+ static PANEL_BOXED: AtomicBool = AtomicBool::new(false);
+ /// Whether a plugin holds the tweak.
+ static HELD: AtomicBool = AtomicBool::new(false);
++static KEEP_ICONS: AtomicBool = AtomicBool::new(false);
+ /// The column's width in pixels as `f32` bits, 0 while no column is drawn.
+ /// The workspace boxes the rail before the rail draws, so it reads what the
+ /// last render drew.
+ static SHOWN: AtomicU32 = AtomicU32::new(0);
+-/// The open folders the column drew last, and when that changed in
+-/// [`gpui::now_ms`].
+-static DRAWN: AtomicU64 = AtomicU64::new(0);
+-static DRAWN_AT: AtomicU64 = AtomicU64::new(0);
++static ZOOM: AtomicU32 = AtomicU32::new(0);
+ 
+ thread_local! {
+    /// Inside a column entry, which keeps its servers.
+@@ -145,6 +207,12 @@ thread_local! {
+    /// While a [`Hidden`] lives, the rail draws an open folder without its
+    /// servers.
+    static HIDING: Cell<bool> = const { Cell::new(false) };
++   static TURNS: Cell<Option<f32>> = const { Cell::new(None) };
++   static LOOK: Cell<Look> = const { Cell::new(Look::REST) };
++   static HIGH: Cell<f32> = const { Cell::new(0.0) };
++   static BEGAN: Cell<Option<Instant>> = const { Cell::new(None) };
++   static TAKEN: Cell<Option<Taken>> = const { Cell::new(None) };
++   static HELD_HANDLES: RefCell<Vec<&'static Handle>> = const { RefCell::new(Vec::new()) };
+ }
+ 
+ /// Finds the folders and hooks the workspace's rail box from
+@@ -162,11 +230,19 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+          return;
+       },
+    };
++   #[cfg(windows)]
++   if !crate::server_list::draws_div()
++      && let Err(err) = crate::drawn::find_part(image, ix)
++   {
++      log::warn!("folder column: {err}, folders stay in the rail");
++      return;
++   }
+    if !hook_boxes(image, boxes) {
+       return;
+    }
+    hook_transition(image, ix);
+    hook_area(image, ix);
++   hook_drops(image, ix);
+    match crate::located::PUBLISHED_COLUMN.get(ix) {
+       Ok(column) => SPANS.store(hook_column(image, &column), Ordering::Release),
+       Err(err) => {
+@@ -175,10 +251,21 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+          );
+       },
+    }
++   #[cfg(not(arm64_desktop))]
++   match crate::located::SERVER_MENU.get(ix) {
++      Ok(menu) => hook_menu(image, menu),
++      Err(err) => log::warn!("folder column: {err}, the server name's menu stays at the rail"),
++   }
+    // SAFETY: the locator found `contains` as the call the folder drawer asks
+    // with the open set and a folder id, returning a `bool`.
+    let _ = CONTAINS.set(unsafe { std::mem::transmute::<usize, ContainsFn>(folders.contains) });
+    let _ = FOLDERS.set(folders);
++   match crate::located::OPEN_FOLDERS.get(ix) {
++      Ok(at) => {
++         let _ = OPEN_COUNT.set(at);
++      },
++      Err(err) => log::warn!("folder column: {err}, open folders lose their small icons"),
++   }
+    log::info!("folder column: ready");
+ }
+ 
+@@ -278,19 +365,163 @@ fn hook_area(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+             let _ = CLOSURE.set(original);
+          }
+       },
++      #[cfg(windows)]
++      FolderArea::Node(site) => {
++         // SAFETY: during startup, the closure takes a node and the three
++         // references the locator checked, and returns the node.
++         if let Some(original) = unsafe {
++            hook_drawer::<NodeAreaFn>(image, site, node_area as *const () as usize, "folder area")
++         } {
++            let _ = NODE_AREA.set(original);
++         }
++      },
++      #[cfg(not(windows))]
++      FolderArea::Node(_) => {},
++   }
++}
++
++fn hook_drops(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = match crate::located::RAIL_DROPS.get(ix) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("folder column: {err}, the bar takes no drops");
++         return;
++      },
++   };
++   // SAFETY: runs from `prepare` before Discord's threads. The locator found
++   // the setter taking the `Interactivity` and the listener's captures, which
++   // the detour hands on.
++   if let Some(original) = unsafe {
++      crate::hook::<DropsFn>(
++         image,
++         found.setter,
++         set_drop as *const () as usize,
++         "folder drops",
++      )
++   } {
++      let _ = DROPS.set((original, found));
++   }
++}
++
++unsafe extern "C" fn set_drop(interactivity: *mut u8, captures: *mut u8) {
++   let (original, found) = DROPS.wait();
++   // SAFETY: forwards the call's own arguments.
++   unsafe { original(interactivity, captures) };
++   // SAFETY: the setter just pushed onto this live `Interactivity`'s `Vec`.
++   TAKEN.set(unsafe { last_drop(interactivity.add(found.listeners)) });
++}
++
++/// # Safety
++///
++/// `vec` is a live `Vec` of drop listeners.
++unsafe fn last_drop(vec: *const u8) -> Option<Taken> {
++   // SAFETY: as the caller promises.
++   let held = unsafe { vec.cast::<crate::discord::RawVec>().read_unaligned() };
++   if !gpui::holds_listeners(vec) || held.len == 0 {
++      return None;
++   }
++   // SAFETY: the `Vec` holds `len` listeners, each the dragged type, the
++   // captures and their vtable, which opens with its drop, size and align.
++   unsafe {
++      let last = held
++         .ptr
++         .cast::<c_void>()
++         .cast::<DropListener>()
++         .add(held.len - 1)
++         .read_unaligned();
++      let vtable = last.vtable;
++      ((*vtable).size == size_of::<Handle>() && (*vtable).align == align_of::<Handle>()).then(
++         || {
++            Taken {
++               dragged: last.dragged,
++               handle:  last.data.read(),
++               call:    (*vtable).call.expose_provenance(),
++            }
++         },
++      )
++   }
++}
++
++fn take_drops(column: &mut RawDiv, cx: *mut c_void) -> Option<()> {
++   let (_, found) = DROPS.get()?;
++   let taken = TAKEN.get()?;
++   if cx.is_null() {
++      return None;
++   }
++   // SAFETY: `cx` is the render's live `Context<Rail>`, the `&mut App` and
++   // then the weak handle of `Rail`.
++   let own = unsafe {
++      cx.cast::<u8>()
++         .add(size_of::<usize>())
++         .cast::<Handle>()
++         .read_unaligned()
++   };
++   if own != taken.handle {
++      static WARNED: AtomicBool = AtomicBool::new(false);
++      if !WARNED.swap(true, Ordering::Relaxed) {
++         log::warn!("folder column: the list's drops hold something else, the bar takes none");
++      }
++      return None;
+    }
++   let handle = HELD_HANDLES.with_borrow_mut(|held| {
++      held
++         .iter()
++         .copied()
++         .find(|held| **held == own)
++         .unwrap_or_else(|| {
++            let handle: &'static Handle = Box::leak(Box::new(own));
++            held.push(handle);
++            handle
++         })
++   });
++   let vtable = DROP_VTBL
++      .get_or_init(|| RcFnVtbl::zst(std::ptr::with_exposed_provenance::<c_void>(taken.call)));
++   if vtable.call.addr() != taken.call {
++      return None;
++   }
++   let interactivity = crate::modal::interactivity(column)?;
++   // SAFETY: `interactivity` is the column's live `Interactivity`, and the
++   // locator read `listeners` as the place of its drop listeners.
++   let listeners = unsafe { interactivity.add(found.listeners) };
++   if !gpui::holds_listeners(listeners) {
++      return None;
++   }
++   let mut listener = DropListener {
++      dragged: taken.dragged,
++      data:    handle,
++      vtable:  std::ptr::from_ref(vtable),
++   };
++   // SAFETY: the `Vec` was just checked, and `grow` is its own `grow_one` for
++   // listeners of this size. The listener's captures are the weak handle of
++   // `Rail`, whose counts live as long as the app, so a leaked copy stays
++   // valid, and the vtable neither drops nor frees it.
++   unsafe {
++      VecPusher::new(VecPush::Inline {
++         grow: found.grow,
++         size: size_of::<DropListener>(),
++      })
++      .push(
++         listeners.cast::<c_void>(),
++         std::ptr::from_mut(&mut listener).cast::<u8>(),
++      );
++   }
++   Some(())
+ }
+ 
+ unsafe extern "C" fn closure(out: *mut u8, div: usize, args: *const Captures) -> *mut u8 {
+    let row = crate::rail_row::drawing();
++   // SAFETY: the closure's own live captures.
++   let full = unsafe { (*args).height };
++   let grows = column_share(full);
++   let share = grows.unwrap_or(0.0);
+    // The settled path only checks the flag. The hidden column path also
+    // reads the height and progress, both zero.
+    let override_args = Captures {
+       sliding:  if row { &0 } else { &1 },
+-      height:   &0.0,
+-      progress: &0.0,
++      height:   if grows.is_some() { full } else { &0.0 },
++      progress: &raw const share,
+    };
+-   let args = if row || collapse_area() {
++   let args = if row || collapse_area() || grows.is_some() {
+       &raw const override_args
+    } else {
+       args
+@@ -302,13 +533,62 @@ unsafe extern "C" fn closure(out: *mut u8, div: usize, args: *const Captures) ->
+       // SAFETY: the closure just returned the live server area to its drawer.
+       unsafe { crate::rail_row::turn_area(returned) };
+    }
++   fade_area(returned);
+    returned
+ }
+ 
++#[cfg(windows)]
++unsafe extern "C" fn node_area(node: usize, args: *const Captures) -> usize {
++   // SAFETY: the closure's own live captures.
++   let full = unsafe { (*args).height };
++   let grows = column_share(full);
++   let share = grows.unwrap_or(0.0);
++   let own = Captures {
++      sliding: &1,
++      height: if grows.is_some() { full } else { &0.0 },
++      progress: &raw const share,
++   };
++   let args = if collapse_area() || grows.is_some() {
++      &raw const own
++   } else {
++      args
++   };
++   // SAFETY: forwards the original arguments or three live references read
++   // during this call.
++   let sized = unsafe { NODE_AREA.wait()(node, args) };
++   let shown = LOOK.get().servers;
++   if sized == 0 || !IN_COLUMN.get() || shown >= 1.0 {
++      return sized;
++   }
++   crate::inside::styled(std::ptr::with_exposed_provenance_mut(sized), |s| {
++      s.float(s.at.opacity, shown);
++   })
++   .expose_provenance()
++}
++
+ fn collapse_area() -> bool {
+    HIDING.get() && !IN_COLUMN.get()
+ }
+ 
++fn column_share(full: *const f32) -> Option<f32> {
++   if !IN_COLUMN.get() || full.is_null() {
++      return None;
++   }
++   // SAFETY: the drawer's own height, live for this call.
++   let full = unsafe { full.read_unaligned() };
++   let high = LOOK.get().high(full);
++   HIGH.set(high);
++   (full > 0.0 && (high - full).abs() > 0.01).then(|| (high / full).max(0.0))
++}
++
++fn fade_area(area: *mut u8) {
++   let shown = LOOK.get().servers;
++   if IN_COLUMN.get() && shown < 1.0 && !area.is_null() {
++      // SAFETY: the original just returned the live server area to its drawer.
++      unsafe { gpui::restyle(area, |s| s.float(s.at.opacity, shown)) };
++   }
++}
++
+ /// Sizes the server area of a rail folder whose servers are hidden as a
+ /// sliding one's at no progress, so it takes no height.
+ unsafe extern "C" fn area(
+@@ -330,10 +610,18 @@ unsafe extern "C" fn area(
+          returned
+       };
+    }
+-   let (sliding, progress) = area_progress(sliding, progress);
+-   // SAFETY: forwards the call's own arguments, or a live `0.0` the wrapper
++   let grows = column_share(height);
++   let share = grows.unwrap_or(0.0);
++   let (sliding, progress) = if grows.is_some() {
++      (1, &raw const share)
++   } else {
++      area_progress(sliding, progress)
++   };
++   // SAFETY: forwards the call's own arguments, or a live share the wrapper
+    // only reads.
+-   unsafe { original(out, div, sliding, height, progress) }
++   let returned = unsafe { original(out, div, sliding, height, progress) };
++   fade_area(returned);
++   returned
+ }
+ 
+ fn area_progress(sliding: usize, progress: *const f32) -> (usize, *const f32) {
+@@ -345,9 +633,6 @@ fn area_progress(sliding: usize, progress: *const f32) -> (usize, *const f32) {
+    }
+ }
+ 
+-/// The folder's open transition, settled at its end while the tweak is held:
+-/// both progress values at 1 for an open folder or 0 for a closed one, and
+-/// the state the drawer checks as `open`.
+ unsafe extern "C" fn transition(
+    out: *mut u8,
+    id: usize,
+@@ -357,18 +642,33 @@ unsafe extern "C" fn transition(
+    config: usize,
+ ) -> *mut u8 {
+    let original = *TRANSITION.wait();
+-   // SAFETY: forwards the call's own arguments.
+-   let returned = unsafe { original(out, id, open, cx, window, config) };
+-   if (HELD.load(Ordering::Acquire) || crate::rail_row::active()) && !returned.is_null() {
++   let turns = TURNS.get().filter(|_| !IN_COLUMN.get());
++   let stays = if collapse_area() && turns.is_none() {
++      1
++   } else {
++      open
++   };
++   // SAFETY: forwards the call's own arguments, `open` as a live `bool`.
++   let returned = unsafe { original(out, id, stays, cx, window, config) };
++   let held = HELD.load(Ordering::Acquire) || IN_COLUMN.get() || crate::rail_row::active();
++   if held && !returned.is_null() {
+       // `open` is a `bool` in the low byte, the rest of its register stale.
+-      let open = (open & 0xFF) != 0;
+-      let at = if open { 1.0_f32 } else { 0.0 };
++      let open = (open & 0xFF) != 0 || IN_COLUMN.get();
++      let at = |open| if open { 1.0_f32 } else { 0.0 };
+       // SAFETY: the locator found the transition writing these fields of
+       // `out`, which it returns.
+       unsafe {
+-         returned.cast::<f32>().write_unaligned(at);
+-         returned.add(4).cast::<f32>().write_unaligned(at);
+-         returned.add(8).write(u8::from(open));
++         returned
++            .cast::<f32>()
++            .write_unaligned(at(open || collapse_area()));
++         returned
++            .add(4)
++            .cast::<f32>()
++            .write_unaligned(turns.unwrap_or_else(|| at(open)));
++         returned.add(8).write(u8::from(open || turns.is_some()));
++         if IN_COLUMN.get() {
++            returned.add(9).write(1);
++         }
+       }
+    }
+    returned
+@@ -378,6 +678,10 @@ unsafe extern "C" fn transition(
+ /// returning whether all of them were.
+ #[cfg(not(arm64_desktop))]
+ fn hook_column(image: &Image<'static>, found: &PublishedColumn) -> bool {
++   if cfg!(windows) && found.reads.is_empty() {
++      log::warn!("folder column: nothing reads the published width to take the bar off");
++      return false;
++   }
+    // SAFETY: runs from `prepare` before Discord's threads; the detour takes
+    // the column's argument registers and calls it through `COLUMN`.
+    let Some(original) = (unsafe {
+@@ -391,7 +695,7 @@ fn hook_column(image: &Image<'static>, found: &PublishedColumn) -> bool {
+       return false;
+    };
+    let _ = COLUMN.set(original);
+-   found.edges.iter().all(|&site| {
++   let edges = found.edges.iter().all(|&site| {
+       // SAFETY: as above, for one call to the column, whose detour skips the
+       // entry detour through the original in `COLUMN`.
+       unsafe {
+@@ -403,7 +707,25 @@ fn hook_column(image: &Image<'static>, found: &PublishedColumn) -> bool {
+          )
+       }
+       .is_some()
+-   })
++   });
++   edges
++      && found.reads.iter().all(|&site| {
++         // SAFETY: runs from `prepare` before Discord's threads. The locator
++         // found each site calling the width reader `column` calls, which
++         // takes the same registers and returns an `f32`.
++         let read = unsafe {
++            crate::hook_call::<ColumnFn>(
++               image,
++               site,
++               read_detour as *const () as usize,
++               "folder column",
++            )
++         };
++         read.is_some_and(|read| {
++            let _ = READ.set(read);
++            true
++         })
++      })
+ }
+ 
+ #[cfg(arm64_desktop)]
+@@ -428,23 +750,73 @@ fn hook_column(image: &Image<'static>, found: &PublishedColumn) -> bool {
+    }
+ }
+ 
++#[cfg(not(arm64_desktop))]
++fn hook_menu(image: &Image<'static>, found: phoenix_sigs::locate::channel::ServerMenu) {
++   // SAFETY: runs from `prepare` before Discord's threads. The locator found
++   // the call reading the rail's width, which takes nothing and returns it as
++   // an `f32`, as the detour does.
++   let rail = unsafe {
++      crate::hook_call::<RailFn>(
++         image,
++         found.rail,
++         menu_rail as *const () as usize,
++         "server name menu",
++      )
++   };
++   if let Some(rail) = rail {
++      let _ = MENU_RAIL.set(rail);
++   }
++}
++
++#[cfg(not(arm64_desktop))]
++unsafe extern "C" fn menu_rail() -> f32 {
++   // SAFETY: forwards the call, which takes nothing.
++   unsafe { MENU_RAIL.wait()() + unscaled_width() }
++}
++
+ /// The width the sidebar can include when the channel list can subtract it.
+ pub fn published_width() -> f32 {
+    if SPANS.load(Ordering::Acquire) {
+-      width()
++      unscaled_width()
+    } else {
+       0.0
+    }
+ }
+ 
++fn unscaled_width() -> f32 {
++   let zoom = f32::from_bits(ZOOM.load(Ordering::Acquire));
++   if zoom > 0.0 { width() / zoom } else { width() }
++}
++
+ /// Whether the column can be drawn on this build.
+ pub fn ready() -> bool {
+-   FOLDERS.get().is_some() && BOXED.get().is_some() && crate::server_list::ready()
++   FOLDERS.get().is_some()
++      && BOXED.get().is_some()
++      && crate::server_list::ready()
++      && (crate::server_list::draws_div() || joins_nodes())
++}
++
++#[cfg(windows)]
++fn joins_nodes() -> bool {
++   crate::drawn::takes_elements()
++      && crate::headers::makes_nodes()
++      && crate::inside::styles_nodes()
++      && crate::elements::finds_body()
++}
++
++#[cfg(not(windows))]
++const fn joins_nodes() -> bool {
++   false
++}
++
++pub fn keeps_icons() -> bool {
++   ready() && OPEN_COUNT.get().is_some() && TRANSITION.get().is_some()
+ }
+ 
+ /// The row also turns open folders and moves the panel and channel list.
+ pub fn ready_for_row() -> bool {
+    ready()
++      && crate::server_list::draws_div()
+       && (AREA.get().is_some() || CLOSURE.get().is_some())
+       && PANEL_BOXED.load(Ordering::Acquire)
+       && SPANS.load(Ordering::Acquire)
+@@ -488,16 +860,15 @@ pub fn is_open(rail: *mut u8, index: usize) -> bool {
+ }
+ 
+ /// Turns the column on or off as the holds say.
+-pub fn enable(on: bool) {
+-   if HELD.swap(on, Ordering::AcqRel) != on {
++pub fn enable(on: bool, keep_icons: bool) {
++   let kept = KEEP_ICONS.swap(keep_icons, Ordering::AcqRel) != keep_icons;
++   if HELD.swap(on, Ordering::AcqRel) != on || (on && kept) {
+       // The list measured each open folder with or without its servers.
+       crate::server_list::remeasure();
+       crate::accessories::invalidate_discord_windows();
+    }
+ }
+ 
+-/// An open folder's servers count, zeroed while the rail draws its tile and
+-/// put back on drop.
+ pub struct Hidden {
+    len:      *mut u8,
+    count:    [u8; 8],
+@@ -507,6 +878,10 @@ pub struct Hidden {
+ impl Drop for Hidden {
+    fn drop(&mut self) {
+       HIDING.set(self.previous);
++      TURNS.set(None);
++      if self.len.is_null() {
++         return;
++      }
+       // SAFETY: `hide` read the count from this live `Rail` field on this
+       // thread, and nothing else runs on `Rail` between.
+       unsafe { self.len.cast::<[u8; 8]>().write(self.count) };
+@@ -514,18 +889,33 @@ impl Drop for Hidden {
+ }
+ 
+ /// Hides entry `index`'s servers from the rail's drawer when it is an open
+-/// folder and the tweak is held.
+ pub fn hide(rail: *mut u8, index: usize) -> Option<Hidden> {
+    if !held() || IN_COLUMN.get() || rail.is_null() {
+       return None;
+    }
+    let folders = FOLDERS.get()?;
++   let keeps = KEEP_ICONS.load(Ordering::Acquire) && OPEN_COUNT.get().is_some();
++   if !keeps
++      && has_area()
++      && let Some(turns) = folder_id(rail, index).and_then(slide::tile)
++   {
++      TURNS.set(Some(turns));
++      return Some(Hidden {
++         len:      std::ptr::null_mut(),
++         count:    [0; 8],
++         previous: HIDING.replace(true),
++      });
++   }
+    // SAFETY: Discord hands the drawer its live `Rail`, which `open_tile`
+    // reads only within the bounds it checks.
+    let tile = unsafe { open_tile(rail, folders, index) }?;
+-   // SAFETY: `open_tile` checked the tile lies inside the tiles' buffer.
++   // SAFETY: `open_tile` checked the tile lies inside the tiles' buffer, and
++   // the locator read the open folders' count inside `Rail`.
+    unsafe {
+-      let len = tile.offset(folders.servers + VEC_LEN);
++      let len = match OPEN_COUNT.get() {
++         Some(&at) if KEEP_ICONS.load(Ordering::Acquire) => rail.offset(folders.open + at),
++         _ => tile.offset(folders.servers + VEC_LEN),
++      };
+       let count = len.cast::<[u8; 8]>().read();
+       len.cast::<[u8; 8]>().write([0; 8]);
+       Some(Hidden {
+@@ -567,12 +957,19 @@ pub const unsafe fn is_folder(tile: *const u8, folders: &Folders) -> bool {
+    capacity != LONE && capacity != NO_TILE
+ }
+ 
+-/// The tile entry `index` draws, when it is a folder the user opened.
++/// # Safety
++///
++/// `tile` is a live tile of `Rail`.
++pub const unsafe fn is_lone(tile: *const u8, folders: &Folders) -> bool {
++   // SAFETY: as the caller promises, and the servers lie inside the tile.
++   unsafe { tile.offset(folders.servers).cast::<u64>().read_unaligned() == LONE }
++}
++
+ ///
+ /// # Safety
+ ///
+ /// `rail` is a live `Rail` on Discord's UI thread.
+-unsafe fn open_tile(rail: *mut u8, folders: &Folders, index: usize) -> Option<*mut u8> {
++pub unsafe fn tile_at(rail: *mut u8, folders: &Folders, index: usize) -> Option<*mut u8> {
+    // SAFETY: as the caller promises; every read below is bounded by the
+    // vectors' own counts.
+    unsafe {
+@@ -592,7 +989,17 @@ unsafe fn open_tile(rail: *mut u8, folders: &Folders, index: usize) -> Option<*m
+       if at >= count {
+          return None;
+       }
+-      let tile = tiles.add(at * folders.tile_size).cast_mut();
++      Some(tiles.add(at * folders.tile_size).cast_mut())
++   }
++}
++
++/// # Safety
++///
++/// `rail` is a live `Rail` on Discord's UI thread.
++unsafe fn open_tile(rail: *mut u8, folders: &Folders, index: usize) -> Option<*mut u8> {
++   // SAFETY: as the caller promises, for a folder's own tile.
++   unsafe {
++      let tile = tile_at(rail, folders, index)?;
+       if !is_folder(tile, folders) {
+          return None;
+       }
+@@ -605,6 +1012,38 @@ unsafe fn open_tile(rail: *mut u8, folders: &Folders, index: usize) -> Option<*m
+    }
+ }
+ 
++fn has_area() -> bool {
++   #[cfg(windows)]
++   let node = NODE_AREA.get().is_some();
++   #[cfg(not(windows))]
++   let node = false;
++   TRANSITION.get().is_some() && (AREA.get().is_some() || CLOSURE.get().is_some() || node)
++}
++
++fn folder_id(rail: *mut u8, index: usize) -> Option<u64> {
++   let folders = FOLDERS.get()?;
++   // SAFETY: the render hands its live `Rail`, read within its bounds.
++   unsafe {
++      let tile = tile_at(rail, folders, index)?;
++      is_folder(tile, folders).then(|| {
++         tile
++            .offset(folders.folder_id)
++            .cast::<u64>()
++            .read_unaligned()
++      })
++   }
++}
++
++fn folder_entries(rail: *mut u8) -> HashMap<u64, usize> {
++   let count = FOLDERS.get().and_then(|folders| {
++      // SAFETY: the render hands its live `Rail`.
++      unsafe { vec_of(rail, folders.entries) }.map(|(_, count)| count)
++   });
++   (0..count.unwrap_or_default())
++      .filter_map(|index| Some((folder_id(rail, index)?, index)))
++      .collect()
++}
++
+ /// The entries that are open folders, in the list's order.
+ fn open_entries(rail: *mut u8) -> Vec<usize> {
+    let Some(folders) = FOLDERS.get() else {
+@@ -617,30 +1056,125 @@ fn open_entries(rail: *mut u8) -> Vec<usize> {
+    // SAFETY: as above, with `index` under the entries' count.
+    (0..count)
+       .filter(|&index| unsafe { open_tile(rail, folders, index) }.is_some())
++      .filter(|&index| !crate::hidden_servers::is_out(rail, index))
+       .collect()
+ }
+ 
+-/// Sets the rail's `Div` at `out` in a row beside a column of the open
+-/// folders, which `draw` draws as the list would, inside the rail's render
+-/// with its `window` and `cx`.
+ pub fn wrap(
+-   out: *mut u8,
++   list: &mut List,
+    rail: *mut u8,
+    window: *mut c_void,
+    cx: *mut c_void,
+    draw: impl Fn(*mut RawAnyElement, usize) -> bool,
+ ) {
+-   let open = if held() && !out.is_null() && !rail.is_null() {
+-      open_entries(rail)
++   if !held() || !list.is_there() || rail.is_null() {
++      give_way();
++      return;
++   }
++   let app = if cx.is_null() {
++      std::ptr::null_mut()
++   } else {
++      // SAFETY: `cx` is the render's live `Context<Rail>`, which holds the
++      // `&mut App` first, as the workspace's does.
++      unsafe { cx.cast::<*mut c_void>().read() }
++   };
++   let open = open_entries(rail)
++      .into_iter()
++      .filter_map(|index| folder_id(rail, index))
++      .collect::<Vec<_>>();
++   let known = slide::known();
++   if known && open.is_empty() && !slide::shows() {
++      return;
++   }
++   let folders = folder_entries(rail);
++   if !known && folders.is_empty() {
++      show(0.0);
++      return;
++   }
++   let Some(px) = rail_px(list) else {
++      give_way();
++      return;
++   };
++   if let Some(rail) = crate::sidebar::rail().filter(|&rail| rail > 0.0) {
++      ZOOM.store((px / rail).to_bits(), Ordering::Release);
++   }
++   let extra = px * (1.0 - crate::rail_row::SIDE);
++   let room = width();
++   let moves = known && moves(app);
++   let frame = if moves {
++      slide::begin(&open, Instant::now())
++   } else {
++      slide::settled(&open, extra)
++   };
++   let mut items = frame
++      .items
++      .iter()
++      .filter_map(|item| Some((*folders.get(&item.id)?, item)))
++      .collect::<Vec<_>>();
++   items.sort_unstable_by_key(|(index, _)| *index);
++   let mut highs = Vec::new();
++   let place = Place {
++      px,
++      extra,
++      wide: frame.wide,
++      room: if moves {
++         room.max(frame.wide)
++      } else {
++         frame.wide
++      },
++   };
++   let built = if place.room > 0.0 {
++      build(list, cx, place, |column| {
++         for &(index, item) in &items {
++            if let Some(high) = push_folder(column, index, item.look, px, &draw) {
++               highs.push((item.id, high));
++            }
++         }
++      })
+    } else {
+-      Vec::new()
++      Some(())
+    };
+-   show(build(out, rail, &open, &draw).unwrap_or(0.0));
+-   settle(&open, window, cx);
++   if built.is_none() {
++      give_way();
++      return;
++   }
++   if !moves {
++      show(frame.wide);
++      return;
++   }
++   let next = slide::finish(extra, &highs, Instant::now());
++   SHOWN.store(next.room.to_bits(), Ordering::Release);
++   if next.moves {
++      // SAFETY: the rail's own render, with its live window and app.
++      unsafe { crate::modal::request_animation_frame(window, app) };
++   }
++   if next.starts {
++      crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::Overlays]);
++   }
++}
++
++pub fn goes() -> bool {
++   slide::goes()
++}
++
++#[cfg(windows)]
++fn moves(app: *mut c_void) -> bool {
++   !app.is_null()
++      && crate::modal::gives_frames()
++      && !crate::message_fade::still(app.cast())
++      && crate::music::moves()
++}
++
++#[cfg(not(windows))]
++const fn moves(_app: *mut c_void) -> bool {
++   false
+ }
+ 
+ /// Takes the column's width back when the row stands in for the rail.
+ pub fn give_way() {
++   if slide::known() {
++      slide::forget();
++   }
+    show(0.0);
+ }
+ 
+@@ -654,116 +1188,191 @@ fn show(width: f32) {
+    }
+ }
+ 
+-/// Keeps frames coming for [`SETTLE_MS`] after the column's folders change.
+-/// Their servers open with the drawer's transitions, which stayed at their
+-/// first frame in the column until an input redrew the window. A forced
+-/// redraw rebuilds every view, so the column's render asks for one while it
+-/// settles (at most every 100 ms), and for an animation frame too.
+-fn settle(open: &[usize], window: *mut c_void, cx: *mut c_void) {
+-   let now = gpui::now_ms();
+-   let drawn = open.iter().fold(open.len() as u64, |hash, &index| {
+-      hash.rotate_left(13) ^ (index as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+-   });
+-   if DRAWN.swap(drawn, Ordering::AcqRel) != drawn {
+-      DRAWN_AT.store(now, Ordering::Release);
++#[cfg(windows)]
++pub fn drew() {
++   if let Some(began) = BEGAN.take() {
++      slide::cost(began.elapsed());
+    }
+-   if open.is_empty() || now.saturating_sub(DRAWN_AT.load(Ordering::Acquire)) > SETTLE_MS {
+-      return;
++}
++
++fn rail_px(list: &mut List) -> Option<f32> {
++   let mut width = None;
++   list.restyle(|s| width = s.read::<u64>(s.at.size[0]));
++   let px = width
++      .and_then(crate::rail_row::pixels)
++      .filter(|&px| px > 0.0);
++   if px.is_none() {
++      static WARNED: AtomicBool = AtomicBool::new(false);
++      if !WARNED.swap(true, Ordering::Relaxed) {
++         log::warn!("folder column: the rail's width is no pixel length, no column");
++      }
+    }
+-   let app = if cx.is_null() {
+-      std::ptr::null_mut()
+-   } else {
+-      // SAFETY: `cx` is the render's live `Context<Rail>`, which holds the
+-      // `&mut App` first, as the workspace's does.
+-      unsafe { cx.cast::<*mut c_void>().read() }
+-   };
+-   // SAFETY: the rail's own render, with its live window and app.
+-   unsafe { crate::modal::request_animation_frame(window, app) };
+-   crate::accessories::invalidate_discord_windows();
++   px
+ }
+ 
+-/// Builds the row in place of the rail's `Div` and returns the column's
+-/// width, or `None` with the rail left alone.
+-fn build(
+-   out: *mut u8,
+-   rail: *mut u8,
+-   open: &[usize],
++fn push_folder(
++   column: &mut RawDiv,
++   index: usize,
++   look: Look,
++   px: f32,
+    draw: &impl Fn(*mut RawAnyElement, usize) -> bool,
+ ) -> Option<f32> {
+-   if open.is_empty() || out.is_null() || rail.is_null() {
++   let mut element = MaybeUninit::<RawAnyElement>::uninit();
++   HIGH.set(0.0);
++   IN_COLUMN.set(true);
++   LOOK.set(look);
++   let drawn = draw(element.as_mut_ptr(), index);
++   LOOK.set(Look::REST);
++   IN_COLUMN.set(false);
++   if !drawn {
+       return None;
+    }
++   // SAFETY: the drawer wrote the whole element.
++   let mut element = unsafe { element.assume_init() };
++   let shown = if has_area() {
++      look.whole
++   } else {
++      look.whole * look.servers
++   };
++   if shown >= 1.0 {
++      let _ = push_any(column, &mut element);
++      return Some(HIGH.get());
++   }
++   let mut holder = gpui::raw_div()?;
++   style_div(&mut holder, |s| {
++      s.float(s.at.opacity, shown);
++      s.length(
++         s.at.margin[2],
++         gpui_px(-(1.0 - look.whole) * TILE.mul_add(px, GAP_PX)),
++      );
++   });
++   let _ = push_any(&mut holder, &mut element);
++   if let Some(mut holder) = gpui::div_any(holder) {
++      let _ = push_any(column, &mut holder);
++   }
++   Some(HIGH.get())
++}
++
++#[derive(Clone, Copy)]
++struct Place {
++   px:    f32,
++   extra: f32,
++   wide:  f32,
++   room:  f32,
++}
++
++fn build(
++   rail: &mut List,
++   cx: *mut c_void,
++   place: Place,
++   fill: impl FnOnce(&mut RawDiv),
++) -> Option<()> {
++   let Place {
++      px,
++      extra,
++      wide,
++      room,
++   } = place;
+    let size = gpui::layout()?.div.size;
+    if size > size_of::<RawDiv>() {
+       return None;
+    }
+-   let mut list = RawDiv::zeroed();
+-   // SAFETY: `out` holds the render's finished `Div`, `size` bytes.
+-   unsafe { std::ptr::copy_nonoverlapping(out, list.as_mut_ptr(), size) };
+-   let mut width = None;
+-   let mut height = None;
+-   let mut background = None;
+-   style_div(&mut list, |s| {
+-      width = s.read::<u64>(s.at.size[0]);
+-      height = s.read::<u64>(s.at.size[1]);
+-      background = s.read::<[u8; 0x48]>(s.at.background);
+-      s.float(s.at.flex_shrink, 0.0);
+-   });
+-   let Some(px) = width
+-      .and_then(crate::rail_row::pixels)
+-      .filter(|&px| px > 0.0)
+-   else {
+-      static WARNED: AtomicBool = AtomicBool::new(false);
+-      if !WARNED.swap(true, Ordering::Relaxed) {
+-         log::warn!("folder column: the rail's width is no pixel length, no column");
+-      }
+-      return None;
++   let part = (wide / extra).clamp(0.0, 1.0);
++   let whole = part >= 1.0;
++   let clip = if whole {
++      None
++   } else {
++      Some(gpui::raw_div()?)
+    };
+-   // The rail and the folder each pad both sides. Share the middle padding.
+-   let shared = px * crate::rail_row::SIDE;
+-   let extra = px - shared;
+    let mut column = v_stack(GAP_PX)?;
++   let mut bare = None;
++   style_div(&mut column, |s| bare = s.read::<[u8; 0x48]>(s.at.background));
++   let shared = px - extra;
+    style_div(&mut column, |s| {
+-      s.length(s.at.margin[3], gpui_px(-shared));
++      if whole {
++         s.length(s.at.margin[3], gpui_px(-shared));
++      } else {
++         s.float(s.at.opacity, part);
++         s.length(s.at.margin[3], gpui_px((part - 1.0) * COMES_PX));
++      }
+       s.length(s.at.size[0], gpui_px(px));
+       s.length(s.at.size[1], W_FULL);
+       s.float(s.at.flex_shrink, 0.0);
+       s.set(s.at.align_items, ALIGN_CENTER);
+       s.lengths(&[s.at.padding[0], s.at.padding[2]], gpui_px(PAD_PX));
+-      if let Some(background) = background {
+-         s.raw(s.at.background, background);
+-      }
+    });
+    // A long folder scrolls inside the column. Without the id, which needs the
+    // native modal's symbols, it runs past the window's bottom edge, clipped.
+    if crate::modal::set_div_id(&mut column, "sunbird-folder-column") {
+       style_div(&mut column, |s| s.set(s.at.overflow_y, OVERFLOW_SCROLL));
+    }
+-   for &index in open {
+-      let mut element = MaybeUninit::<RawAnyElement>::uninit();
+-      IN_COLUMN.set(true);
+-      let drawn = draw(element.as_mut_ptr(), index);
+-      IN_COLUMN.set(false);
+-      if drawn {
+-         // SAFETY: the drawer wrote the whole element.
+-         let mut element = unsafe { element.assume_init() };
+-         // A `Div` takes any element, so the push only fails without the
+-         // primitive, which `server_list` checked before hooking.
+-         let _ = push_any(&mut column, &mut element);
++   let _ = take_drops(&mut column, cx);
++   fill(&mut column);
++   let column = if let Some(mut clip) = clip {
++      style_div(&mut clip, |s| {
++         s.length(s.at.margin[3], gpui_px(-shared));
++         s.length(s.at.size[0], gpui_px(shared + wide));
++         s.length(s.at.size[1], W_FULL);
++         s.float(s.at.flex_shrink, 0.0);
++         s.set(s.at.overflow_x, gpui::OVERFLOW_HIDDEN);
++         s.set(s.at.overflow_y, gpui::OVERFLOW_HIDDEN);
++      });
++      push_div(clip, column)
++   } else {
++      column
++   };
++   let mut height = None;
++   let mut background = None;
++   let lift = |s: &gpui::Style| {
++      height = s.read::<u64>(s.at.size[1]);
++      if let Some(bare) = bare {
++         background = s.read::<[u8; 0x48]>(s.at.background);
++         s.raw(s.at.background, bare);
+       }
++      s.float(s.at.flex_shrink, 0.0);
++   };
++   match rail {
++      List::Div(out) => {
++         let mut row = gpui::flex(gpui::raw_div()?)?;
++         let mut list = RawDiv::zeroed();
++         // SAFETY: `out` holds the render's finished `Div`, `size` bytes.
++         unsafe { std::ptr::copy_nonoverlapping(*out, list.as_mut_ptr(), size) };
++         style_div(&mut list, lift);
++         style_div(&mut row, |s| spread(s, px + room, height, background));
++         let row = push_div(push_div(row, list), column);
++         // SAFETY: the row is a `Div` of the same `size` bytes, which takes the
++         // rail's place in the render's return slot.
++         unsafe { std::ptr::copy_nonoverlapping(row.as_ptr(), *out, size) };
++      },
++      #[cfg(windows)]
++      List::Node(node) => {
++         let column = gpui::div_any(column)?;
++         let list = crate::inside::styled(std::ptr::with_exposed_provenance_mut(*node), lift);
++         *node = list.expose_provenance();
++         // SAFETY: the render's own node, which nothing else holds.
++         let row = unsafe { crate::headers::stacked(*node) };
++         if row == *node {
++            return None;
++         }
++         let row = crate::inside::in_row(std::ptr::with_exposed_provenance_mut(row), |s| {
++            spread(s, px + room, height, background);
++         });
++         *node = row.expose_provenance();
++         // SAFETY: the row made above, and a column made in this render.
++         *node = unsafe { crate::drawn::push_element(*node, "sunbird-folder-bar", column) };
++      },
++   }
++   Some(())
++}
++
++fn spread(s: &gpui::Style, width: f32, height: Option<u64>, background: Option<[u8; 0x48]>) {
++   s.length(s.at.size[0], gpui_px(width));
++   if let Some(background) = background {
++      s.raw(s.at.background, background);
++   }
++   if let Some(height) = height {
++      s.length(s.at.size[1], height);
+    }
+-   let mut row = gpui::flex(gpui::raw_div()?)?;
+-   style_div(&mut row, |s| {
+-      s.length(s.at.size[0], gpui_px(px + extra));
+-      if let Some(height) = height {
+-         s.length(s.at.size[1], height);
+-      }
+-   });
+-   let row = push_div(push_div(row, list), column);
+-   // SAFETY: the row is a `Div` of the same `size` bytes, which takes the
+-   // rail's place in the render's return slot.
+-   unsafe { std::ptr::copy_nonoverlapping(row.as_ptr(), out, size) };
+-   Some(extra)
+ }
+ 
+ /// The channel list pushes the user panel right by the column's width.
+@@ -799,6 +1408,7 @@ unsafe extern "C" fn rail_box_call(
+ ) -> *mut u8 {
+    crate::rail_row::place(style);
+    widen(style, false);
++   BEGAN.set(slide::slides().then(Instant::now));
+    // SAFETY: forwards the call's own arguments.
+    unsafe { BOXED.wait()(out, view, style, cached) }
+ }
+@@ -847,6 +1457,14 @@ unsafe extern "C" fn column_detour(a0: usize, a1: usize, a2: usize) -> f32 {
+    width - crate::sidebar::published_extra()
+ }
+ 
++#[cfg(not(arm64_desktop))]
++unsafe extern "C" fn read_detour(a0: usize, a1: usize, a2: usize) -> f32 {
++   let read = *READ.wait();
++   // SAFETY: forwards the call's own argument registers.
++   let width = unsafe { read(a0, a1, a2) };
++   width - crate::sidebar::published_extra()
++}
++
+ /// The published column as Discord reads it, for a call adding the rail back.
+ #[cfg(not(arm64_desktop))]
+ unsafe extern "C" fn edge_detour(a0: usize, a1: usize, a2: usize) -> f32 {
+diff --git a/crates/runtime-desktop/src/folder_column/slide.rs b/crates/runtime-desktop/src/folder_column/slide.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9a4ff356bdbf0e426cf183dad0ed9e3deac7d73d
+--- /dev/null
++++ b/crates/runtime-desktop/src/folder_column/slide.rs
+@@ -0,0 +1,461 @@
++use std::{
++   cell::RefCell,
++   time::{
++      Duration,
++      Instant,
++   },
++};
++
++use crate::motion::Spring;
++
++const OPENS: f32 = 25.0;
++const CLOSES: f32 = 32.0;
++const NEAR: f32 = 0.01;
++const HALF: f32 = 0.5;
++const GONE: f32 = 0.2;
++const BUDGET: Duration = Duration::from_millis(28);
++const SLOW_SLIDES: u8 = 3;
++const TOLD: u8 = if option_env!("PLUMECORD_MEASURE").is_some() {
++   99
++} else {
++   3
++};
++const FEWEST: usize = 5;
++const MOST: usize = 64;
++
++const fn pull(to: f32) -> f32 {
++   if to > HALF { OPENS } else { CLOSES }
++}
++
++#[derive(Clone, Copy, Debug, Default, PartialEq)]
++pub struct Look {
++   pub whole:   f32,
++   pub servers: f32,
++   from:        Option<f32>,
++   share:       f32,
++}
++
++impl Look {
++   pub const REST: Self = Self {
++      whole:   1.0,
++      servers: 1.0,
++      from:    None,
++      share:   1.0,
++   };
++
++   pub fn high(&self, full: f32) -> f32 {
++      self
++         .from
++         .map_or(full, |from| (full - from).mul_add(self.share, from))
++   }
++}
++
++#[derive(Clone, Copy, Debug)]
++pub struct Drawn {
++   pub id:   u64,
++   pub look: Look,
++}
++
++struct Old {
++   id:   u64,
++   high: f32,
++}
++
++struct Item {
++   id:     u64,
++   spring: Spring,
++   to:     f32,
++   old:    Option<Old>,
++   high:   f32,
++}
++
++impl Item {
++   const fn rest(id: u64) -> Self {
++      Self {
++         id,
++         spring: Spring::resting(1.0),
++         to: 1.0,
++         old: None,
++         high: 0.0,
++      }
++   }
++
++   fn turn(&mut self, to: f32) {
++      self.to = to;
++      self.spring.turn(to, pull(to));
++   }
++
++   fn change(&mut self, id: u64) {
++      let at = self.spring.at;
++      let (old, at) = match self.old.take() {
++         Some(old) if at < HALF && old.id == id => (Old { id, high: old.high }, 1.0 - at),
++         Some(old) if at < HALF => (old, at),
++         _ => {
++            (
++               Old {
++                  id:   self.id,
++                  high: self.high,
++               },
++               1.0 - at,
++            )
++         },
++      };
++      self.id = id;
++      self.old = Some(old);
++      self.spring = Spring::resting(at.clamp(0.0, 1.0));
++      self.turn(1.0);
++   }
++
++   fn drawn(&self) -> Drawn {
++      let at = self.spring.at.clamp(0.0, 1.0);
++      let Some(old) = &self.old else {
++         let look = if at >= 1.0 {
++            Look::REST
++         } else {
++            Look {
++               whole:   at,
++               servers: 1.0,
++               from:    Some(0.0),
++               share:   at,
++            }
++         };
++         return Drawn { id: self.id, look };
++      };
++      let (id, share) = if at < HALF {
++         (old.id, 0.0)
++      } else {
++         (self.id, 2.0f32.mul_add(at, -1.0))
++      };
++      let look = Look {
++         whole: 1.0,
++         servers: 2.0f32.mul_add(at, -1.0).abs(),
++         from: Some(old.high),
++         share,
++      };
++      Drawn { id, look }
++   }
++}
++
++struct Tile {
++   id:     u64,
++   spring: Spring,
++   to:     f32,
++}
++
++struct Slide {
++   known: bool,
++   open:  Vec<u64>,
++   bar:   Spring,
++   to:    f32,
++   wide:  f32,
++   items: Vec<Item>,
++   tiles: Vec<Tile>,
++   last:  Option<Instant>,
++   beat:  Duration,
++   costs: Vec<Duration>,
++   slow:  u8,
++   dear:  bool,
++   told:  u8,
++}
++
++pub struct Frame {
++   pub wide:  f32,
++   pub items: Vec<Drawn>,
++}
++
++pub struct Next {
++   pub room:   f32,
++   pub moves:  bool,
++   pub starts: bool,
++}
++
++thread_local! {
++   static SLIDE: RefCell<Slide> = const {
++      RefCell::new(Slide {
++         known: false,
++         open:  Vec::new(),
++         bar:   Spring::resting(0.0),
++         to:    0.0,
++         wide:  0.0,
++         items: Vec::new(),
++         tiles: Vec::new(),
++         last:  None,
++         beat:  Duration::from_millis(8),
++         costs: Vec::new(),
++         slow:  0,
++         dear:  false,
++         told:  0,
++      })
++   };
++}
++
++pub fn known() -> bool {
++   SLIDE.with_borrow(|slide| slide.known)
++}
++
++pub fn shows() -> bool {
++   SLIDE.with_borrow(|slide| {
++      !slide.open.is_empty()
++         || !slide.items.is_empty()
++         || !slide.tiles.is_empty()
++         || slide.wide > 0.0
++         || slide.last.is_some()
++   })
++}
++
++pub fn forget() {
++   SLIDE.with_borrow_mut(|slide| {
++      slide.known = false;
++      slide.settle(&[], 0.0);
++   });
++}
++
++pub fn settled(open: &[u64], extra: f32) -> Frame {
++   SLIDE.with_borrow_mut(|slide| {
++      slide.known = true;
++      slide.settle(open, extra);
++      slide.frame()
++   })
++}
++
++pub fn begin(open: &[u64], now: Instant) -> Frame {
++   SLIDE.with_borrow_mut(|slide| {
++      if slide.open != open {
++         slide.change(open);
++      }
++      slide.items.retain_mut(|item| {
++         let moving = item.spring.step(item.to, pull(item.to), NEAR, now);
++         if !moving {
++            item.old = None;
++         }
++         moving || item.to > HALF
++      });
++      slide
++         .tiles
++         .retain_mut(|tile| tile.spring.step(tile.to, pull(tile.to), NEAR, now));
++      slide.frame()
++   })
++}
++
++pub fn finish(extra: f32, highs: &[(u64, f32)], now: Instant) -> Next {
++   const LEAST: Duration = Duration::from_millis(2);
++   const LONGEST: Duration = Duration::from_millis(20);
++   SLIDE.with_borrow_mut(|slide| {
++      for item in &mut slide.items {
++         let id = item.drawn().id;
++         if let Some((_, high)) = highs.iter().find(|(drawn, _)| *drawn == id) {
++            item.high = *high;
++         }
++      }
++      if let Some(last) = slide.last {
++         let past = now.saturating_duration_since(last).clamp(LEAST, LONGEST);
++         slide.beat = (slide.beat + past) / 2;
++      }
++      let (to, pull) = (slide.to, pull(slide.to));
++      let mut slides = slide.bar.step(to, pull, NEAR, now);
++      if slide.dear && to < HALF && slide.bar.at < GONE {
++         slide.bar = Spring::resting(to);
++         slides = false;
++      }
++      let at = if slides {
++         slide
++            .bar
++            .ahead(to, pull, slide.beat.as_secs_f32())
++            .clamp(0.0, 1.0)
++      } else {
++         to
++      };
++      let before = slide.wide;
++      slide.wide = (extra * at).round().min(extra);
++      if !slides {
++         slide.judge();
++         slide.wide = extra * to;
++         if to < HALF {
++            slide.items.clear();
++         }
++      }
++      let room = if !slide.dear {
++         slide.wide
++      } else if to > HALF || slide.wide > 0.0 {
++         extra
++      } else {
++         0.0
++      };
++      let changes = slide
++         .items
++         .iter()
++         .any(|item| item.old.is_some() || item.spring.at - item.to != 0.0);
++      let moves =
++         slides || changes || !slide.tiles.is_empty() || (before - slide.wide).abs() > f32::EPSILON;
++      let starts = moves && slide.last.is_none();
++      slide.last = moves.then_some(now);
++      Next {
++         room,
++         moves,
++         starts,
++      }
++   })
++}
++
++pub fn tile(id: u64) -> Option<f32> {
++   SLIDE.with(|slide| {
++      let slide = slide.try_borrow().ok()?;
++      let tile = slide.tiles.iter().find(|tile| tile.id == id)?;
++      Some(tile.spring.at.clamp(0.0, 1.0))
++   })
++}
++
++pub fn slides() -> bool {
++   SLIDE.with(|slide| {
++      slide
++         .try_borrow()
++         .is_ok_and(|slide| slide.bar.at - slide.to != 0.0)
++   })
++}
++
++pub fn goes() -> bool {
++   SLIDE.with(|slide| slide.try_borrow().is_ok_and(|slide| slide.last.is_some()))
++}
++
++pub fn cost(took: Duration) {
++   SLIDE.with(|slide| {
++      if let Ok(mut slide) = slide.try_borrow_mut()
++         && slide.costs.len() < MOST
++      {
++         slide.costs.push(took);
++      }
++   });
++}
++
++impl Slide {
++   fn frame(&self) -> Frame {
++      Frame {
++         wide:  self.wide,
++         items: self.items.iter().map(Item::drawn).collect(),
++      }
++   }
++
++   fn settle(&mut self, open: &[u64], extra: f32) {
++      self.open = open.to_vec();
++      self.items = open.iter().copied().map(Item::rest).collect();
++      self.tiles.clear();
++      self.costs.clear();
++      self.last = None;
++      self.to = if open.is_empty() { 0.0 } else { 1.0 };
++      self.bar = Spring::resting(self.to);
++      self.wide = extra * self.to;
++   }
++
++   fn change(&mut self, open: &[u64]) {
++      let changed = open
++         .iter()
++         .filter(|id| !self.open.contains(id))
++         .map(|&id| (id, 1.0))
++         .chain(
++            self
++               .open
++               .iter()
++               .filter(|id| !open.contains(id))
++               .map(|&id| (id, 0.0)),
++         )
++         .collect::<Vec<_>>();
++      for (id, to) in changed {
++         let at = self.tiles.iter().position(|tile| tile.id == id);
++         let at = at.unwrap_or_else(|| {
++            self.tiles.push(Tile {
++               id,
++               spring: Spring::resting(1.0 - to),
++               to,
++            });
++            self.tiles.len() - 1
++         });
++         let tile = &mut self.tiles[at];
++         tile.to = to;
++         tile.spring.turn(to, pull(to));
++      }
++      self.open = open.to_vec();
++      let to = if open.is_empty() { 0.0 } else { 1.0 };
++      if to - self.to != 0.0 {
++         self.to = to;
++         self.bar.turn(to, pull(to));
++         self.last = None;
++         self.costs.clear();
++      }
++      if open.is_empty() {
++         return;
++      }
++      if self.bar.at < 0.3 {
++         self.items = open.iter().copied().map(Item::rest).collect();
++         return;
++      }
++      let stays = |item: &Item| item.to > HALF && open.contains(&item.id);
++      let gone = (0..self.items.len())
++         .filter(|&at| self.items[at].to > HALF && !stays(&self.items[at]))
++         .collect::<Vec<_>>();
++      let new = open
++         .iter()
++         .copied()
++         .filter(|id| {
++            !self
++               .items
++               .iter()
++               .any(|item| item.to > HALF && item.id == *id)
++         })
++         .collect::<Vec<_>>();
++      if let ([at], [id]) = (gone.as_slice(), new.as_slice()) {
++         self.items.retain_mut({
++            let mut place = 0;
++            move |item| {
++               let here = place == *at;
++               place += 1;
++               here || item.id != *id
++            }
++         });
++         if let Some(item) = self
++            .items
++            .iter_mut()
++            .find(|item| item.to > HALF && !open.contains(&item.id))
++         {
++            item.change(*id);
++         }
++         return;
++      }
++      for at in gone {
++         self.items[at].turn(0.0);
++      }
++      for id in new {
++         if let Some(item) = self.items.iter_mut().find(|item| item.id == id) {
++            item.turn(1.0);
++            continue;
++         }
++         let mut item = Item::rest(id);
++         item.spring = Spring::resting(0.0);
++         item.turn(1.0);
++         self.items.push(item);
++      }
++   }
++
++   fn judge(&mut self) {
++      if self.costs.len() >= FEWEST {
++         self.costs.sort_unstable();
++         let usual = self.costs[self.costs.len() / 2];
++         self.slow = if usual > BUDGET { self.slow.saturating_add(1) } else { 0 };
++         let dear = !self.dear && self.slow >= SLOW_SLIDES;
++         if self.told < TOLD || dear {
++            self.told = self.told.saturating_add(1);
++            log::info!(
++               "folder column: {} frames of {:.1} ms while it slid{}",
++               self.costs.len(),
++               usual.as_secs_f64() * 1_000.0,
++               if dear {
++                  ", from now on the chat moves in one step"
++               } else {
++                  ""
++               }
++            );
++         }
++         self.dear |= dear;
++      }
++      self.costs.clear();
++   }
++}
+diff --git a/crates/runtime-desktop/src/folder_icons.rs b/crates/runtime-desktop/src/folder_icons.rs
+index a8455684401920dc6db206febf577627628713fb..09550a3bd4fb943576975f8a4b6b19de58b63df5 100644
+--- a/crates/runtime-desktop/src/folder_icons.rs
++++ b/crates/runtime-desktop/src/folder_icons.rs
+@@ -58,6 +58,9 @@ use crate::{
+ /// The tile's mask rounds the picture.
+ const TILE: u16 = 48;
+ const POSITION_ABSOLUTE: u8 = 1;
++const CENTER: u8 = 4;
++const EMOJI_PX: f32 = 28.0;
++const EMOJI_LINE_PX: f32 = 34.0;
+ 
+ // Each is over 16 bytes, so every C ABI returns it through a hidden slot as
+ // Discord does. Linux x86-64 keeps a mask 8 past a 16-byte boundary, so none
+@@ -303,7 +306,7 @@ pub fn set(id: u64, folder: u64, url: &str) -> bool {
+    icons.push((id, key, url.into()));
+    ANY.store(true, Ordering::Release);
+    drop(icons);
+-   server_list::invalidate();
++   server_list::remeasure();
+    true
+ }
+ 
+@@ -314,7 +317,7 @@ pub fn plain_ready() -> bool {
+ 
+ pub fn show_plain(on: bool) {
+    if PLAIN.swap(on, Ordering::AcqRel) != on {
+-      server_list::invalidate();
++      server_list::remeasure();
+    }
+ }
+ 
+@@ -325,7 +328,7 @@ pub fn remove(id: u64) {
+    if icons.len() != before {
+       ANY.store(!icons.is_empty(), Ordering::Release);
+       drop(icons);
+-      server_list::invalidate();
++      server_list::remeasure();
+    }
+ }
+ 
+@@ -472,6 +475,17 @@ fn draw(
+    } else {
+       None
+    };
++   if let Some((url, _)) = &picked
++      && let Some(emoji) = url.strip_prefix(phoenix_runtime::own_urls::FOLDER_EMOJI)
++   {
++      if slide > 0.0 {
++         return original(0);
++      }
++      return match (Layers::new(), emoji_tile(emoji)) {
++         (Some(layers), Some(over)) => layers.stack(original(0), over, || original(count)),
++         _ => original(count),
++      };
++   }
+    match picked {
+       // A closed folder's grid hands its mask to the badge wrap, and a
+       // sliding one to the plain wrap.
+@@ -502,8 +516,10 @@ fn draw(
+                };
+                // Without the plain wrap the glyph would light on hover over
+                // the closed background, so it stands alone as when open.
+-               Layers::new()
+-                  .filter(|_| hooked.wraps)
++               hooked
++                  .wraps
++                  .then(Layers::new)
++                  .flatten()
+                   .map_or_else(glyph, |layers| {
+                      layers.stack(original(0), glyph(), || original(count))
+                   })
+@@ -514,6 +530,21 @@ fn draw(
+    }
+ }
+ 
++fn emoji_tile(emoji: &str) -> Option<RawAnyElement> {
++   let mut tile = gpui::h_row(0.0, false)?;
++   gpui::style_div(&mut tile, |s| {
++      s.lengths(&s.at.size, gpui::W_FULL);
++      s.set(s.at.align_items, CENTER);
++      s.set(s.at.justify_content, CENTER);
++      s.length(s.at.font_size, crate::headers::scaled(EMOJI_PX));
++      s.length(s.at.line_height, crate::headers::scaled(EMOJI_LINE_PX));
++   });
++   let mut text = gpui::str_to_any(emoji)?;
++   gpui::push_any(&mut tile, &mut text)
++      .then_some(tile)
++      .and_then(gpui::div_any)
++}
++
+ /// A `Div` holding the folder's tile with a second one laid over it, built
+ /// before either element is drawn so neither is left without a parent.
+ struct Layers {
+diff --git a/crates/runtime-desktop/src/folder_pictures.rs b/crates/runtime-desktop/src/folder_pictures.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..932b61ecba172bfe9774f812568c146f254f373d
+--- /dev/null
++++ b/crates/runtime-desktop/src/folder_pictures.rs
+@@ -0,0 +1,98 @@
++
++use std::{
++   fs,
++   io::{
++      ErrorKind,
++      Read,
++   },
++   path::{
++      Path,
++      PathBuf,
++   },
++};
++
++use phoenix_runtime::{
++   UiRefusal,
++   own_urls::FOLDER_PICTURE,
++};
++use phoenix_ui_desktop::Pick;
++use plumecord_themes::{
++   emoji,
++   store,
++   wallpaper,
++};
++
++const FOLDER: &str = "folder-icons";
++const SIDE: u32 = 192;
++const MAX_FILE_BYTES: u64 = 24 << 20;
++const MAX_KEPT_BYTES: u64 = 1 << 20;
++
++fn path(address: &str) -> Option<PathBuf> {
++   let name = address.strip_prefix(FOLDER_PICTURE)?;
++   let stem = name.strip_suffix(".png")?;
++   let plain = !stem.is_empty()
++      && stem
++         .bytes()
++         .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
++   if !plain {
++      return None;
++   }
++   Some(phoenix_runtime::state()?.home.join(FOLDER).join(name))
++}
++
++fn bytes(path: &Path, most: u64) -> Option<Vec<u8>> {
++   let mut bytes = Vec::new();
++   let file = fs::File::open(path).ok()?;
++   let read = file.take(most + 1).read_to_end(&mut bytes).ok()?;
++   (u64::try_from(read).ok()? <= most).then_some(bytes)
++}
++
++pub fn read(address: &str) -> Option<Vec<u8>> {
++   bytes(&path(address)?, MAX_KEPT_BYTES)
++}
++
++pub fn is_kept(address: &str) -> bool {
++   path(address).is_some_and(|path| path.is_file())
++}
++
++pub fn pick() -> Result<Option<String>, UiRefusal> {
++   let pick = Pick {
++      title:      "Choose a Picture (.png, .jpg, .gif, .webp)",
++      label:      "Pictures",
++      extensions: &["png", "jpg", "jpeg", "gif", "webp"],
++   };
++   let Some(picked) = phoenix_ui_desktop::pick_path(&pick) else {
++      return Ok(None);
++   };
++   let bytes = bytes(&picked, MAX_FILE_BYTES).ok_or(UiRefusal::Failed)?;
++   let small = wallpaper::icon(&bytes, SIDE).map_err(|err| {
++      log::warn!("folder pictures: {err}");
++      UiRefusal::Failed
++   })?;
++   let address = phoenix_runtime::own_urls::folder_picture(&small);
++   let path = path(&address).ok_or(UiRefusal::Failed)?;
++   path
++      .parent()
++      .map_or(Ok(()), fs::create_dir_all)
++      .and_then(|()| store::write_atomic(&path, &small))
++      .map_err(|err| {
++         log::warn!("folder pictures: keeping a picture: {err}");
++         UiRefusal::Failed
++      })?;
++   Ok(Some(address))
++}
++
++pub fn forget(address: &str) {
++   let Some(path) = path(address) else {
++      return;
++   };
++   if let Err(err) = fs::remove_file(path)
++      && err.kind() != ErrorKind::NotFound
++   {
++      log::warn!("folder pictures: deleting a picture: {err}");
++   }
++}
++
++pub fn is_emoji(text: &str) -> bool {
++   emoji::leading(text).is_some_and(|(_, end)| end == text.len())
++}
+diff --git a/crates/runtime-desktop/src/hidden_servers.rs b/crates/runtime-desktop/src/hidden_servers.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..fd85e1961c13d52f901c6c3dccbc7b042e18752c
+--- /dev/null
++++ b/crates/runtime-desktop/src/hidden_servers.rs
+@@ -0,0 +1,420 @@
++
++use std::{
++   panic::{
++      self,
++      AssertUnwindSafe,
++   },
++   sync::{
++      OnceLock,
++      PoisonError,
++      RwLock,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++   },
++};
++
++use phoenix_hook::image::Image;
++use phoenix_sigs::locate::rail::Folders;
++
++use crate::folder_column::{
++   is_folder,
++   is_lone,
++   tile_at,
++   vec_of,
++};
++
++type HeightFn =
++   unsafe extern "C" fn(usize, *const u8, *const u8, usize, usize, usize, usize, usize) -> f32;
++
++struct Rail {
++   folders: Folders,
++   guild:   isize,
++}
++
++#[derive(Default, PartialEq, Eq)]
++struct Hidden {
++   servers: Vec<u64>,
++   folders: Vec<u64>,
++}
++
++enum Away {
++   Nothing,
++   Everything,
++   Servers(usize),
++}
++
++pub enum Left {
++   Out,
++   #[expect(dead_code, reason = "it puts the servers back when it goes")]
++   Fewer(Fewer),
++}
++
++pub struct Fewer {
++   servers: *mut usize,
++   len:     *mut usize,
++   before:  Vec<usize>,
++}
++
++const WORD: usize = size_of::<usize>();
++const ENTRY_WORDS: usize = 4;
++
++static HEIGHT: OnceLock<HeightFn> = OnceLock::new();
++static RAIL: OnceLock<Rail> = OnceLock::new();
++static HIDDEN: RwLock<Hidden> = RwLock::new(Hidden {
++   servers: Vec::new(),
++   folders: Vec::new(),
++});
++static ANY: AtomicBool = AtomicBool::new(false);
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = crate::located::RAIL_FOLDERS.get(ix).and_then(|folders| {
++      Ok((
++         folders,
++         crate::located::SELECTED_SERVER.get(ix)?.guild_id,
++         crate::located::RAIL_ENTRY_HEIGHT.get(ix)?,
++      ))
++   });
++   let (folders, guild, site) = match found {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("hidden servers: {err}, all servers stay in the list");
++         return;
++      },
++   };
++   if folders.entry_size > ENTRY_WORDS * WORD
++      || !folders.entry_size.is_multiple_of(WORD)
++      || !folders.tile_size.is_multiple_of(WORD)
++      || usize::try_from(folders.tile_index).map_or(true, |at| at + WORD > folders.entry_size)
++   {
++      log::warn!("hidden servers: entries of another size, all servers stay in the list");
++      return;
++   }
++   let _ = RAIL.set(Rail { folders, guild });
++   // SAFETY: the locator found the function with `HeightFn`'s arguments, which
++   // the detour forwards.
++   if let Some(original) = unsafe {
++      crate::hook::<HeightFn>(
++         image,
++         site,
++         height as *const () as usize,
++         "server list entry height",
++      )
++   } {
++      let _ = HEIGHT.set(original);
++      log::info!("hidden servers: hooked the heights @ {site:#x}");
++   }
++}
++
++pub fn ready() -> bool {
++   HEIGHT.get().is_some() && RAIL.get().is_some() && crate::server_list::ready()
++}
++
++pub fn hold(servers: Vec<u64>, folders: Vec<u64>) {
++   let wanted = Hidden { servers, folders };
++   let mut hidden = HIDDEN.write().unwrap_or_else(PoisonError::into_inner);
++   if *hidden == wanted {
++      return;
++   }
++   ANY.store(
++      !wanted.servers.is_empty() || !wanted.folders.is_empty(),
++      Ordering::Release,
++   );
++   *hidden = wanted;
++   drop(hidden);
++   crate::server_list::remeasure();
++   crate::accessories::invalidate_discord_windows();
++}
++
++/// # Safety
++///
++/// `tile` is a live tile of `Rail`, whose layout `rail` is.
++#[expect(clippy::cast_ptr_alignment, reason = "the reads are unaligned ones")]
++unsafe fn away(tile: *const u8, rail: &Rail, hidden: &Hidden) -> Away {
++   let folders = &rail.folders;
++   // SAFETY: as the caller promises, and the locators read each field inside
++   // the tile and the servers it points at.
++   unsafe {
++      let server = |arc: *const u8| {
++         (!arc.is_null() && arc.addr().is_multiple_of(WORD))
++            .then(|| arc.offset(rail.guild).cast::<u64>().read_unaligned())
++            .is_some_and(|id| hidden.servers.contains(&id))
++      };
++      if is_lone(tile, folders) {
++         let arc = tile.offset(folders.servers + 8).cast::<*const u8>();
++         return if server(arc.read_unaligned()) {
++            Away::Everything
++         } else {
++            Away::Nothing
++         };
++      }
++      if !is_folder(tile, folders) {
++         return Away::Nothing;
++      }
++      let id = tile
++         .offset(folders.folder_id)
++         .cast::<u64>()
++         .read_unaligned();
++      if hidden.folders.contains(&id) {
++         return Away::Everything;
++      }
++      let Some((servers, count)) = vec_of(tile, folders.servers + 8) else {
++         return Away::Nothing;
++      };
++      let servers = servers.cast::<*const u8>();
++      match (0..count)
++         .filter(|&at| server(servers.add(at).read_unaligned()))
++         .count()
++      {
++         0 => Away::Nothing,
++         gone if gone == count => Away::Everything,
++         gone => Away::Servers(gone),
++      }
++   }
++}
++
++/// # Safety
++///
++/// `rail` is a live `Rail` on Discord's UI thread.
++unsafe fn away_at(rail: *mut u8, index: usize) -> Option<(*mut u8, Away)> {
++   if rail.is_null() || !ANY.load(Ordering::Acquire) {
++      return None;
++   }
++   let found = RAIL.get().filter(|_| HEIGHT.get().is_some())?;
++   // SAFETY: as the caller promises, read within the vectors' bounds.
++   unsafe {
++      let tile = tile_at(rail, &found.folders, index)?;
++      let hidden = HIDDEN.read().unwrap_or_else(PoisonError::into_inner);
++      Some((tile, away(tile, found, &hidden)))
++   }
++}
++
++pub fn is_out(rail: *mut u8, index: usize) -> bool {
++   // SAFETY: the render hands its live `Rail`.
++   matches!(unsafe { away_at(rail, index) }, Some((_, Away::Everything)))
++}
++
++pub fn leave_out(rail: *mut u8, index: usize) -> Option<Left> {
++   // SAFETY: Discord hands the drawer its live `Rail`.
++   let (tile, away) = unsafe { away_at(rail, index) }?;
++   match away {
++      Away::Nothing => None,
++      Away::Everything => Some(Left::Out),
++      // SAFETY: as above, for the folder's tile in it.
++      Away::Servers(_) => unsafe { fewer(tile) }.map(Left::Fewer),
++   }
++}
++
++/// # Safety
++///
++/// `tile` is a live folder tile on Discord's UI thread.
++#[expect(
++   clippy::cast_ptr_alignment,
++   reason = "`vec_of` and the check below see to it"
++)]
++unsafe fn fewer(tile: *mut u8) -> Option<Fewer> {
++   let found = RAIL.get()?;
++   let at = found.folders.servers;
++   // SAFETY: as the caller promises. The words are pointers which only change
++   // places inside their own vector.
++   unsafe {
++      let (servers, count) = vec_of(tile, at + 8)?;
++      let servers = servers.cast_mut().cast::<usize>();
++      let len = tile.offset(at + 16).cast::<usize>();
++      if !len.is_aligned() {
++         return None;
++      }
++      let before = std::slice::from_raw_parts(servers, count).to_vec();
++      let hidden = HIDDEN.read().unwrap_or_else(PoisonError::into_inner);
++      let (gone, shown): (Vec<usize>, Vec<usize>) = before.iter().partition(|&&arc| {
++         let id = std::ptr::with_exposed_provenance::<u8>(arc)
++            .offset(found.guild)
++            .cast::<u64>()
++            .read_unaligned();
++         hidden.servers.contains(&id)
++      });
++      drop(hidden);
++      for (at, arc) in shown.iter().chain(&gone).enumerate() {
++         servers.add(at).write(*arc);
++      }
++      len.write(shown.len());
++      Some(Fewer {
++         servers,
++         len,
++         before,
++      })
++   }
++}
++
++impl Drop for Fewer {
++   fn drop(&mut self) {
++      // SAFETY: `fewer` read these words from the live tile on this thread,
++      // and nothing else runs on `Rail` between.
++      unsafe {
++         self
++            .servers
++            .copy_from_nonoverlapping(self.before.as_ptr(), self.before.len());
++         self.len.write(self.before.len());
++      }
++   }
++}
++
++/// # Safety
++///
++/// `entry` is a live entry and `tiles` the list's `count` live tiles.
++unsafe fn asked(entry: *const u8, tiles: *const u8, count: usize) -> Option<(*const u8, Away)> {
++   let found = RAIL.get()?;
++   let folders = &found.folders;
++   if entry.is_null() || tiles.is_null() {
++      return None;
++   }
++   // SAFETY: as the caller promises, with the index under the count.
++   unsafe {
++      if entry.cast::<u32>().read_unaligned() != folders.tile_kind {
++         return None;
++      }
++      let at = entry
++         .offset(folders.tile_index)
++         .cast::<usize>()
++         .read_unaligned();
++      if at >= count {
++         return None;
++      }
++      let tile = tiles.add(at * folders.tile_size);
++      let hidden = HIDDEN.read().unwrap_or_else(PoisonError::into_inner);
++      Some((tile, away(tile, found, &hidden)))
++   }
++}
++
++/// # Safety
++///
++/// `entry` and `tile` are live.
++unsafe fn copies(
++   entry: *const u8,
++   tile: *const u8,
++   gone: usize,
++) -> Option<([usize; ENTRY_WORDS], Vec<usize>)> {
++   let folders = &RAIL.get()?.folders;
++   let mut own = [0_usize; ENTRY_WORDS];
++   let mut fewer = vec![0_usize; folders.tile_size / WORD];
++   // SAFETY: as the caller promises. `install` checked that an entry fits its
++   // copy and that both sizes are whole words.
++   unsafe {
++      own.as_mut_ptr()
++         .cast::<u8>()
++         .copy_from_nonoverlapping(entry, folders.entry_size);
++      fewer
++         .as_mut_ptr()
++         .cast::<u8>()
++         .copy_from_nonoverlapping(tile, folders.tile_size);
++      own.as_mut_ptr()
++         .cast::<u8>()
++         .offset(folders.tile_index)
++         .cast::<usize>()
++         .write_unaligned(0);
++   }
++   let len = usize::try_from(folders.servers + 16).ok()? / WORD;
++   let len = fewer.get_mut(len)?;
++   *len = len.saturating_sub(gone);
++   Some((own, fewer))
++}
++
++unsafe extern "C" fn height(
++   first: usize,
++   entry: *const u8,
++   tiles: *const u8,
++   count: usize,
++   open: usize,
++   a5: usize,
++   a6: usize,
++   home: usize,
++) -> f32 {
++   let original = *HEIGHT.wait();
++   let away = if ANY.load(Ordering::Acquire) {
++      // SAFETY: the list hands its own entry and tiles.
++      panic::catch_unwind(AssertUnwindSafe(|| unsafe { asked(entry, tiles, count) }))
++         .ok()
++         .flatten()
++   } else {
++      None
++   };
++   match away {
++      Some((_, Away::Everything)) => return 0.0,
++      Some((tile, Away::Servers(gone))) => {
++         // SAFETY: `asked` just read both.
++         if let Some((entry, tile)) = unsafe { copies(entry, tile, gone) } {
++            // SAFETY: the call's own arguments but for an entry and its one
++            // tile, which live through the call.
++            return unsafe {
++               original(
++                  first,
++                  entry.as_ptr().cast(),
++                  tile.as_ptr().cast(),
++                  1,
++                  open,
++                  a5,
++                  a6,
++                  home,
++               )
++            };
++         }
++      },
++      _ => {},
++   }
++   // SAFETY: forwards the call's own arguments.
++   unsafe { original(first, entry, tiles, count, open, a5, a6, home) }
++}
++
++pub fn is_last(rail: *mut u8, index: usize) -> bool {
++   RAIL.get().is_some_and(|found| {
++      // SAFETY: the render hands its live `Rail`.
++      !rail.is_null()
++         && unsafe { vec_of(rail, found.folders.entries) }
++            .is_some_and(|(_, count)| index + 1 == count)
++   })
++}
++
++#[test]
++fn a_folder_gets_its_servers_back() {
++   let folders = Folders {
++      entries:    0,
++      entry_size: 16,
++      tile_kind:  10,
++      tile_index: 8,
++      tiles:      0,
++      tile_size:  0x48,
++      servers:    0,
++      folder_id:  0x38,
++      open:       0,
++      contains:   0,
++   };
++   let _ = RAIL.set(Rail { folders, guild: 0 });
++   let ids = [1_u64, 2, 3, 4];
++   let mut servers = ids
++      .each_ref()
++      .map(|id| std::ptr::from_ref(id).expose_provenance());
++   let before = servers;
++   let mut tile = [
++      4,
++      servers.as_mut_ptr().expose_provenance(),
++      4,
++      0,
++      0,
++      0,
++      0,
++      9,
++      0,
++   ];
++   *HIDDEN.write().unwrap() = Hidden {
++      servers: vec![1, 3],
++      folders: Vec::new(),
++   };
++   // SAFETY: the tile and its servers live through the test.
++   let held = unsafe { fewer(tile.as_mut_ptr().cast()) }.unwrap();
++   assert_eq!(tile[2], 2);
++   assert_eq!(servers, [before[1], before[3], before[0], before[2]]);
++   drop(held);
++   assert_eq!((tile[2], servers), (4, before));
++   *HIDDEN.write().unwrap() = Hidden::default();
++}
+diff --git a/crates/runtime-desktop/src/server_list.rs b/crates/runtime-desktop/src/server_list.rs
+index d13bf08a90004e8fcece30975b21788f48b01264..6da9fb70e8b8938c839826c3243d50167be1fe98 100644
+--- a/crates/runtime-desktop/src/server_list.rs
++++ b/crates/runtime-desktop/src/server_list.rs
+@@ -61,6 +61,7 @@ pub struct Button {
+    pub id:    u64,
+    pub label: String,
+    pub look:  Look,
++   pub last:  bool,
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -112,12 +113,20 @@ type ItemFn = unsafe extern "C" fn(
+ 
+ /// `fn(out, &Rail, window, cx) -> out`, the list's render.
+ type RenderFn = unsafe extern "C" fn(*mut u8, *mut u8, *mut c_void, *mut c_void) -> *mut u8;
++type NodeFn = unsafe extern "C" fn(*mut u8, *mut c_void, *mut c_void) -> usize;
++
++#[derive(Clone, Copy)]
++enum Render {
++   Div(RenderFn),
++   Node(NodeFn),
++}
++
+ /// `ListState::remeasure(&self)`.
+ type RemeasureFn = unsafe extern "C" fn(*mut u8);
+ 
+ /// The list's render and what it takes to measure the entries again.
+ struct Heights {
+-   render:    RenderFn,
++   render:    Render,
+    list:      rail::List,
+    remeasure: RemeasureFn,
+ }
+@@ -126,6 +135,8 @@ struct Heights {
+ const HOME: usize = 0;
+ /// Space between Home and the buttons, and under the last button.
+ const GAP_PX: f32 = 8.0;
++const FILL: f32 = 0.12;
++const FILL_OVER: f32 = 0.20;
+ /// `AlignItems::Center`, and `JustifyContent::Center`.
+ const ALIGN_CENTER: u8 = 4;
+ const JUSTIFY_CENTER: u8 = 4;
+@@ -143,6 +154,7 @@ static HEIGHTS: OnceLock<Heights> = OnceLock::new();
+ /// Set when the buttons came or went since the list last measured Home.
+ static REMEASURE: AtomicBool = AtomicBool::new(false);
+ static BUTTONS: Mutex<Vec<Button>> = Mutex::new(Vec::new());
++static LAST: AtomicBool = AtomicBool::new(false);
+ 
+ /// Hooks the server list's entries and its render from [`crate::prepare`].
+ /// Both are found before either is hooked: the entries without the render
+@@ -165,15 +177,26 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+       },
+    };
+    // SAFETY: runs before Discord's threads, and `render` has the list
+-   // render's ABI with the return slot first.
+-   let Some(original) = (unsafe {
+-      crate::hook_sret::<RenderFn>(
+-         image,
+-         list.render,
+-         render as *const () as usize,
+-         "server list render",
+-      )
+-   }) else {
++   let original = unsafe {
++      if list.node {
++         crate::hook::<NodeFn>(
++            image,
++            list.render,
++            render_node as *const () as usize,
++            "server list render",
++         )
++         .map(Render::Node)
++      } else {
++         crate::hook_sret::<RenderFn>(
++            image,
++            list.render,
++            render as *const () as usize,
++            "server list render",
++         )
++         .map(Render::Div)
++      }
++   };
++   let Some(original) = original else {
+       return;
+    };
+    let _ = HEIGHTS.set(Heights {
+@@ -197,6 +220,12 @@ pub fn ready() -> bool {
+    ORIGINAL.get().is_some() && HEIGHTS.get().is_some()
+ }
+ 
++pub fn draws_div() -> bool {
++   HEIGHTS
++      .get()
++      .is_some_and(|heights| matches!(heights.render, Render::Div(_)))
++}
++
+ /// Adds or replaces the button with `button.id` and redraws when that changes
+ /// what shows.
+ pub fn set(button: Button) {
+@@ -210,6 +239,7 @@ pub fn set(button: Button) {
+    } else {
+       buttons.push(button);
+    }
++   LAST.store(buttons.iter().any(|button| button.last), Ordering::Release);
+    drop(buttons);
+    REMEASURE.store(true, Ordering::Release);
+    invalidate();
+@@ -220,6 +250,7 @@ pub fn remove(ids: &[u64]) {
+    let before = buttons.len();
+    buttons.retain(|button| !ids.contains(&button.id));
+    if buttons.len() != before {
++      LAST.store(buttons.iter().any(|button| button.last), Ordering::Release);
+       drop(buttons);
+       REMEASURE.store(true, Ordering::Release);
+       invalidate();
+@@ -239,7 +270,7 @@ pub fn invalidate() {
+    crate::accessories::invalidate_discord_windows();
+ }
+ 
+-extern "C" fn render(out: *mut u8, rail: *mut u8, window: *mut c_void, cx: *mut c_void) -> *mut u8 {
++fn prepare(rail: *mut u8, window: *mut c_void, cx: *mut c_void) -> Render {
+    #[cfg(any(x86_desktop, target_os = "macos"))]
+    // SAFETY: Rail::render receives the live Window on GPUI's UI thread.
+    unsafe { crate::redraw::capture(crate::redraw::Target::ServerRail, window) };
+@@ -271,8 +302,36 @@ extern "C" fn render(out: *mut u8, rail: *mut u8, window: *mut c_void, cx: *mut
+    let _ = panic::catch_unwind(AssertUnwindSafe(|| crate::folder_toggle::apply(rail, cx)));
+    // SAFETY: the render hands its live `Context<Rail>` on the UI thread.
+    unsafe { crate::server_icon::capture(cx) };
+-   // SAFETY: the trampoline runs the original with Phoenix's arguments.
+-   let out = unsafe { (heights.render)(out, rail, window, cx) };
++   heights.render
++}
++
++extern "C" fn render_node(rail: *mut u8, window: *mut c_void, cx: *mut c_void) -> usize {
++   let node = match prepare(rail, window, cx) {
++      // SAFETY: the trampoline runs the original with Phoenix's arguments.
++      Render::Node(original) => unsafe { original(rail, window, cx) },
++      Render::Div(_) => unreachable!("only hooked over a render that returns a node"),
++   };
++   if node == 0 || !crate::folder_column::ready() {
++      return node;
++   }
++   let mut list = crate::folder_column::List::Node(node);
++   let _ = panic::catch_unwind(AssertUnwindSafe(|| {
++      crate::folder_column::wrap(&mut list, rail, window, cx, |slot, index| {
++         draw(slot, rail, index, window, cx)
++      });
++   }));
++   match list {
++      crate::folder_column::List::Node(node) => node,
++      crate::folder_column::List::Div(_) => unreachable!("the bar keeps what the list is"),
++   }
++}
++
++extern "C" fn render(out: *mut u8, rail: *mut u8, window: *mut c_void, cx: *mut c_void) -> *mut u8 {
++   let out = match prepare(rail, window, cx) {
++      // SAFETY: the trampoline runs the original with Phoenix's arguments.
++      Render::Div(original) => unsafe { original(out, rail, window, cx) },
++      Render::Node(_) => unreachable!("only hooked over a render that fills a slot"),
++   };
+    if crate::folder_column::ready() {
+       let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+          // The row stands in for the list, so it gets the buttons too.
+@@ -284,7 +343,8 @@ extern "C" fn render(out: *mut u8, rail: *mut u8, window: *mut c_void, cx: *mut
+          if crate::rail_row::wrap(out, rail, window, entry) {
+             crate::folder_column::give_way();
+          } else {
+-            crate::folder_column::wrap(out, rail, window, cx, |slot, index| {
++            let mut list = crate::folder_column::List::Div(out);
++            crate::folder_column::wrap(&mut list, rail, window, cx, |slot, index| {
+                draw(slot, rail, index, window, cx)
+             });
+          }
+@@ -305,6 +365,9 @@ fn draw(
+    let Some(original) = ORIGINAL.get() else {
+       return false;
+    };
++   let _left = panic::catch_unwind(|| crate::hidden_servers::leave_out(rail, index))
++      .ok()
++      .flatten();
+    // SAFETY: the list calls the drawer with its `Rail`, the window, `cx` and
+    // zero for the three small arguments between, as here inside the list's
+    // render.
+@@ -328,28 +391,42 @@ extern "C" fn item(
+    if !crate::rail_row::drawing() {
+       let _ = panic::catch_unwind(|| crate::rail_row::saw(index, a3, a4, a5, a6));
+    }
+-   let hidden = panic::catch_unwind(|| crate::folder_column::hide(rail, index))
++   let left = panic::catch_unwind(|| crate::hidden_servers::leave_out(rail, index))
+       .ok()
+       .flatten();
+-   // SAFETY: the trampoline runs the original with Phoenix's arguments.
+-   let returned = unsafe { original(out, rail, index, a3, a4, a5, a6, a7) };
++   let drawn = if matches!(left, Some(crate::hidden_servers::Left::Out)) {
++      usize::MAX
++   } else {
++      index
++   };
++   let hidden = panic::catch_unwind(|| crate::folder_column::hide(rail, drawn))
++      .ok()
++      .flatten();
++   // SAFETY: the trampoline runs the original with Phoenix's arguments, but
++   // for the index of a hidden entry.
++   let returned = unsafe { original(out, rail, drawn, a3, a4, a5, a6, a7) };
+    drop(hidden);
++   drop(left);
+    if index == HOME && !returned.is_null() {
+       let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+          if crate::folder_toggle::wants_home() {
+             crate::folder_toggle::listen_home(returned);
+          }
+-         decorate(returned);
++         decorate(returned, false);
++      }));
++   } else if LAST.load(Ordering::Acquire) && !returned.is_null() {
++      let _ = panic::catch_unwind(AssertUnwindSafe(|| {
++         if crate::hidden_servers::is_last(rail, index) {
++            decorate(returned, true);
++         }
+       }));
+    }
+    returned
+ }
+ 
+-/// Puts Home's element, which `sret` holds, in a column above the buttons, or
+-/// before them in the server row.
+-fn decorate(sret: *mut RawAnyElement) {
++fn decorate(sret: *mut RawAnyElement, last: bool) {
+    let buttons = BUTTONS.lock().unwrap_or_else(PoisonError::into_inner);
+-   if buttons.is_empty() {
++   if buttons.iter().all(|button| button.last != last) {
+       return;
+    }
+    let (row, gap) = (crate::rail_row::drawing(), chrome_px(GAP_PX));
+@@ -361,20 +438,18 @@ fn decorate(sret: *mut RawAnyElement) {
+       s.set(s.at.align_items, ALIGN_CENTER);
+       if row {
+          crate::rail_row::beside_home(s);
++      } else if last {
++         s.length(s.at.size[0], gpui::W_FULL);
++         s.length(s.at.padding[0], scaled(GAP_PX));
+       } else {
+          s.length(s.at.padding[2], scaled(GAP_PX));
+       }
+    });
+-   // SAFETY: moves Home's element out of `sret`, which gets it back or the
+-   // column holding it.
+-   let mut home = unsafe { ptr::read(sret) };
+-   if !push_any(&mut column, &mut home) {
+-      // SAFETY: puts back the element read above, which nothing took.
+-      unsafe { ptr::write(sret, home) };
++   if last && !gpui::supports_push_any() || !last && !take_in(&mut column, sret) {
+       return;
+    }
+    let mut first = true;
+-   for button in buttons.iter() {
++   for button in buttons.iter().filter(|button| button.last == last) {
+       match button.look {
+          Look::Icon(_) | Look::Counts => {
+             if let Some(mut entry) = entry(button) {
+@@ -393,8 +468,27 @@ fn decorate(sret: *mut RawAnyElement) {
+       }
+    }
+    drop(buttons);
++   if last && !take_in(&mut column, sret) {
++      return;
++   }
+    write_any(column, sret);
+-   crate::health::slot_drawn(phoenix_runtime::MountSlot::ServerList);
++   crate::health::slot_drawn(if last {
++      phoenix_runtime::MountSlot::ServerListEnd
++   } else {
++      phoenix_runtime::MountSlot::ServerList
++   });
++}
++
++fn take_in(column: &mut RawDiv, sret: *mut RawAnyElement) -> bool {
++   // SAFETY: moves the entry's element out of `sret`, which gets it back or
++   // the column holding it.
++   let mut drawn = unsafe { ptr::read(sret) };
++   if push_any(column, &mut drawn) {
++      return true;
++   }
++   // SAFETY: puts back the element read above, which nothing took.
++   unsafe { ptr::write(sret, drawn) };
++   false
+ }
+ 
+ fn entry(button: &Button) -> Option<RawAnyElement> {
+@@ -411,7 +505,7 @@ fn entry(button: &Button) -> Option<RawAnyElement> {
+       s.lengths(&s.at.corner_radii, scaled(ENTRY_RADIUS_PX));
+       s.set(s.at.justify_content, JUSTIFY_CENTER);
+       s.set(s.at.align_items, ALIGN_CENTER);
+-      s.solid_background(color_to_hsla(palette.bg_surface, None));
++      s.solid_background(color_to_hsla(palette.icon, Some(FILL)));
+       if button.look.presses() {
+          s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
+       }
+@@ -423,7 +517,7 @@ fn entry(button: &Button) -> Option<RawAnyElement> {
+       gpui::hover_background(
+          &mut entry,
+          &format!("sunbird-server-list-entry-{}", button.id),
+-         color_to_hsla(palette.bg_surface.mix(palette.text, 0.10), None),
++         color_to_hsla(palette.icon, Some(FILL_OVER)),
+       );
+       modal::listen_mouse_down(&mut entry, button.id as *mut u8, &PRESS_VTBL);
+    } else {
+diff --git a/crates/runtime/src/folder_files.rs b/crates/runtime/src/folder_files.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c774fab47d1396f17a28b20744e982d7db67562c
+--- /dev/null
++++ b/crates/runtime/src/folder_files.rs
+@@ -0,0 +1,43 @@
++
++use std::sync::{
++   Mutex,
++   PoisonError,
++};
++
++use crate::{
++   UiRefusal,
++   own_urls::FOLDER_PICTURE,
++};
++
++const MODULE: &str = "sidebar";
++const PICTURE: &str = "plumecord:folder-picture";
++
++static PICKED: Mutex<Option<String>> = Mutex::new(None);
++
++pub fn owns(plugin: &str, name: &str) -> bool {
++   plugin == MODULE && name == PICTURE
++}
++
++pub fn pick() -> Result<bool, UiRefusal> {
++   let platform = crate::platform().ok_or(UiRefusal::NotOnThisPlatform)?;
++   let picked = platform.pick_picture()?;
++   let any = picked.is_some();
++   *PICKED.lock().unwrap_or_else(PoisonError::into_inner) = picked;
++   Ok(any)
++}
++
++pub fn read() -> Option<String> {
++   let picked = PICKED
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .take()?;
++   serde_json::to_string(&picked).ok()
++}
++
++pub fn forget(plugin: &str, key: &str) -> bool {
++   let ours = plugin == MODULE && key.starts_with(FOLDER_PICTURE);
++   if ours && let Some(platform) = crate::platform() {
++      platform.forget_picture(key);
++   }
++   ours
++}
+diff --git a/crates/sigs/src/locate/folder_icon.rs b/crates/sigs/src/locate/folder_icon.rs
+index eb5d82aea40d07d52e7c22ce9bcd761fe46ca757..bd2ac014607f169dbd66d2617ca586183f86a1cb 100644
+--- a/crates/sigs/src/locate/folder_icon.rs
++++ b/crates/sigs/src/locate/folder_icon.rs
+@@ -727,7 +727,7 @@ fn push_sizes(ix: &Index<'_>, push: usize) -> Found<(usize, usize)> {
+ /// The one call `img(&str)` hands its string and a frame slot that writes
+ /// `bytes` through the slot. x86-64 also passes the string to the element
+ /// state's constructor, which writes another size.
+-fn source_from_str(ix: &Index<'_>, img_new: usize, bytes: usize) -> Found<usize> {
++pub(super) fn source_from_str(ix: &Index<'_>, img_new: usize, bytes: usize) -> Found<usize> {
+    let isa = ix.isa;
+    let (Some(out), Some(ptr), Some(len)) = (isa.slot(), isa.slot_arg(0), isa.slot_arg(1)) else {
+       return Err("no registers for a string".to_owned());
+diff --git a/crates/sigs/src/locate/folder_toggle.rs b/crates/sigs/src/locate/folder_toggle.rs
+index 563b49075cf0d252897b309372cc3f8f429a75e4..2d46918322ffb1f882a9a03dafb4cf47455b179c 100644
+--- a/crates/sigs/src/locate/folder_toggle.rs
++++ b/crates/sigs/src/locate/folder_toggle.rs
+@@ -44,6 +44,7 @@ const PAIR_REACH: usize = 6;
+ /// The most a folder click's listener spans, as built: the open check, the
+ /// store, the flip, the reload and `cx.notify()`.
+ const CLICK_SIZE: usize = 0x100;
++const TABLE_ITEMS: isize = 0x18;
+ 
+ /// Opening and closing a folder through Discord's own code.
+ #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+@@ -86,7 +87,6 @@ pub struct Selected {
+ /// gets the store from it, calls the click's setter and `reload(rail, cx)`,
+ /// and tail calls `cx.notify()`. `reload` opens with the same `client` call and
+ /// store. The arrow keys' setter is the one sibling of the click's that calls
+-/// all the click's callees but one, the analytics report.
+ pub fn folder_toggle(ix: &Index<'_>) -> Found<FolderToggle> {
+    let folders = rail::folders(ix)?;
+    let (Some(set), Some(rail_reg)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
+@@ -103,7 +103,7 @@ pub fn folder_toggle(ix: &Index<'_>) -> Found<FolderToggle> {
+    Ok(FolderToggle {
+       client,
+       store: store(ix, reload, client)?,
+-      set_open: sibling(ix, flip)?,
++      set_open: setter(ix, flip, &folders, reload)?,
+       reload,
+    })
+ }
+@@ -167,6 +167,37 @@ fn store(ix: &Index<'_>, reload: usize, client: usize) -> Found<Store> {
+    ))
+ }
+ 
++fn setter(ix: &Index<'_>, flip: usize, folders: &Folders, reload: usize) -> Found<usize> {
++   let shared = sibling(ix, flip);
++   let Ok(flipped) = ix.func(flip) else {
++      return shared;
++   };
++   let calls = flipped.calls();
++   let (&[set, report], false) = (&calls[..], shared.is_ok()) else {
++      return shared;
++   };
++   let arrows = ix
++      .func(set)?
++      .flat_callers()
++      .iter()
++      .filter(|func| func.start != flip)
++      .filter(|func| {
++         let calls = func.calls();
++         [folders.contains, set, reload]
++            .iter()
++            .all(|callee| calls.contains(callee))
++            && !calls.contains(&report)
++      })
++      .count();
++   if arrows == 1 {
++      Ok(set)
++   } else {
++      Err(format!(
++         "{arrows} functions besides the click set folders through {set:#x}"
++      ))
++   }
++}
++
+ /// The function that calls every one of `flip`'s callees but one.
+ fn sibling(ix: &Index<'_>, flip: usize) -> Found<usize> {
+    let callees = |func: &Func<'_>| func.calls().into_iter().collect::<BTreeSet<_>>();
+@@ -185,6 +216,49 @@ fn sibling(ix: &Index<'_>, flip: usize) -> Found<usize> {
+    only(found, "the folder setter beside the click's")
+ }
+ 
++pub fn open_count(ix: &Index<'_>) -> Found<isize> {
++   let contains = ix.func(rail::folders(ix)?.contains)?;
++   let set = ix.isa.arg(0).ok_or("no register for the open folders")?;
++   let counted = contains
++      .flat_steps()
++      .iter()
++      .take_while(|step| !flow::calls(step))
++      .find_map(|step| empty(ix, step, set));
++   counted
++      .filter(|&at| at == TABLE_ITEMS)
++      .ok_or_else(|| "the open folders are not counted before they are searched".to_owned())
++}
++
++fn empty(ix: &Index<'_>, step: &Step, set: Reg) -> Option<isize> {
++   match step.native {
++      Native::X86(Mnemonic::Cmp) => {
++         let code = ix.image.read(step.at, usize::from(step.len))?;
++         let insn = Decoder::with_ip(64, code, step.at as u64, DecoderOptions::NONE).decode();
++         let whole = insn.memory_size().size() == 8;
++         let zero = insn.op1_kind() == OpKind::Immediate8to64 && insn.immediate8to64() == 0;
++         (insn.op0_kind() == OpKind::Memory
++            && insn.memory_index() == Register::None
++            && insn.memory_base().is_gpr64()
++            && Reg::try_from(insn.memory_base().number()).ok() == Some(set)
++            && whole
++            && zero)
++            .then(|| isize::try_from(insn.memory_displacement64().cast_signed()).ok())?
++      },
++      Native::Arm64(_) => {
++         match step.op {
++            Op::Load {
++               base,
++               offset,
++               size: 8,
++               ..
++            } if base == set => Some(offset),
++            _ => None,
++         }
++      },
++      _ => None,
++   }
++}
++
+ /// [`Selected`], from the folder drawer, which tells whether one of a
+ /// folder's servers is the selected one: it loads the selected id from `Rail`
+ /// beside its tag, then compares each server's id with it.
+diff --git a/crates/sigs/src/locate/rail.rs b/crates/sigs/src/locate/rail.rs
+index cb3331eb28fe8047fb79b4d627e8a17df4c09857..df7f32e158ccc2c3f32570672e86a37c512ff502 100644
+--- a/crates/sigs/src/locate/rail.rs
++++ b/crates/sigs/src/locate/rail.rs
+@@ -28,12 +28,15 @@ use crate::{
+             Scalar,
+          },
+       },
++      copies,
+       framed_steps,
+       image::reads_before_writing,
++      regs_of,
+       rows,
+       selectable,
+       stack_arg,
+       stack_arity,
++      vec_push::VecPush,
+       x86_frame,
+    },
+    one,
+@@ -55,6 +58,7 @@ const LIST_SOURCE: &str = "virtual_list/state.rs";
+ const ENTRY_CALLERS: std::ops::RangeInclusive<usize> = 2..=5;
+ /// `Placement::Right`, where the list has its entries' tooltips open.
+ const RIGHT: u64 = 3;
++const CONFIG_MOST: usize = 0x140;
+ /// What a hashbrown table's control bytes span past its bucket mask: one, and
+ /// a group, 16 bytes with SSE2 on x86-64 and 8 on arm64.
+ const fn ctrl_tail(isa: Isa) -> isize {
+@@ -80,6 +84,7 @@ pub struct List {
+    pub borrow:    isize,
+    /// `ListState::remeasure(&self)`, which lays every entry out anew.
+    pub remeasure: usize,
++   pub node:      bool,
+ }
+ 
+ /// Where `Rail` keeps its entries, its tiles and its open folders, which the
+@@ -138,11 +143,10 @@ pub fn item(ix: &Index<'_>) -> Found<usize> {
+ 
+ /// `fn(out: &mut Stateful<Div>, div, name, .., placement: u8, ..) -> out`,
+ /// which gives an entry the tooltip with its name.
+-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+-pub struct Tooltip {
+-   pub entry:     usize,
+-   /// Which argument `placement` is, past the return slot.
+-   pub placement: usize,
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub enum Tooltip {
++   Entry { entry: usize, placement: usize },
++   Call { site: usize, at: usize },
+ }
+ 
+ /// What gives the server list's entries their tooltips.
+@@ -168,11 +172,79 @@ pub fn tooltips(ix: &Index<'_>) -> Found<Vec<Tooltip>> {
+       own
+    };
+    if found.is_empty() {
+-      return Err("nothing gives the server list's entries tooltips".to_owned());
++      return Ok(vec![configured_tooltip(ix, &item)?]);
+    }
+    Ok(found)
+ }
+ 
++fn configured_tooltip(ix: &Index<'_>, item: &Func<'_>) -> Found<Tooltip> {
++   let mut calls = item.calls();
++   calls.sort_unstable();
++   let mut shared = calls
++      .chunk_by(|a, b| a == b)
++      .filter(|same| same.len() > 1)
++      .map(|same| same[0])
++      .collect::<Vec<_>>();
++   shared.dedup();
++   let found = shared
++      .into_iter()
++      .filter_map(|callee| ix.func(callee).ok())
++      .flat_map(|callee| configs_right(ix, &callee))
++      .map(|(site, at)| Tooltip::Call { site, at })
++      .collect::<Vec<_>>();
++   one("the server list's tooltip config", &found)
++}
++
++fn configs_right(ix: &Index<'_>, func: &Func<'_>) -> Vec<(usize, usize)> {
++   let steps = framed_steps(func);
++   let regs = regs_of(ix, &steps);
++   let copied = copies(ix, &steps, &regs);
++   let mut held = Vec::<isize>::new();
++   let mut found = Vec::new();
++   for (index, step) in steps.iter().enumerate() {
++      if let Op::Store {
++         value,
++         base,
++         offset,
++         size: 1,
++      } = step.op
++         && flow::imm_of(value, &regs[index]) == Some(RIGHT)
++         && let Val::Stack(at) = regs[index][usize::from(base)]
++      {
++         held.push(at + offset);
++      }
++      if let Some(copy) = copied.iter().find(|copy| copy.step == index) {
++         if let (Val::Stack(to), Val::Stack(from), Ok(len)) =
++            (copy.dest, copy.src, isize::try_from(copy.len))
++         {
++            let moved = held
++               .iter()
++               .filter(|&&at| (from..from + len).contains(&at))
++               .map(|at| at - from + to)
++               .collect::<Vec<_>>();
++            held.extend(moved);
++         }
++         continue;
++      }
++      let args = [0, 1, 2, 3].map(|n| {
++         match ix.isa.arg(n).map(|reg| regs[index][usize::from(reg)]) {
++            Some(Val::Stack(at)) => Some(at),
++            _ => None,
++         }
++      });
++      if let (Op::Call(_), [Some(_), Some(_), Some(_), Some(config)]) = (step.op, args) {
++         found.extend(
++            held
++               .iter()
++               .filter_map(|at| usize::try_from(at - config).ok())
++               .filter(|&at| at < CONFIG_MOST)
++               .map(|at| (step.at, at)),
++         );
++      }
++   }
++   found
++}
++
+ fn placed_tooltips(ix: &Index<'_>, drawers: &[Func<'_>]) -> Found<Vec<Tooltip>> {
+    let mut found = Vec::new();
+    for placement in [3, 4] {
+@@ -189,7 +261,7 @@ fn placed_tooltips(ix: &Index<'_>, drawers: &[Func<'_>]) -> Found<Vec<Tooltip>>
+             .all(|caller| placed_right(ix, caller, placement).contains(&entry))
+          {
+             crate::locate::entry_hookable(ix, entry)?;
+-            found.push(Tooltip { entry, placement });
++            found.push(Tooltip::Entry { entry, placement });
+          }
+       }
+    }
+@@ -242,6 +314,38 @@ pub fn list(ix: &Index<'_>) -> Found<List> {
+       .callers()
+       .one("the server list render's caller")?;
+    let this = ix.isa.slot_arg(0).ok_or("no register for self")?;
++   let first = ix.isa.arg(0).ok_or("no register for the first argument")?;
++   let mut methods = list_methods(ix, render, this)?;
++   let node = methods.is_empty() && ix.isa != Isa::Aarch64;
++   if node {
++      methods = list_methods(ix, render, first)?;
++   }
++   let mut fields = methods.iter().map(|m| (m.0, m.1)).collect::<Vec<_>>();
++   fields.sort_unstable();
++   fields.dedup();
++   let (field, borrow) = one("the server list's list field", &fields)?;
++   let found = ix
++      .source(LIST_SOURCE)
++      .iter()
++      .filter(|func| {
++         borrows(ix, func.start).is_some_and(|(offset, mutable, state)| {
++            mutable && offset == borrow && clears(ix, &func.steps(), state)
++         })
++      })
++      .map(|func| func.start)
++      .collect::<Vec<usize>>();
++   let remeasure = one("the server list's remeasure", &found)?;
++   crate::locate::entry_hookable(ix, render)?;
++   Ok(List {
++      render,
++      field,
++      borrow,
++      remeasure,
++      node,
++   })
++}
++
++fn list_methods(ix: &Index<'_>, render: usize, this: Reg) -> Found<Vec<(isize, isize, usize)>> {
+    let first = ix.isa.arg(0).ok_or("no register for the first argument")?;
+    // `first = &self.field`, then a call with it.
+    let mut field_arg = None;
+@@ -268,28 +372,7 @@ pub fn list(ix: &Index<'_>) -> Found<List> {
+          }
+       },
+    );
+-   let mut fields = methods.iter().map(|m| (m.0, m.1)).collect::<Vec<_>>();
+-   fields.sort_unstable();
+-   fields.dedup();
+-   let (field, borrow) = one("the server list's list field", &fields)?;
+-   let found = ix
+-      .source(LIST_SOURCE)
+-      .iter()
+-      .filter(|func| {
+-         borrows(ix, func.start).is_some_and(|(offset, mutable, state)| {
+-            mutable && offset == borrow && clears(ix, &func.steps(), state)
+-         })
+-      })
+-      .map(|func| func.start)
+-      .collect::<Vec<usize>>();
+-   let remeasure = one("the server list's remeasure", &found)?;
+-   crate::locate::entry_hookable(ix, render)?;
+-   Ok(List {
+-      render,
+-      field,
+-      borrow,
+-      remeasure,
+-   })
++   Ok(methods)
+ }
+ 
+ /// [`Folders`], from the entry drawer and the folder drawer, the one function
+@@ -344,6 +427,150 @@ pub fn folder_transition(ix: &Index<'_>) -> Found<usize> {
+    })
+ }
+ 
++#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
++pub struct Drops {
++   pub setter:    usize,
++   pub listeners: usize,
++   pub grow:      usize,
++}
++
++pub fn drops(ix: &Index<'_>) -> Found<Drops> {
++   const SMALL: usize = 0x140;
++   const LISTENER: usize = 0x20;
++   const HANDLE: usize = 0x20;
++   if ix.isa == Isa::Aarch64 {
++      return Err("the server list's drops are read on x86-64 only".to_owned());
++   }
++   let vec = ix.isa.arg(0).ok_or("no register for the first argument")?;
++   let width = ix.image.pointer_width;
++   let own = |target: usize| {
++      ix.func(target).ok().filter(|func| {
++         func.start == target && func.size() <= SMALL && ix.call_sites(target).len() == 1
++      })
++   };
++   let mut setters = Vec::new();
++   for helper in ix
++      .func(list(ix)?.render)?
++      .calls()
++      .into_iter()
++      .filter_map(own)
++   {
++      setters.extend(helper.calls().into_iter().filter_map(own));
++      setters.push(helper);
++   }
++   let wrapper = |setter: &Func<'_>| {
++      setter.steps().iter().find_map(|step| {
++         let Op::Addr { target, .. } = step.op else {
++            return None;
++         };
++         let word = |slot: usize| ix.image.read_usize(target + slot * width);
++         (word(1) == Some(HANDLE) && word(2) == Some(width))
++            .then(|| word(5))?
++            .and_then(|call| ix.func(call).ok())
++      })
++   };
++   let found = setters
++      .iter()
++      .filter_map(|setter| {
++         let steps = setter.steps();
++         let (at, grow) = steps.iter().enumerate().find_map(|(at, step)| {
++            match step.op {
++               Op::Call(grow)
++                  if VecPush::decode(ix, grow)
++                     == Ok(VecPush::Inline {
++                        grow,
++                        size: LISTENER,
++                     }) =>
++               {
++                  Some((at, grow))
++               },
++               _ => None,
++            }
++         })?;
++         let listeners = steps[..at].iter().rev().take(2).find_map(|step| {
++            match step.op {
++               Op::Offset { reg, offset, .. } if reg == vec => usize::try_from(offset).ok(),
++               _ => None,
++            }
++         })?;
++         let [dragged] = constants(ix, setter)[..] else {
++            return None;
++         };
++         let checks = |func: Option<Func<'_>>| {
++            func.is_some_and(|func| constants(ix, &func).contains(&dragged))
++         };
++         let moves = setters
++            .iter()
++            .any(|other| other.start != setter.start && checks(wrapper(other)));
++         (moves && checks(wrapper(setter))).then_some((setter.start, listeners, grow))
++      })
++      .collect::<Vec<_>>();
++   let (setter, listeners, grow) = one("the server list's drop listener", &found)?;
++   crate::locate::entry_hookable(ix, setter)?;
++   Ok(Drops {
++      setter,
++      listeners,
++      grow,
++   })
++}
++
++pub fn entry_height(ix: &Index<'_>) -> Found<usize> {
++   const SMALL: usize = 0x200;
++   if ix.isa != (Isa::X86_64 { win64: true }) {
++      return Err("the server list's heights are read on Windows only".to_owned());
++   }
++   let found = folders(ix)?;
++   let render = list(ix)?.render;
++   let key = ix.isa.arg(1).ok_or("no register for the second argument")?;
++   let mut heights = ix
++      .func(found.contains)?
++      .callers()
++      .iter()
++      .filter(|func| {
++         let steps = func.steps();
++         func.size() <= SMALL
++            && func.callers().iter().any(|caller| caller.start == render)
++            && steps.iter().any(|step| {
++               matches!(step.op, Op::Offset { reg, offset, .. }
++                  if reg == key && offset == found.folder_id)
++            })
++            && steps.iter().any(|step| {
++               matches!(
++                  step.op,
++                  Op::CmpMem { value: u64::MAX, .. } | Op::Cmp { value: u64::MAX, .. }
++               )
++            })
++      })
++      .map(|func| func.start)
++      .collect::<Vec<_>>();
++   heights.sort_unstable();
++   heights.dedup();
++   let height = one("the height of a server list entry", &heights)?;
++   crate::locate::entry_hookable(ix, height)?;
++   Ok(height)
++}
++
++fn constants(ix: &Index<'_>, func: &Func<'_>) -> Vec<[u8; 16]> {
++   use iced_x86::{
++      Decoder,
++      DecoderOptions,
++   };
++   let Some(code) = ix.image.read(func.start, func.size()) else {
++      return Vec::new();
++   };
++   let mut found = Decoder::with_ip(64, code, func.start as u64, DecoderOptions::NONE)
++      .into_iter()
++      .filter(|insn| insn.is_ip_rel_memory_operand() && insn.memory_size().size() == 16)
++      .filter_map(|insn| {
++         let at = usize::try_from(insn.ip_rel_memory_address()).ok()?;
++         ix.image.read(at, 16)?.try_into().ok()
++      })
++      .collect::<Vec<[u8; 16]>>();
++   found.sort_unstable();
++   found.dedup();
++   found
++}
++
+ /// Only x86 can redirect a single call. On arm64 hook the callee itself
+ /// after checking that the drawer is its sole caller.
+ fn drawer_hook<T: std::marker::Copy>(
+@@ -375,6 +602,7 @@ fn drawer_hook<T: std::marker::Copy>(
+ pub enum FolderArea {
+    Wrapper(usize),
+    Closure(usize),
++   Node(usize),
+ }
+ 
+ /// The drawer sizes the server area to height times progress while sliding
+@@ -386,9 +614,20 @@ pub fn folder_area(ix: &Index<'_>) -> Found<FolderArea> {
+          return None;
+       }
+       let steps = found.flat_steps();
++      if ix.isa == (Isa::X86_64 { win64: true }) && captures_area(ix, &steps, ix.isa.arg(1)?, 1) {
++         let more = stack_arity(ix, &found).is_some_and(|n| n > 2)
++            || (2..4)
++               .filter_map(|i| ix.isa.arg(i))
++               .any(|reg| reads_before_writing(ix.isa, Some(ix.image), &steps, reg));
++         Abi::plain(&[Ptr, Ptr])
++            .check(ix, "folder area", target)
++            .ok()?;
++         super::entry_hookable(ix, target).ok()?;
++         return (!more).then_some(FolderArea::Node(site));
++      }
+       let arg = ix.isa.slot_arg(1)?;
+       let (area, args): (_, &'static [_]) = match (
+-         captures_area(ix, &steps, arg),
++         captures_area(ix, &steps, arg, 0),
+          sizes_area(&steps, arg, ix.isa.slot_arg(2)?),
+       ) {
+          (true, false) => (FolderArea::Closure(site), &[Ptr, Ptr]),
+@@ -412,14 +651,18 @@ pub fn folder_area(ix: &Index<'_>) -> Found<FolderArea> {
+ 
+ /// The closure branches on `*args[0]`, then reads one float through each
+ /// of `args[1]` and `args[2]` on the sliding path.
+-fn captures_area(ix: &Index<'_>, steps: &[Step], arg: Reg) -> bool {
++fn captures_area(ix: &Index<'_>, steps: &[Step], arg: Reg, checked: u64) -> bool {
+    let branch = until_written(steps, arg).array_windows().enumerate().find_map(
+       |(at, [load, test, branch])| {
+          let (reg, base, 0) = rows::load(load)? else { return None };
+          let Op::Branch(skip) = branch.op else { return None };
++         if checked != 0 && !matches!(branch.native, Native::X86(iced_x86::Mnemonic::Jne)) {
++            return None;
++         }
+          let flag = matches!(test.op,
+-            Op::CmpMem { base, offset: 0, size: 1, value: 0 }
+-            | Op::Load { base, offset: 0, size: 1, .. } if base == reg
++            Op::CmpMem { base, offset: 0, size: 1, value } if base == reg && value == checked
++         ) || matches!(test.op,
++            Op::Load { base, offset: 0, size: 1, .. } if base == reg && checked == 0
+          );
+          (base == arg && flag).then_some((at + 3, skip))
+       },
+@@ -1448,7 +1691,7 @@ mod tests {
+             0xF3, 0x0F, 0x10, 0x3B, // movss xmm7, [rbx]
+             0xC3, // done: ret
+          ];
+-         check(code, |ix, steps| captures_area(ix, steps, 8))
++         check(code, |ix, steps| captures_area(ix, steps, 8, 0))
+       };
+       assert!(matches(16));
+       assert!(!matches(24));

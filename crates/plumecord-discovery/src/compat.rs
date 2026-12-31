@@ -230,12 +230,15 @@ struct Restart {
     at: u64,
     #[serde(default)]
     asked: bool,
+    #[serde(default)]
+    here: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Restarted {
     Unasked,
     Asked,
+    Here,
 }
 
 fn unix_secs(time: SystemTime) -> u64 {
@@ -257,9 +260,18 @@ pub fn note_restart(
         version,
         at: unix_secs(at),
         asked: how == Restarted::Asked,
+        here: how == Restarted::Here,
     })
     .map_err(std::io::Error::other)?;
     std::fs::write(home.join(RESTART), bytes)
+}
+
+#[must_use]
+pub fn restarted_here(home: &Path) -> bool {
+    std::fs::read(home.join(RESTART))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Restart>(&bytes).ok())
+        .is_some_and(|restart| restart.here)
 }
 
 #[must_use]
@@ -274,6 +286,8 @@ pub fn take_restart(home: &Path, versions: &[Version], now: SystemTime) -> Optio
         && unix_secs(now).abs_diff(restart.at) <= RESTART_WINDOW.as_secs();
     recent.then_some(if restart.asked {
         Restarted::Asked
+    } else if restart.here {
+        Restarted::Here
     } else {
         Restarted::Unasked
     })

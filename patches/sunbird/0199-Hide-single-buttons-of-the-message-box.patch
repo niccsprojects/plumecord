@@ -1,0 +1,245 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 00:00:00 +0100
+Subject: [PATCH 199/201] Hide single buttons of the message box
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/composer.rs        | 37 ++++++++++++++++
+ crates/runtime-desktop/src/composer/first.rs  | 44 +++++++++++++++++--
+ crates/runtime-desktop/src/js/ui.rs           | 11 +++--
+ .../src/role_colors/composer.rs               | 10 +++--
+ crates/sigs/src/locate/composer.rs            |  6 ++-
+ 5 files changed, 97 insertions(+), 11 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/composer.rs b/crates/runtime-desktop/src/composer.rs
+index d623ca1929289fd620a42c7d66dc7c2e49033819..ba435edb8b672ed7feb41add259af3065087b9c3 100644
+--- a/crates/runtime-desktop/src/composer.rs
++++ b/crates/runtime-desktop/src/composer.rs
+@@ -159,6 +159,43 @@ pub fn hide_gift(hide: bool) -> bool {
+    true
+ }
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++#[repr(u8)]
++pub enum BarButton {
++   Gif      = 1,
++   Stickers = 2,
++   Apps     = 4,
++}
++
++impl BarButton {
++   pub fn named(name: &str) -> Option<Self> {
++      match name {
++         "composer.gif" => Some(Self::Gif),
++         "composer.stickers" => Some(Self::Stickers),
++         "composer.apps" => Some(Self::Apps),
++         _ => None,
++      }
++   }
++}
++
++pub fn hides_buttons() -> bool {
++   #[cfg(windows)]
++   {
++      first::hooked()
++   }
++   #[cfg(not(windows))]
++   {
++      false
++   }
++}
++
++pub fn hide_buttons(hidden: impl Iterator<Item = BarButton>) {
++   #[cfg(windows)]
++   first::hide(hidden);
++   #[cfg(not(windows))]
++   drop(hidden);
++}
++
+ /// DM sidebar rows `phoenix.ui.hide` takes by name.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum Row {
+diff --git a/crates/runtime-desktop/src/composer/first.rs b/crates/runtime-desktop/src/composer/first.rs
+index f611b0e58d3f0cb32edaebd91ba4ad435ff87b2d..482249b21e837cc890725818de168b00d1d8174f 100644
+--- a/crates/runtime-desktop/src/composer/first.rs
++++ b/crates/runtime-desktop/src/composer/first.rs
+@@ -1,11 +1,18 @@
+ use std::{
+    cell::Cell,
+    panic,
+-   sync::OnceLock,
++   sync::{
++      OnceLock,
++      atomic::{
++         AtomicU8,
++         Ordering,
++      },
++   },
+ };
+ 
+ use phoenix_hook::image::Image;
+ 
++use super::BarButton;
+ use crate::gpui::{
+    self,
+    RawAnyElement,
+@@ -31,6 +38,7 @@ struct Row {
+ }
+ 
+ static ROW: OnceLock<Row> = OnceLock::new();
++static HIDDEN: AtomicU8 = AtomicU8::new(0);
+ 
+ thread_local! {
+    static RENDERS: Cell<[usize; 2]> = const { Cell::new([0; 2]) };
+@@ -67,6 +75,17 @@ pub fn hooked() -> bool {
+    ROW.get().is_some()
+ }
+ 
++pub fn hide(buttons: impl Iterator<Item = BarButton>) {
++   let bits = buttons.fold(0, |bits, button| bits | 1 << button as u8);
++   if HIDDEN.swap(bits, Ordering::Relaxed) != bits {
++      crate::accessories::invalidate_discord_windows();
++   }
++}
++
++fn hides(kind: u8) -> bool {
++   kind < 8 && HIDDEN.load(Ordering::Relaxed) & 1 << kind != 0
++}
++
+ unsafe fn lookup_detour(registry: usize, kind: *const u8) -> Slot {
+    let row = ROW.wait();
+    // SAFETY: forwards the lookup's own arguments, the second the loop's kind.
+@@ -74,9 +93,19 @@ unsafe fn lookup_detour(registry: usize, kind: *const u8) -> Slot {
+    if kind == GIFT {
+       DRAWN.set(false);
+    }
+-   if slot.found.to_le_bytes()[0] == NONE || kind > GIF {
++   if slot.found.to_le_bytes()[0] == NONE {
+       return slot;
+    }
++   if kind > GIF {
++      return if hides(kind) {
++         Slot {
++            render: nothing as *const () as usize,
++            ..slot
++         }
++      } else {
++         slot
++      };
++   }
+    let mut renders = RENDERS.get();
+    renders[usize::from(kind)] = slot.render;
+    RENDERS.set(renders);
+@@ -91,6 +120,10 @@ const fn leads(kind: u8, narrow: bool, drawn: bool) -> bool {
+    !drawn && (kind != GIFT || !narrow)
+ }
+ 
++const unsafe extern "C" fn nothing(_: usize, _: usize, _: usize, _: usize) -> RawAnyElement {
++   RawAnyElement::NONE
++}
++
+ unsafe extern "C" fn gift(
+    pane: usize,
+    context: usize,
+@@ -112,7 +145,12 @@ unsafe fn draw(kind: u8, pane: usize, context: usize, window: usize, cx: usize)
+    let (drawn, narrow) = unsafe {
+       let render = std::mem::transmute::<usize, RenderFn>(RENDERS.get()[usize::from(kind)]);
+       let narrow = std::ptr::with_exposed_provenance::<u8>(context + ROW.wait().narrow).read();
+-      (render(pane, context, window, cx), narrow != 0)
++      let drawn = if hides(kind) {
++         RawAnyElement::NONE
++      } else {
++         render(pane, context, window, cx)
++      };
++      (drawn, narrow != 0)
+    };
+    if leads(kind, narrow, DRAWN.get()) {
+       ahead(drawn)
+diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
+index cf38c9bba35f3ef73250593abafbffb262bf3acb..14c7f12ab34eb435ae4b0e638374f58273617b61 100644
+--- a/crates/runtime-desktop/src/js/ui.rs
++++ b/crates/runtime-desktop/src/js/ui.rs
+@@ -469,7 +469,7 @@ pub fn render_accessories(
+ /// The plugin API name registering `place`'s decorations.
+ const fn api_name(place: Place) -> &'static str {
+    match place {
+-      Place::Members | Place::Profiles => "addMemberDecoration",
++      Place::Members | Place::Profiles | Place::Names => "addMemberDecoration",
+       Place::Headers => "addMessageHeaderDecoration",
+       Place::Channels => "addChannelDecoration",
+    }
+@@ -2582,10 +2582,13 @@ fn hide<'js>(ctx: &Ctx<'js>, plugin: &str, id: &str) -> rquickjs::Result<Functio
+       "composer.gift" => hold_handle(ctx, plugin, Hold::HiddenGift),
+       "dm.call" => hold_handle(ctx, plugin, Hold::HiddenCalls),
+       _ => {
+-         let Some(row) = crate::composer::Row::named(id) else {
++         let hold = crate::composer::Row::named(id)
++            .map(Hold::HiddenRow)
++            .or_else(|| crate::composer::BarButton::named(id).map(Hold::HiddenButton));
++         let Some(hold) = hold else {
+             return noop_handle(ctx);
+          };
+-         hold_handle(ctx, plugin, Hold::HiddenRow(row))
++         hold_handle(ctx, plugin, hold)
+       },
+    }
+ }
+@@ -3189,6 +3192,7 @@ fn add_server_list_button<'js>(
+                   id,
+                   label,
+                   look: Look::Pill,
++                  last: false,
+                });
+             }
+             Ok(())
+@@ -3208,6 +3212,7 @@ fn add_server_list_button<'js>(
+       id,
+       label,
+       look: Look::Pill,
++      last: false,
+    });
+    Ok(remove)
+ }
+diff --git a/crates/runtime-desktop/src/role_colors/composer.rs b/crates/runtime-desktop/src/role_colors/composer.rs
+index a885293d3d6cfcbeb277c2bcf72e8ad9ebb9454c..75fd4e5a1775c1b0c83b1b9e881ea72192b34d2e 100644
+--- a/crates/runtime-desktop/src/role_colors/composer.rs
++++ b/crates/runtime-desktop/src/role_colors/composer.rs
+@@ -93,9 +93,13 @@ unsafe extern "C" fn tooltip_detour(fields: *const u64) -> *mut c_void {
+       // is initialized only when its tag is Some.
+       unsafe {
+          if fields.read() == 1 {
+-            color = super::Label::Member(fields.add(1).read(), fields.add(2).read())
+-               .color()
+-               .map(|role| super::mention(role, 0));
++            let user = fields.add(2).read();
++            color = super::name_color(
++               super::Label::Member(fields.add(1).read(), user),
++               user,
++               Some(0),
++            )
++            .map(|color| color >> 8);
+          }
+       }
+    }
+diff --git a/crates/sigs/src/locate/composer.rs b/crates/sigs/src/locate/composer.rs
+index 2f73e311e324a90d931ba21cb65d3753f0c7ee19..815f6b5b38f2a84d5390b1333f129eafaabe3d3d 100644
+--- a/crates/sigs/src/locate/composer.rs
++++ b/crates/sigs/src/locate/composer.rs
+@@ -226,12 +226,14 @@ fn none_store(ix: &Index<'_>, steps: &[Step], regs: &[Regs], after: usize) -> Fo
+ /// render functions of the Nitro, Shop and Quests rows.
+ pub fn dm_rows(ix: &Index<'_>) -> Found<DmRows> {
+    let area = ix.source("area_rows.rs");
+-   let area_starts: Vec<usize> = area.iter().map(|func| func.start).collect();
++   let named = super::mosaic::naming(ix, b"home-nav-row");
++   let area = || area.iter().chain(named.iter());
++   let area_starts: Vec<usize> = area().map(|func| func.start).collect();
+    if area_starts.is_empty() {
+       return Err("no area_rows.rs functions found".to_owned());
+    }
+    let mut first_callees = Vec::new();
+-   for func in area.iter() {
++   for func in area() {
+       if let Some(callee) = func.calls().first().copied()
+          && !first_callees.contains(&callee)
+       {

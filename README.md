@@ -91,7 +91,7 @@ In Discord the features sit in other groups than in the lists here. Type a featu
 </details>
 
 <details>
-<summary><b>Messages</b> (32)</summary>
+<summary><b>Messages</b> (34)</summary>
 
 | Feature | What it does |
 |---|---|
@@ -103,6 +103,8 @@ In Discord the features sit in other groups than in the lists here. Type a featu
 | **Ctrl+Enter to send** | <kbd>Enter</kbd> starts a new line, <kbd>Ctrl</kbd>+<kbd>Enter</kbd> sends |
 | **Translate** | Translate messages, and your own before you send them |
 | **Character counter** | See how long your message is while you write it |
+| **Plain link paste** | A link pasted over selected text replaces the text |
+| **Message preview** | See your message as it will look before you send it |
 | **Custom commands** | Save texts as tags and send them with your own slash commands |
 | **Jump to** | Right-click a channel or DM to jump to its first or last message |
 | **Jump to top** | An arrow over the chat that jumps to its first message |
@@ -217,29 +219,36 @@ In Discord the features sit in other groups than in the lists here. Type a featu
 </details>
 
 <details>
-<summary><b>Voice and streaming</b> (10)</summary>
+<summary><b>Voice and streaming</b> (13)</summary>
 
 | Feature | What it does |
 |---|---|
 | **Call timer** | How long you've been in the call |
 | **Stay in calls** | Discord no longer removes you from calls when you're idle |
+| **Ignore calls** | Calls from people or groups you pick don't ring |
 | **Double-click to join** | Join voice channels only with a double-click |
 | **Voice indicator** | An icon after the name of anyone in voice |
 | **Full size stream preview** | See what someone is streaming before you join |
 | **Music panel** | What's playing, with buttons, above your name |
 | **Lyrics** | Words that follow the song, from the Music panel |
 | **Spotify tweaks** | Spotify keeps playing while you talk in voice |
+| **Your own sounds** | Play your own files instead of Discord's sounds, or turn some off |
 | **Secret ringtone** | Calls always ring with one of Discord's two secret ringtones |
 | **Game activity button** | A button next to Mute that shows or hides the game you play |
+| **Idle time** | Choose when Discord sets you idle, or never |
 
 </details>
 
 <details>
-<summary><b>People and servers</b> (23)</summary>
+<summary><b>People and servers</b> (32)</summary>
 
 | Feature | What it does |
 |---|---|
 | **Show usernames** | Usernames before nicknames in chat |
+| **Private names** | Give people a name that only you see |
+| **Role colors everywhere** | Role colors in mentions, reactions, polls and voice |
+| **Name colors** | A steady color for names without a role color |
+| **Time zones** | See what time it is for the people you pick |
 | **Badges from other mods** | Shows badges people have in Vencord and other mods |
 | **Fix unknown mentions** | Names instead of `@unknown-user` |
 | **Expand roles** | Profiles show every role right away |
@@ -258,15 +267,20 @@ In Discord the features sit in other groups than in the lists here. Type a featu
 | **New server defaults** | Your notification settings for every server you join |
 | **Timeout duration** | See how long someone's timeout still lasts |
 | **Server info** | A server's owner, age, boosts and more in one place |
+| **Permissions viewer** | See who may do what, and which role gives it |
 | **Show paused invites** | See when a server has paused its invites |
 | **Friend and server counts** | Friends online or your server count under Home |
 | **Mark all as read** | A button that marks every server as read |
 | **Collapse channel list** | Fold the channel list away with a button or <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>B</kbd> |
+| **Better folders** | Open folders in a bar of their own, and close by themselves |
+| **Plain folder icons** | Closed folders show a folder, not four small server icons |
+| **Own folder icons** | Give a folder a picture or an emoji of your own |
+| **Hide servers** | Right-click a server or folder to hide it from the list |
 
 </details>
 
 <details>
-<summary><b>Privacy and filters</b> (8)</summary>
+<summary><b>Privacy and filters</b> (9)</summary>
 
 | Feature | What it does |
 |---|---|
@@ -274,6 +288,7 @@ In Discord the features sit in other groups than in the lists here. Type a featu
 | **Clean links** | Remove tracking from links you send and receive |
 | **Anonymous file names** | Others see a new name instead of your file's name |
 | **Keep apps out of Discord** | Games and apps on your PC can't connect to Discord |
+| **Streamer mode while you stream** | Turns on Discord's streamer mode when you share your screen |
 | **Block keywords** | Hide messages that contain words you choose |
 | **Hide blocked messages** | Messages from blocked people disappear completely |
 | **Blur NSFW** | Blur media in age-restricted channels until you point at it |
@@ -282,11 +297,12 @@ In Discord the features sit in other groups than in the lists here. Type a featu
 </details>
 
 <details>
-<summary><b>Less clutter</b> (7)</summary>
+<summary><b>Less clutter</b> (8)</summary>
 
 | Feature | What it does |
 |---|---|
 | **Hide Nitro and Shop** | Removes Nitro, Shop, Quests and the Gift button |
+| **Hide message box buttons** | Gift, GIF, sticker and Apps buttons, each on its own |
 | **Hide request badges** | Removes the counts for requests and Nitro offers |
 | **Plain profiles** | No Nitro colors on other people's profiles |
 | **Fewer animations** | Messages appear and disappear without fading |

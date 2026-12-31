@@ -86,10 +86,81 @@ fn joined(units: &[Unit]) -> String {
     text.trim_end().to_owned()
 }
 
+struct Word {
+    text: String,
+    wide: f32,
+    start: u32,
+}
+
+impl Word {
+    fn push(&mut self, letter: char) {
+        self.wide += if wide(letter) { 1.0 } else { 0.46 };
+        self.text.push(letter);
+    }
+}
+
+const fn wide(letter: char) -> bool {
+    matches!(letter, '\u{2e80}'..='\u{9fff}' | '\u{ac00}'..='\u{d7ff}' | '\u{f900}'..='\u{faff}' | '\u{ff00}'..='\u{ff60}')
+}
+
 impl Line {
     #[must_use]
     pub fn text(&self) -> String {
         joined(&self.units)
+    }
+
+    #[must_use]
+    pub fn part(&self, at: u32, room: f32) -> (String, Option<u32>) {
+        let words = self.words();
+        let whole: f32 = words.iter().map(|word| word.wide).sum();
+        if whole <= room {
+            return (self.text(), None);
+        }
+        let share = whole / (whole / room).ceil();
+        let mut parts: Vec<(u32, String, f32)> = Vec::new();
+        for word in words {
+            match parts.last_mut() {
+                Some((_, text, wide))
+                    if *wide + word.wide / 2.0 <= share && *wide + word.wide <= room =>
+                {
+                    text.push_str(&word.text);
+                    *wide += word.wide;
+                }
+                _ => parts.push((word.start, word.text, word.wide)),
+            }
+        }
+        let now = parts
+            .iter()
+            .rposition(|(start, ..)| *start <= at)
+            .unwrap_or(0);
+        let next = parts.get(now + 1).map(|(start, ..)| *start);
+        let text = parts.swap_remove(now).1.trim().to_owned();
+        (text, next)
+    }
+
+    fn words(&self) -> Vec<Word> {
+        let mut words: Vec<Word> = Vec::new();
+        let mut open = false;
+        for unit in &self.units {
+            let long = u64::from(unit.end.saturating_sub(unit.start));
+            let letters = unit.text.chars().count().max(1) as u64;
+            let ends = (!unit.joined && !unit.text.ends_with(char::is_whitespace)).then_some(' ');
+            for (at, letter) in (0..).zip(unit.text.chars().chain(ends)) {
+                let space = letter.is_whitespace();
+                if !(space || open && !wide(letter)) {
+                    words.push(Word {
+                        text: String::new(),
+                        wide: 0.0,
+                        start: unit.start + u32::try_from(long * at / letters).unwrap_or(0),
+                    });
+                }
+                if let Some(word) = words.last_mut() {
+                    word.push(letter);
+                }
+                open = !space && !wide(letter);
+            }
+        }
+        words
     }
 
     #[must_use]

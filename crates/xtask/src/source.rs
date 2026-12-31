@@ -14,17 +14,19 @@ const ENGINE: &str = "vendor/sunbird";
 const PATCHED: &str = "target/sunbird-tree";
 const ANDROID: &str = "web/plugins/frida-gadget-*";
 pub const REPOSITORY: &str = "https://github.com/niccsprojects/plumecord";
-pub const PORTED: [&str; 25] = [
+pub const PORTED: [&str; 27] = [
     "block-keywords",
     "call-timer",
     "dearrow",
     "favorite-anything",
     "game-activity-toggle",
+    "ignore-calls",
     "member-count",
     "message-latency",
     "new-guild-settings",
     "no-blocked-messages",
     "reverse-image-search",
+    "role-color-everywhere",
     "send-timestamps",
     "server-list-indicators",
     "session-notifier",

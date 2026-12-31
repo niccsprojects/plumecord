@@ -104,6 +104,7 @@ impl TryFrom<u32> for Hook {
 enum Held {
     Commands { _command: Command },
     Count { colors: bool, _switch: Switch },
+    PlainLinks { _switch: Switch },
 }
 
 struct Running {
@@ -363,6 +364,13 @@ fn count(colors: bool) -> Result<Held, Unavailable> {
 fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
     match toggle {
         Toggle::CharacterCounter => count(colors()),
+        Toggle::NoMaskedUrlPaste => take("plain-link-paste")
+            .map(|switch| Held::PlainLinks { _switch: switch })
+            .map_err(|_| {
+                "the place where links are pasted was not found in this Discord version, so it \
+                 stays as it is"
+                    .into()
+            }),
         Toggle::CustomCommands => declare_command(
             Hook::Manage.into(),
             MANAGE,

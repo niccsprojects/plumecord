@@ -83,10 +83,7 @@ fn line(index: u32, person: &Person) -> Result<Node, UiError> {
         height: AVATAR,
     }))?;
     mark(&picture, "round");
-    let row = Node::create(
-        Hook::RolePerson(index).into(),
-        &parts::row(Space::Md, false),
-    )?;
+    let row = Node::create(Hook::Row(index).into(), &parts::row(Space::Md, false))?;
     mark(&row, "press");
     mark(&row, "row");
     row.insert(&picture, None);

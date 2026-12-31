@@ -48,7 +48,10 @@ const SITES: &[Site] = &[
     },
     Site {
         domains: &["instagram.com", "threads.net", "threads.com"],
-        params: &["xmt", "slof"],
+        params: &[
+            "xmt", "slof", "cnvx", "igsi", "evlk", "stkn", "rpxt", "srtk", "dlrf", "xtok", "vrfl",
+            "obrf", "exln", "psln", "cplk", "mdxt",
+        ],
     },
     Site {
         domains: &["facebook.com", "fb.watch"],

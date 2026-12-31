@@ -1,7 +1,7 @@
 use plumecord_manifest::{Backend, Index, Module, Status, Toggle};
 
 const SHORT: usize = 3;
-const ALSO_CALLED: [(&str, &str); 13] = [
+const ALSO_CALLED: [(&str, &str); 15] = [
     (
         "DesktopThemes",
         "wallpaper engine background dark mode custom css",
@@ -15,6 +15,11 @@ const ALSO_CALLED: [(&str, &str); 13] = [
     ("CustomTimestamps", "clock 24 hour 12 date seconds"),
     ("RelationshipNotifier", "unfriend removed kicked"),
     ("DisableCallIdle", "afk"),
+    (
+        "CustomSounds",
+        "notification sound ringtone mute mp3 soundpack",
+    ),
+    ("CustomIdle", "afk away timeout"),
     ("CollapseChannels", "hide"),
     ("SessionNotifier", "security hacked"),
     ("NewGuildSettings", "mute"),

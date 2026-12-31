@@ -13,6 +13,7 @@ mod markup;
 mod menus;
 mod names;
 mod options;
+mod private_names;
 mod rules;
 mod saving;
 mod versions;

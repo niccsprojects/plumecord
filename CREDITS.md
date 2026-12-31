@@ -11,6 +11,7 @@ Most features in Plumecord started as someone else's plugin, and the engine unde
 | Anonymous file names | anonymise-file-names | sh-ayu, amaanq, RedBoardDev |
 | Badges from other mods | global-badges | iFlex0x, wolfieeeeeeee |
 | Better forwards | send-and-forget | amaanq |
+| Better folders | better-folders | bilgi42 |
 | Block Discord analytics | no-telemetry | Toxin.Zero, Fluxenite |
 | Block keywords | block-keywords | Toxin.Zero |
 | Blur NSFW | blur-nsfw | toxin.zero |
@@ -32,13 +33,17 @@ Most features in Plumecord started as someone else's plugin, and the engine unde
 | GIF names | gif-names | vimjoyer |
 | GIF shuffle | gif-shuffle | amaanq |
 | Hide blocked messages | no-blocked-messages | Nachtasyl |
+| Hide message box buttons | hide-composer-buttons | mantikafasi |
 | Hide Nitro and Shop | no-ads | Jack |
 | Hide request badges | no-pending-count | 0Allu |
+| Idle time | custom-idle | sodaqs |
+| Ignore calls | ignore-calls | Prarambha369 |
 | Keep deleted and edited messages | message-logger | amaanq, edit diffs after Equicord's MessageLogger by justjxke and f3tch |
 | Mark all as read | read-all | acasamit, toxin.zero |
 | Member count | member-count | acasamit |
 | Message click actions | taptap | mantikafasi |
 | Message delay | message-latency | amaanq |
+| Message preview | preview-message | DarkPhilosophy |
 | More quick reactions | more-quick-reactions | MLB-11 |
 | New login alerts | session-notifier | andruhan123YT, after Vencord's BetterSessions by amia |
 | New server defaults | new-guild-settings | RedBoardDev |
@@ -47,9 +52,11 @@ Most features in Plumecord started as someone else's plugin, and the engine unde
 | Friend and server counts | server-list-indicators | hadros, after Vencord's ServerListIndicators by Rini |
 | Paste GIFs | gif-paste | Sunbird contributors |
 | Plain profiles | no-profile-themes | amaanq |
+| Private names | edit-users | Bilgi, after Vencord's EditUsers by Vendicated |
 | Quick delete | quick-delete | UX-ZERO, amaanq |
 | Reverse image search | reverse-image-search | Lil Poop |
 | ReviewDB | reviewdb | mantikafasi |
+| Role colors everywhere | role-color-everywhere | 403Denied, nrmu |
 | Send timestamps | send-timestamps | amaanq |
 | Show or hide embeds | unsuppress-embeds | hakuxyz, amaanq |
 | Show usernames | show-me-your-name | vimjoyer |
@@ -81,7 +88,9 @@ These plugins also hold code translated to Rust, texts, lists or drawings of the
 | Message delay | message-latency | Vencord's MessageLatency | arHSM |
 | New server defaults | new-guild-settings | Equicord's NewGuildSettings | Glitchy, Nuckyz, carince, Mopi, GabiRP |
 | Hide blocked messages | no-blocked-messages | Equicord's NoBlockedMessages | rushii, Samu, jamesbt365, Elvyra, Etorix |
+| Ignore calls | ignore-calls | Equicord's IgnoreCalls | TheArmagan, thororen |
 | Reverse image search | reverse-image-search | Vencord's ReverseImageSearch | Vendicated, Nuckyz |
+| Role colors everywhere | role-color-everywhere | Vencord's RoleColorEverywhere | KingFish, lewisakura, AutumnVN, Kyuuhachi, jamesbt365 |
 | Send timestamps | send-timestamps | Vencord's SendTimestamps | Vendicated, GGTyler, Grzesiek11 |
 | Friend and server counts | server-list-indicators | Vencord's ServerListIndicators | Rini |
 | New login alerts | session-notifier | Vencord's BetterSessions | amia |
@@ -109,6 +118,7 @@ Translate's language lists and the player scripts of Better YouTube embeds and Q
 | Character counter | CharacterCounter | thororen, creations |
 | Client theme | ClientTheme | Nuckyz |
 | Better code blocks | ShikiCodeblocks | Vap0r1ze |
+| Better folders | BetterFolders | juby, AutumnVN, Nuckyz |
 | Better sessions | BetterSessions | amia |
 | Better settings | BetterSettings | Kyuuhachi |
 | Copy file contents | CopyFileContents | Obsidian, Nuckyz |
@@ -139,12 +149,15 @@ Translate's language lists and the player scripts of Better YouTube embeds and Q
 | One ping per DM | OnePingPerDM | ProffDea |
 | Owner crown | ForceOwnerCrown | D3SOX, Nickyux |
 | Paste stickers | StickerPaste | Im_Banana |
+| Permissions viewer | PermissionsViewer | Nuckyz, Vendicated, list of permissions after Sunbird's permissions-viewer by yuax, mantikafasi and nrmu |
 | Pictures in mentions | MentionAvatars | Vendicated, SerStars |
+| Plain link paste | NoMaskedUrlPaste | CatNoir |
 | Platform icons | PlatformIndicators | kemo, sunnie, Nuckyz, Vendicated |
 | Quick mention | QuickMention | kemo |
 | Quick reply | QuickReply | fawn, Vendicated, pylix |
 | Quieter Spotify embeds | FixSpotifyEmbeds | Vendicated |
 | Removal alerts | RelationshipNotifier | nick |
+| Plain folder icons | PlainFolderIcon | botato |
 | Reply timestamps | ReplyTimestamp | Kyuuhachi |
 | Round status dots | ColorSighted | lewisakura |
 | Search engine | ReplaceGoogleSearch | Moxxie, Ethan |
@@ -154,6 +167,7 @@ Translate's language lists and the player scripts of Better YouTube embeds and Q
 | Show likely spammers | iLoveSpam | botato, Nyako |
 | Show hidden channels | ShowHiddenChannels | BigDuck, Average React Enjoyer, D3SOX, Vendicated, Nuckyz, Nickyux, rini |
 | Show paused invites | ShowHiddenThings | Dolfies |
+| Streamer mode while you stream | StreamerModeOn | icedmarina |
 | More avatar zoom | UnlockedAvatarZoom | nakoyasha |
 | Typing tweaks | TypingTweaks | zt, sadan, showing yourself after Equicord by MrDiamond |
 | Upload with one click | BetterUploadButton | fawn, Vendicated |
@@ -180,6 +194,7 @@ Clean links uses the list of [ClearURLs Rules](https://github.com/ClearURLs/Rule
 | Export messages | ExportMessages | veygax, dat_insanity |
 | Find reply | FindReply | newwares |
 | Hide messages | HideMessages | yash |
+| Hide servers | HideServers | bep, Panniku |
 | Jump to | JumpTo | Samwich, thororen |
 | Keep deleted and edited messages, edit diffs | MessageLogger | justjxke, f3tch |
 | Keyword notify | KeywordNotify, parts of Sunbird's keyword-notify | camila314, x3rt, benjas333, faukah, amaanq |
@@ -188,14 +203,18 @@ Clean links uses the list of [ClearURLs Rules](https://github.com/ClearURLs/Rule
 | Message log window and ghost pings | MessageLoggerEnhanced | Syncxv, Key |
 | Message tooltips | MessageLinkTooltip | Kyuuhachi |
 | More tags on names | MoreUserTags | Cyn, TheSun, RyanCaoDev, LordElias, AutumnVN, Hen, meowabyte |
+| Name colors | IrcColors, CustomUserColors | Grzesiek11, jamesbt365, mochienya |
 | Notification title | NotificationTitle | Kyuuhachi |
 | Open links in apps | OpenInApp | Vendicated, surgedevs |
+| Own folder icons | CustomFolderIcons | sadan |
 | Pin without asking | BypassPinPrompt | thororen |
 | Plain message links | NormalizeMessageLinks | bb010g |
 | Preview any link | ShowMessageEmbeds | Suffocate |
 | Keep apps out of Discord | NoRPC | Cynosphere |
 | Reply ping control | ReplyPingControl | ant0n, MrDiamond, keircn |
 | Silence users | SilenceUsers | dka |
+| Time zones | Timezones | Aria, creations |
+| Your own sounds | CustomSounds, parts of Sunbird's custom-sounds | ScattrdBlade, TheKodeToad, Bilgi |
 | Zip preview | ZipPreview | justjxke |
 
 ## BetterDiscord

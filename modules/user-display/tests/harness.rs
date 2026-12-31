@@ -242,3 +242,35 @@ scenario!(the_first_permission_that_fits_names_the_tag, |app| {
         assert_eq!(tag(app, Decoration::MessageHeader, 1_001), text);
     }
 });
+
+fn restart_with(app: &App, key: &str, text: &str) {
+    let mut stored = serde_json::from_str(&app.stored()).unwrap_or_else(|_| json!({}));
+    stored[key] = json!(text);
+    app.restart_storing(&stored.to_string());
+}
+
+scenario!(unreadable_time_zones_are_left_alone, |app| {
+    person(app, HER, false);
+    app.setting("Timezones").switch(true);
+    restart_with(app, "timeZones", "{\"1\":\"Asia/Tokyo\"");
+    app.menu_row(MenuTarget::User, "Time Zone").press(HER);
+    assert!(!app.page_open());
+    assert_eq!(
+        app.toasts().last().map(String::as_str),
+        Some("Your saved time zones can't be read, so nothing was changed")
+    );
+    assert!(app.stored().contains("Asia/Tokyo\\\"\""));
+});
+
+scenario!(unreadable_colors_are_left_alone, |app| {
+    person(app, HER, false);
+    app.setting("IrcColors").switch(true);
+    restart_with(app, "nameColors", "{\"1\":\"#123456\"");
+    app.menu_row(MenuTarget::User, "Name Color").press(HER);
+    assert!(!app.page_open());
+    assert_eq!(
+        app.toasts().last().map(String::as_str),
+        Some("Your saved colors can't be read, so nothing was changed")
+    );
+    assert!(app.stored().contains("123456\\\"\""));
+});
