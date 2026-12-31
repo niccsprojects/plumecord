@@ -249,6 +249,7 @@ fn restart_with(app: &App, key: &str, text: &str) {
     app.restart_storing(&stored.to_string());
 }
 
+#[cfg(windows)]
 scenario!(unreadable_time_zones_are_left_alone, |app| {
     person(app, HER, false);
     app.setting("Timezones").switch(true);

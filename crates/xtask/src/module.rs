@@ -12,7 +12,7 @@ use crate::reach::{check_reach, declared, implied, mentioned};
 use crate::sunbird::{io_err, root, with_patched_at};
 
 const HARNESS: &str = "tools/module-harness";
-const BESIDE: [&str; 1] = ["message-latency"];
+const BESIDE: [&str; 2] = ["edit-users", "message-latency"];
 
 fn has_unsafe(text: &str) -> bool {
     text.split(|c: char| !(c.is_alphanumeric() || c == '_'))
