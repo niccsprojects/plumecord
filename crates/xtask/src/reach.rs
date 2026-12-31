@@ -8,7 +8,7 @@ use wasmparser::{ComponentTypeRef, Parser, Payload};
 use crate::XtaskError;
 use crate::sunbird::io_err;
 
-const INTERFACES: [(&str, Option<Grant>); 23] = [
+const INTERFACES: [(&str, Option<Grant>); 24] = [
     ("types", None),
     ("entities", None),
     ("host", None),
@@ -21,6 +21,7 @@ const INTERFACES: [(&str, Option<Grant>); 23] = [
     ("commands", None),
     ("regex", None),
     ("json", None),
+    ("sounds", None),
     ("gateway", Some(Grant::Gateway)),
     ("stores", Some(Grant::Gateway)),
     ("rewrite", Some(Grant::Rewrite)),
