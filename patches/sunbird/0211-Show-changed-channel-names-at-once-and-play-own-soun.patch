@@ -1,0 +1,1027 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 00:00:00 +0100
+Subject: [PATCH 211/211] Show changed channel names at once and play own
+ sounds in winter
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/custom_sounds.rs   |  36 ++-
+ crates/runtime-desktop/src/demand.rs          |   5 +
+ crates/runtime-desktop/src/edge.rs            |   1 +
+ crates/runtime-desktop/src/hidden_channels.rs | 100 +++++++-
+ crates/runtime-desktop/src/kept_channels.rs   | 124 ++++++++++
+ crates/runtime-desktop/src/lib.rs             |  10 +-
+ crates/runtime-desktop/src/message_cards.rs   |   1 +
+ crates/runtime-desktop/src/music.rs           |   2 +-
+ crates/runtime-desktop/src/plain_names.rs     |   3 +-
+ crates/runtime-desktop/src/redraw.rs          |   2 +
+ crates/runtime-desktop/src/unread_badge.rs    |  33 ---
+ crates/sigs/src/locate.rs                     |  19 ++
+ crates/sigs/src/locate/channel_rows.rs        | 226 ++++++++++++++++++
+ crates/sigs/src/locate/hidden_channels.rs     |  61 ++++-
+ crates/sigs/src/located.rs                    |  13 +-
+ 15 files changed, 575 insertions(+), 61 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/kept_channels.rs
+ delete mode 100644 crates/runtime-desktop/src/unread_badge.rs
+ create mode 100644 crates/sigs/src/locate/channel_rows.rs
+
+diff --git a/crates/runtime-desktop/src/custom_sounds.rs b/crates/runtime-desktop/src/custom_sounds.rs
+index 41ac347b..8d13bf1c 100644
+--- a/crates/runtime-desktop/src/custom_sounds.rs
++++ b/crates/runtime-desktop/src/custom_sounds.rs
+@@ -439,11 +439,11 @@ mod named {
+          .then(|| served(bytes.ptr as usize, false))
+          .flatten();
+       let (index, _) = sound(std::str::from_utf8(name).ok()?).ok()?;
+-      let slot = lock(&SLOTS).get(usize::from(index))?.clone();
++      let slots = lock(&SLOTS);
++      let index = usize::from(index);
+       Some(Heard {
+-         name:   own.or(slot.clean),
+-         volume: slot
+-            .change
++         name:   own.or(slots.get(index)?.clean),
++         volume: super::chosen(super::SOUNDS.get()?, &slots, index)
+             .map_or(1.0, |change| f32::from(change.percent) / 100.0),
+       })
+    }
+@@ -696,6 +696,21 @@ fn wave_header(bytes: &[u8]) -> bool {
+    false
+ }
+ 
++fn plain(sounds: &[Sound], index: usize) -> Option<usize> {
++   let (pack, name) = short(&sounds[index].name).split_once('_')?;
++   match pack {
++      "asmr" | "bit" | "bop" | "ducky" | "halloween" | "lofi" | "winter" => {
++         sounds.iter().position(|sound| short(&sound.name) == name)
++      },
++      _ => None,
++   }
++}
++
++fn chosen(sounds: &[Sound], slots: &[Slot], index: usize) -> Option<Change> {
++   let change = |at: usize| slots.get(at)?.change.clone();
++   change(index).or_else(|| change(plain(sounds, index)?))
++}
++
+ /// What to hand back for the sound at `name`, marking it loaded.
+ fn replacement(name: *const u8, len: usize) -> Option<&'static [u8]> {
+    if name.is_null() || len > 64 {
+@@ -703,14 +718,17 @@ fn replacement(name: *const u8, len: usize) -> Option<&'static [u8]> {
+    }
+    // SAFETY: the loader passes a `&str` it formatted, live for the call.
+    let name = unsafe { slice::from_raw_parts(name, len) };
+-   let index = SOUNDS
+-      .get()?
++   let sounds = SOUNDS.get()?;
++   let index = sounds
+       .binary_search_by(|sound| sound.name.as_bytes().cmp(name))
+       .ok()?;
+    let mut slots = lock(&SLOTS);
+-   let slot = slots.get_mut(index)?;
+-   slot.loaded = true;
+-   let clip = slot.change.as_ref().and_then(|change| change.clip.clone());
++   for at in [Some(index), plain(sounds, index)].into_iter().flatten() {
++      if let Some(slot) = slots.get_mut(at) {
++         slot.loaded = true;
++      }
++   }
++   let clip = chosen(sounds, &slots, index).and_then(|change| change.clip);
+    drop(slots);
+    clip.as_ref().map(Clip::serve)
+ }
+diff --git a/crates/runtime-desktop/src/demand.rs b/crates/runtime-desktop/src/demand.rs
+index d1b03883..dbb6fde3 100644
+--- a/crates/runtime-desktop/src/demand.rs
++++ b/crates/runtime-desktop/src/demand.rs
+@@ -70,6 +70,9 @@ pub static MOVING_PICTURES: Place = Place::new("moving_pictures", crate::moving_
+ #[cfg(windows)]
+ pub static MEMBER_EDGE: Place = Place::new("member_edge", crate::edge::install);
+ #[cfg(windows)]
++pub static MOUSE_MOVES: Place =
++   Place::new("mouse_moves", |_, ix| crate::music::pointer::install(ix));
++#[cfg(windows)]
+ pub static MUSIC: Place = Place::new("music", crate::music::install);
+ #[cfg(windows)]
+ pub static MUTED_BADGE: Place = Place::new("muted_badge", crate::muted_badge::install);
+@@ -107,6 +110,8 @@ pub static ALL: &[&Place] = &[
+    #[cfg(windows)]
+    &MEMBER_EDGE,
+    #[cfg(windows)]
++   &MOUSE_MOVES,
++   #[cfg(windows)]
+    &MUSIC,
+    #[cfg(windows)]
+    &MUTED_BADGE,
+diff --git a/crates/runtime-desktop/src/edge.rs b/crates/runtime-desktop/src/edge.rs
+index 24a5a354..ea63ea20 100644
+--- a/crates/runtime-desktop/src/edge.rs
++++ b/crates/runtime-desktop/src/edge.rs
+@@ -159,6 +159,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+ }
+ 
+ pub fn ready() -> bool {
++   crate::demand::MOUSE_MOVES.ask();
+    ORIGINAL.get().is_some()
+       && crate::elements::supported()
+       && pointer::sees_moves()
+diff --git a/crates/runtime-desktop/src/hidden_channels.rs b/crates/runtime-desktop/src/hidden_channels.rs
+index fdd35e67..1e959f3b 100644
+--- a/crates/runtime-desktop/src/hidden_channels.rs
++++ b/crates/runtime-desktop/src/hidden_channels.rs
+@@ -61,13 +61,17 @@ use crate::{
+       zoomed,
+    },
+    health::lock,
++   kept_channels,
+    mana_theme::{
+       self,
+       color_to_hsla,
+    },
+    members::MIN_SNOWFLAKE,
+    modal,
+-   over_chat::Held,
++   over_chat::{
++      self,
++      Held,
++   },
+ };
+ 
+ type ListFn = unsafe extern "C" fn(usize, usize, u64, usize, usize, usize, usize) -> usize;
+@@ -95,6 +99,21 @@ type PaneFn = unsafe extern "C" fn(usize, u64, usize);
+ type JumpFn = unsafe extern "C" fn(usize, u64, usize, usize);
+ type BurstsFn = unsafe extern "C" fn(*mut RawAnyElement, usize, bool) -> *mut RawAnyElement;
+ type TickFn = unsafe extern "C" fn(usize, usize, bool);
++type DueFn = unsafe fn(usize) -> When;
++type NowFn = unsafe extern "C" fn(usize) -> u64;
++
++#[repr(C)]
++#[derive(Clone, Copy)]
++struct When {
++   set: usize,
++   at:  u64,
++}
++
++struct Looked {
++   change: u64,
++   now:    Option<u64>,
++   at:     Instant,
++}
+ 
+ const OFF: u8 = 0;
+ const ALL: u8 = 1;
+@@ -115,6 +134,9 @@ const STILL_SHOWN: Duration = Duration::from_mins(10);
+ const SETTLES: Duration = Duration::from_millis(500);
+ const REDRAWN: Duration = Duration::from_secs(2);
+ const MADE_AGAIN: Duration = Duration::from_secs(90);
++const LOOKS: Duration = Duration::from_secs(1);
++const LOOKS_BEHIND: Duration = Duration::from_secs(10);
++const MOST_TOLD: usize = 64;
+ 
+ const CHANNEL_ROWS: std::ops::RangeInclusive<u8> = 5..=6;
+ 
+@@ -225,7 +247,8 @@ static WANTED: AtomicU8 = AtomicU8::new(OFF);
+ static EYE: AtomicBool = AtomicBool::new(false);
+ static USED: AtomicBool = AtomicBool::new(false);
+ static CHANGE: AtomicU64 = AtomicU64::new(0);
+-static TOLD: Mutex<BTreeMap<usize, u64>> = Mutex::new(BTreeMap::new());
++static TOLD: Mutex<BTreeMap<usize, Looked>> = Mutex::new(BTreeMap::new());
++static DUE: OnceLock<(DueFn, NowFn)> = OnceLock::new();
+ static AWAY: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+ 
+ static ANY: AtomicBool = AtomicBool::new(false);
+@@ -408,6 +431,19 @@ unsafe fn hook(image: &Image<'static>, found: &HiddenChannels, row: usize) -> Op
+          let _ = CALLS.bursts.set(original);
+       }
+    }
++   if let Some(due) = found.due {
++      // SAFETY: forwarded from the caller, the locator read the whole function.
++      if let Some(original) =
++         unsafe { crate::hook::<DueFn>(image, due.func, due_detour as *const () as usize, WHAT) }
++      {
++         // SAFETY: it takes what the refresh gives it, one word.
++         let now = unsafe { crate::arity::known::<NowFn>(due.now) };
++         let _ = DUE.set((original, now));
++      }
++   }
++   if DUE.get().is_none() {
++      log::warn!("{WHAT}: a changed list shows when Discord next looks at it");
++   }
+    Some(())
+ }
+ 
+@@ -456,9 +492,9 @@ pub fn hold(shown: Option<(&str, Shown)>, away: Vec<u64>) {
+       log::info!("hidden channels: put away in {servers} servers");
+    }
+    if changed || moved && kind != OFF {
+-      CHANGE.fetch_add(1, Ordering::AcqRel);
+-   }
+-   if changed || moved || looks {
++      rebuild();
++   } else if moved || looks {
++      kept_channels::outdate();
+       crate::channels::redraw_soon();
+    }
+ }
+@@ -610,8 +646,7 @@ fn release(channels: &[u64]) {
+       }
+    }
+    drop(listed);
+-   CHANGE.fetch_add(1, Ordering::AcqRel);
+-   crate::channels::redraw_soon();
++   rebuild();
+ }
+ 
+ unsafe extern "C" fn list_detour(
+@@ -656,13 +691,56 @@ unsafe extern "C" fn list_detour(
+    made
+ }
+ 
++fn rebuild() {
++   CHANGE.fetch_add(1, Ordering::AcqRel);
++   kept_channels::outdate();
++   crate::channels::redraw_soon();
++}
++
+ unsafe extern "C" fn tick_detour(list: usize, cx: usize, force: bool) {
+    let change = CHANGE.load(Ordering::Acquire);
+-   let ours = change != 0 && lock(&TOLD).insert(list, change) != Some(change);
++   // SAFETY: the refresh itself asks for the time first, with this argument.
++   let now = DUE.get().map(|(_, now)| unsafe { now(cx) });
++   let ours = phoenix_runtime::guard!("hidden channels: told", false, {
++      let at = Instant::now();
++      let mut told = lock(&TOLD);
++      if told.len() > MOST_TOLD {
++         told.retain(|_, looked| looked.at.elapsed() < STILL_SHOWN);
++      }
++      let before = told.insert(list, Looked { change, now, at });
++      change != 0 && before.is_none_or(|before| before.change != change)
++   });
+    // SAFETY: Discord's own arguments, and it passes both answers itself.
+    unsafe { (CALLS.tick.wait())(list, cx, force || ours) };
+ }
+ 
++fn looks_again(list: usize) -> Option<u64> {
++   if !USED.load(Ordering::Acquire) {
++      return None;
++   }
++   let wait = if over_chat::front_of_ours().is_some() {
++      LOOKS
++   } else {
++      LOOKS_BEHIND
++   };
++   let told = lock(&TOLD);
++   let looked = told.get(&list)?;
++   let since = looked.at.elapsed() + wait;
++   looked.now?.checked_add(u64::try_from(since.as_millis()).ok()?)
++}
++
++unsafe fn due_detour(list: usize) -> When {
++   let Some((original, _)) = DUE.get() else {
++      return When { set: 0, at: 0 };
++   };
++   // SAFETY: Discord's own argument.
++   let theirs = unsafe { original(list) };
++   match phoenix_runtime::guard!("hidden channels: due", None, looks_again(list)) {
++      Some(at) if theirs.set != 1 || at < theirs.at => When { set: 1, at },
++      _ => theirs,
++   }
++}
++
+ unsafe fn hidden_row(list: *const u8, index: usize) -> bool {
+    let Some(at) = FOUND.get().map(|found| found.hosting) else {
+       return false;
+@@ -1125,8 +1203,7 @@ unsafe extern "C" fn row_detour(
+ fn uncovered() {
+    if !BROKEN.swap(true, Ordering::AcqRel) {
+       log::warn!("hidden channels: a row took no cover, they stay hidden");
+-      CHANGE.fetch_add(1, Ordering::AcqRel);
+-      crate::channels::redraw_soon();
++      rebuild();
+    }
+ }
+ 
+@@ -1203,6 +1280,7 @@ pub fn show(channel: u64, id: u64, page: &PageSpec) -> bool {
+    FRONT.store(PRESSED_FRONT.load(Ordering::Acquire), Ordering::Release);
+    OPEN_IN.store(window, Ordering::Release);
+    OPEN.store(channel, Ordering::Release);
++   kept_channels::outdate();
+    redraw();
+    true
+ }
+@@ -1225,6 +1303,7 @@ fn put_down(id: Option<u64>) -> Option<u64> {
+    OPEN.store(0, Ordering::Release);
+    drop(page);
+    modal::forget_panel_actions(gone);
++   kept_channels::outdate();
+    redraw();
+    Some(gone)
+ }
+@@ -1805,6 +1884,7 @@ mod tests {
+          item:    0,
+          preload: 0,
+          tick:    0,
++         due:     None,
+          pane:    0,
+          jump:    0,
+          bursts:  None,
+diff --git a/crates/runtime-desktop/src/kept_channels.rs b/crates/runtime-desktop/src/kept_channels.rs
+new file mode 100644
+index 00000000..fb5649a6
+--- /dev/null
++++ b/crates/runtime-desktop/src/kept_channels.rs
+@@ -0,0 +1,124 @@
++use std::{
++   cell::RefCell,
++   ffi::c_void,
++   mem,
++   sync::{
++      OnceLock,
++      atomic::{
++         AtomicU64,
++         Ordering,
++      },
++   },
++};
++
++use phoenix_hook::image::Image;
++
++use crate::redraw::{
++   self,
++   EntityId,
++   Target,
++};
++
++type ModelFn = unsafe extern "C" fn(*const EntityId, *mut c_void) -> *mut u8;
++type RebuildFn = unsafe extern "C" fn(*mut u8);
++
++struct Hooked {
++   model:   ModelFn,
++   rebuild: RebuildFn,
++   offset:  usize,
++}
++
++const MOST_LISTS: usize = 16;
++
++static HOOKED: OnceLock<Hooked> = OnceLock::new();
++static REDRAWS: AtomicU64 = AtomicU64::new(0);
++
++thread_local! {
++   static BUILT: RefCell<Vec<(EntityId, u64)>> = const { RefCell::new(Vec::new()) };
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = match crate::located::CHANNEL_ROWS.get(ix) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("kept channels: {err}, a changed name shows when Discord builds its row");
++         return;
++      },
++   };
++   if let Err(err) = crate::arity::calls::<RebuildFn>(image, found.rebuild) {
++      log::warn!("kept channels: {err}");
++      return;
++   }
++   // SAFETY: runs from `prepare` before Discord's threads. The locator checked
++   // that the closure takes its own data and the App, which are passed on, and
++   // that the method takes the list alone.
++   let (model, rebuild) = unsafe {
++      (
++         crate::hook::<ModelFn>(
++            image,
++            found.model,
++            model_detour as *const () as usize,
++            "kept channels: hook failed",
++         ),
++         crate::arity::known::<RebuildFn>(found.rebuild),
++      )
++   };
++   if let Some(model) = model {
++      let _ = HOOKED.set(Hooked {
++         model,
++         rebuild,
++         offset: found.offset,
++      });
++      log::info!("kept channels: hooked @ {:#x}", found.model);
++   }
++}
++
++#[track_caller]
++pub fn outdate() {
++   if HOOKED.get().is_some() {
++      REDRAWS.fetch_add(1, Ordering::AcqRel);
++      redraw::invalidate(&[Target::ChannelRows]);
++   }
++}
++
++fn is_outdated(list: EntityId) -> bool {
++   if !redraw::has_drawn() {
++      return false;
++   }
++   let redraws = REDRAWS.load(Ordering::Acquire);
++   let outdated = BUILT
++      .try_with(|built| {
++         let mut built = built.borrow_mut();
++         if let Some((_, seen)) = built.iter_mut().find(|(known, _)| *known == list) {
++            return (mem::replace(seen, redraws) != redraws).then_some(true);
++         }
++         if built.len() == MOST_LISTS {
++            built.remove(0);
++         }
++         built.push((list, redraws));
++         Some(redraws != 0)
++      })
++      .ok()
++      .flatten();
++   if outdated.is_some() {
++      redraw::register(Target::ChannelRows, list);
++   }
++   outdated == Some(true)
++}
++
++unsafe extern "C" fn model_detour(list: *const EntityId, app: *mut c_void) -> *mut u8 {
++   let hooked = HOOKED.wait();
++   // SAFETY: Discord's own arguments.
++   let model = unsafe { (hooked.model)(list, app) };
++   // SAFETY: the closure's data starts with the list's id, which the original
++   // just looked up.
++   if !model.is_null()
++      && phoenix_runtime::guard!("kept channels", false, is_outdated(unsafe { list.read() }))
++   {
++      // SAFETY: the original found the list alive on this thread and gave its
++      // field at this offset. The method only renews the numbers of the rows in
++      // that field, in place.
++      unsafe { (hooked.rebuild)(model.sub(hooked.offset)) };
++   }
++   model
++}
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index c8898883..74a42577 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -201,6 +201,8 @@ mod idle_timeout;
+ mod js;
+ #[cfg(windows)]
+ mod jump_links;
++#[cfg(windows)]
++mod kept_channels;
+ #[cfg(x86_desktop)]
+ mod kept_rows;
+ #[cfg(target_os = "macos")]
+@@ -355,7 +357,6 @@ mod toolbar;
+ mod up_arrow;
+ #[cfg(windows)]
+ mod typing_line;
+-mod unread_badge;
+ mod user_link;
+ mod user_panel;
+ #[cfg(windows)]
+@@ -825,7 +826,7 @@ pub fn prepare(home: &Path) -> Result<(usize, usize), Error> {
+    discord_version::read_date(&ix);
+    let missed = located::critical_misses();
+    if !missed.is_empty() {
+-      located::save();
++      located::save(false);
+       let missed = missed.join(", ");
+       let _ = GATE.set(Err(missed.clone()));
+       return Err(Error::UnsupportedBuild(missed));
+@@ -922,12 +923,13 @@ pub fn prepare(home: &Path) -> Result<(usize, usize), Error> {
+       #[cfg(arm64_desktop)]
+       feature("headers", || headers::arm64::install(&image, &ix));
+    }
+-   feature("unread_badge", || unread_badge::install(&image, &ix));
+    feature("account_badge", || account_badge::install(&image, &ix));
+    feature("counts", || counts::install(&image, &ix));
+    feature("server_tooltip", || server_tooltip::install(&image, &ix));
+    #[cfg(x86_desktop)]
+    feature("kept_rows", || kept_rows::install(&image, &ix));
++   #[cfg(windows)]
++   feature("kept_channels", || kept_channels::install(&image, &ix));
+    feature("member_list_header", || member_header::install(&image, &ix));
+    feature("server_list", || server_list::install(&image, &ix));
+    feature("avatar_viewer", || avatar_viewer::install(&image, &ix));
+@@ -1159,7 +1161,7 @@ pub fn prepare(home: &Path) -> Result<(usize, usize), Error> {
+    }
+    feature("message", || message::install(&ix));
+    health::log_summary();
+-   let locators = located::save();
++   let locators = located::save(health::snapshot().critical_failures().is_empty());
+    // The indexes are tens of MB and nothing reads them after startup.
+    drop(ix);
+    *PREPARED.lock().unwrap_or_else(PoisonError::into_inner) = Some((image, registry?));
+diff --git a/crates/runtime-desktop/src/message_cards.rs b/crates/runtime-desktop/src/message_cards.rs
+index f90f9049..e8ae532c 100644
+--- a/crates/runtime-desktop/src/message_cards.rs
++++ b/crates/runtime-desktop/src/message_cards.rs
+@@ -127,6 +127,7 @@ fn state() -> MutexGuard<'static, State> {
+ }
+ 
+ pub fn ready() -> bool {
++   crate::demand::MOUSE_MOVES.ask();
+    crate::message_alerts::cards_ready()
+       && crate::notices::ready()
+       && gpui::img_ready()
+diff --git a/crates/runtime-desktop/src/music.rs b/crates/runtime-desktop/src/music.rs
+index dc438c1a..e5f3f90f 100644
+--- a/crates/runtime-desktop/src/music.rs
++++ b/crates/runtime-desktop/src/music.rs
+@@ -129,11 +129,11 @@ impl State {
+ }
+ 
+ pub fn install(image: &phoenix_hook::image::Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+-   pointer::install(ix);
+    lyrics::guard::install(image, ix);
+ }
+ 
+ pub fn ready() -> bool {
++   crate::demand::MOUSE_MOVES.ask();
+    crate::demand::MUSIC.ask();
+    #[cfg(x86_desktop)]
+    crate::demand::PICTURE_MARKS.ask();
+diff --git a/crates/runtime-desktop/src/plain_names.rs b/crates/runtime-desktop/src/plain_names.rs
+index f167d2f4..02264e7c 100644
+--- a/crates/runtime-desktop/src/plain_names.rs
++++ b/crates/runtime-desktop/src/plain_names.rs
+@@ -194,7 +194,8 @@ pub fn hold(on: bool, spaced: bool, mut left: Vec<u64>) {
+       CHANGE.fetch_add(1, Ordering::AcqRel);
+    }
+    if switched || on && (respaced || moved) {
+-      crate::channels::redraw_soon();
++      crate::kept_channels::outdate();
++      crate::accessories::invalidate_discord_windows();
+    }
+ }
+ 
+diff --git a/crates/runtime-desktop/src/redraw.rs b/crates/runtime-desktop/src/redraw.rs
+index be1060ca..6af49d88 100644
+--- a/crates/runtime-desktop/src/redraw.rs
++++ b/crates/runtime-desktop/src/redraw.rs
+@@ -41,6 +41,8 @@ pub enum Target {
+    /// Profile popouts and the friends widget, which draw member decorations.
+    Profiles,
+    Channels,
++   #[cfg(windows)]
++   ChannelRows,
+    Reactions,
+    Typing,
+    ServerRail,
+diff --git a/crates/runtime-desktop/src/unread_badge.rs b/crates/runtime-desktop/src/unread_badge.rs
+deleted file mode 100644
+index d1ea4456..00000000
+--- a/crates/runtime-desktop/src/unread_badge.rs
++++ /dev/null
+@@ -1,33 +0,0 @@
+-//! Phoenix's "Enable Unread Message Badge" setting, which counts ignore.
+-//!
+-//! The setting is stored in the notification preferences and read by the badge
+-//! apply, which drops the unread dot when it is off but re-applies every other
+-//! state, so a count still shows on the taskbar. The apply is patched to leave
+-//! the setting in charge of the whole badge (see
+-//! [`phoenix_sigs::locate::badge`]), which also clears an icon the off setting
+-//! no longer wants: the patch makes the apply read `None` where it read the
+-//! count, so the platform setter runs and takes the overlay away.
+-
+-use phoenix_hook::image::Image;
+-use phoenix_sigs::locate;
+-
+-/// Patches the badge apply during [`crate::prepare`].
+-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+-   let patch = match crate::located::UNREAD_BADGE.get(ix) {
+-      Ok(patch) => patch,
+-      Err(err) => {
+-         log::warn!("desktop unread badge: {err}, counts still ignore the setting");
+-         return;
+-      },
+-   };
+-   // SAFETY: runs from `prepare` before Discord's threads execute, and the
+-   // patch is one condition byte, so the instruction is the old or the new one
+-   // whole.
+-   match unsafe { locate::apply_all(image, &[patch], true) } {
+-      Ok(()) => log::info!(
+-         "desktop unread badge: patched the count override at {:#x}",
+-         patch.site
+-      ),
+-      Err(err) => log::warn!("desktop unread badge: patch failed: {err}"),
+-   }
+-}
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 2d42af9d..992c1af7 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -29,6 +29,8 @@ pub mod channel;
+ #[cfg(desktop_locators)]
+ pub mod channel_names;
+ #[cfg(desktop_locators)]
++pub mod channel_rows;
++#[cfg(desktop_locators)]
+ pub mod char_count;
+ #[cfg(desktop_locators)]
+ pub mod chat;
+@@ -1794,6 +1796,23 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "kept channel rows",
++      families: DESKTOP,
++      run:      |ix| {
++         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
++            return Ok("windows only".to_owned());
++         }
++         let found = channel_rows::channel_rows(ix)?;
++         Ok(format!(
++            "{} rebuild {:#x} at {:#x}",
++            hookable(ix, found.model)?,
++            found.rebuild,
++            found.offset
++         ))
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "forum defaults",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/channel_rows.rs b/crates/sigs/src/locate/channel_rows.rs
+new file mode 100644
+index 00000000..065417aa
+--- /dev/null
++++ b/crates/sigs/src/locate/channel_rows.rs
+@@ -0,0 +1,226 @@
++use iced_x86::{
++   Instruction,
++   Mnemonic,
++   OpKind,
++   Register,
++};
++
++use super::mosaic::{
++   callee,
++   insns,
++   moves,
++   words,
++};
++use crate::{
++   Found,
++   index::{
++      Func,
++      Funcs,
++      Index,
++      Isa,
++   },
++};
++
++const LIST: &[u8] = b"discord_desktop_channel_list::mana_list::ChannelListRetained";
++const KEEPER: &str = "ui-state-contract/src/retained.rs";
++const SLOT: usize = size_of::<usize>();
++const WEAK: u64 = 8;
++const TO_TABLE: usize = 80;
++const TO_RENEW: usize = 4;
++const TO_CALL: usize = 3;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct ChannelRows {
++   pub model:   usize,
++   pub rebuild: usize,
++   pub offset:  usize,
++}
++
++pub fn channel_rows(ix: &Index<'_>) -> Found<ChannelRows> {
++   if ix.isa != (Isa::X86_64 { win64: true }) {
++      return Err("the rows of the channel list are found on Windows only".into());
++   }
++   let models = ix
++      .literal(LIST)
++      .iter()
++      .filter_map(|func| Some((func.start, model(ix, func)?)))
++      .collect::<Vec<_>>();
++   let (model, offset) = crate::only(models, "what the channel list reads its rows from")?;
++   words(ix, model, 0)?;
++   let keepers = ix.source(KEEPER);
++   let found = keepers
++      .callers()
++      .callers()
++      .iter()
++      .filter(|func| rebuilds(ix, func, offset, &keepers))
++      .map(|func| func.start)
++      .collect();
++   let rebuild = crate::only(found, "what has every channel row built again")?;
++   super::hookable(ix, model)?;
++   Ok(ChannelRows {
++      model,
++      rebuild,
++      offset,
++   })
++}
++
++fn to_call(body: &[Instruction]) -> Option<&[Instruction]> {
++   body
++      .iter()
++      .position(|insn| insn.mnemonic() == Mnemonic::Call)
++      .map(|at| &body[..at])
++}
++
++fn added(insn: &Instruction) -> Option<(Register, usize)> {
++   let fits = insn.mnemonic() == Mnemonic::Add
++      && insn.op0_kind() == OpKind::Register
++      && insn.op0_register().is_gpr64()
++      && insn.op0_register() != Register::RSP
++      && matches!(
++         insn.op1_kind(),
++         OpKind::Immediate32to64 | OpKind::Immediate8to64
++      );
++   fits
++      .then(|| {
++         Some((
++            insn.op0_register(),
++            usize::try_from(insn.immediate(1)).ok()?,
++         ))
++      })
++      .flatten()
++}
++
++fn reads(body: &[Instruction], register: Register) -> bool {
++   body.iter().any(|insn| {
++      insn.memory_base() == register
++         || insn.memory_index() == register
++         || insn.op_count() > 1
++            && insn.op1_kind() == OpKind::Register
++            && insn.op1_register().full_register() == register
++   })
++}
++
++fn model(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
++   let mut slots = ix.pointers_to(func.start);
++   slots.sort_unstable();
++   let &[call_mut, call] = slots.as_slice() else {
++      return None;
++   };
++   let body = insns(ix, func);
++   let head = to_call(&body)?;
++   let asks = head
++      .iter()
++      .any(|insn| moves(insn, Register::RDX, Register::RCX))
++      && head.iter().any(|insn| {
++         insn.op0_kind() == OpKind::Register && moves(insn, insn.op0_register(), Register::RDX)
++      });
++   let alone = ![Register::R8, Register::R9]
++      .into_iter()
++      .any(|register| reads(head, register));
++   let upgrade = ix.func(callee(&body[head.len()])?).ok()?;
++   if call != call_mut + SLOT || !asks || !alone || !upgrades(ix, &upgrade) {
++      return None;
++   }
++   let kind = body
++      .iter()
++      .position(|insn| insn.mnemonic() == Mnemonic::Pcmpeqb && insn.is_ip_rel_memory_operand())?;
++   let (answer, offset) = body[kind..].iter().find_map(added)?;
++   body[kind..]
++      .iter()
++      .any(|insn| moves(insn, Register::RAX, answer))
++      .then_some(offset)
++}
++
++fn upgrades(ix: &Index<'_>, func: &Func<'_>) -> bool {
++   let body = insns(ix, func);
++   body.windows(2).any(|pair| {
++      let [load, compare] = pair else {
++         return false;
++      };
++      load.mnemonic() == Mnemonic::Mov
++         && load.op0_kind() == OpKind::Register
++         && load.op1_kind() == OpKind::Memory
++         && load.memory_base() == Register::RDX
++         && load.memory_index() == Register::None
++         && load.memory_displacement64() == WEAK
++         && compare.mnemonic() == Mnemonic::Cmp
++         && compare.op0_kind() == OpKind::Register
++         && compare.op0_register() == load.op0_register()
++         && compare.op1_kind() == OpKind::Immediate8to64
++         && compare.immediate(1) == u64::MAX
++   })
++}
++
++fn rebuilds(ix: &Index<'_>, func: &Func<'_>, offset: usize, keepers: &Funcs<'_>) -> bool {
++   let body = insns(ix, func);
++   let Some(head) = to_call(&body) else {
++      return false;
++   };
++   let Some((list, _)) = head.iter().find_map(added).filter(|&(list, by)| {
++      by == offset && head.iter().any(|insn| moves(insn, list, Register::RCX))
++   }) else {
++      return false;
++   };
++   let others = head
++      .iter()
++      .filter(|insn| !moves(insn, list, Register::RCX))
++      .copied()
++      .collect::<Vec<_>>();
++   let alone = ![Register::RCX, Register::RDX, Register::R8, Register::R9]
++      .into_iter()
++      .any(|register| reads(&others, register));
++   let mut tags = body.iter().filter(|insn| {
++      insn.mnemonic() == Mnemonic::Mov
++         && insn.op0_kind() == OpKind::Memory
++         && insn.op1_kind() == OpKind::Immediate32
++         && insn.memory_index() != Register::None
++   });
++   let (Some(tag), None) = (tags.next(), tags.next()) else {
++      return false;
++   };
++   alone
++      && (TO_CALL..body.len()).any(|at| {
++         callee(&body[at])
++            .filter(|_| {
++               body[at - TO_CALL..at]
++                  .iter()
++                  .any(|insn| moves(insn, Register::RCX, list))
++            })
++            .and_then(|apply| ix.func(apply).ok())
++            .is_some_and(|apply| renews(ix, &apply, tag.immediate32(), keepers).is_some())
++      })
++}
++
++fn renews(ix: &Index<'_>, apply: &Func<'_>, tag: u32, keepers: &Funcs<'_>) -> Option<()> {
++   let body = insns(ix, apply);
++   let table = body.iter().take(TO_TABLE).collect::<Vec<_>>();
++   let table = table.windows(2).find_map(|pair| {
++      let [table, entry] = pair else {
++         return None;
++      };
++      (table.mnemonic() == Mnemonic::Lea
++         && table.is_ip_rel_memory_operand()
++         && entry.mnemonic() == Mnemonic::Movsxd
++         && entry.op1_kind() == OpKind::Memory
++         && entry.memory_base() == table.op0_register()
++         && entry.memory_index_scale() == 4)
++         .then(|| usize::try_from(table.ip_rel_memory_address()).ok())
++         .flatten()
++   })?;
++   let entry = ix
++      .image
++      .read(table + usize::try_from(tag).ok()? * 4, 4)
++      .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
++      .map(i32::from_le_bytes)?;
++   let target = table.checked_add_signed(isize::try_from(entry).ok()?)? as u64;
++   let at = body.iter().position(|insn| insn.ip() == target)?;
++   let case = &body[at..body.len().min(at + TO_RENEW)];
++   let one = case.iter().any(|insn| {
++      insn.mnemonic() == Mnemonic::Mov
++         && insn.op0_register() == Register::EDX
++         && insn.op1_kind() == OpKind::Immediate32
++         && insn.immediate32() == 1
++   });
++   let renewed = case.iter().find_map(callee)?;
++   (one && keepers.iter().any(|keeper| keeper.start == renewed)).then_some(())
++}
+diff --git a/crates/sigs/src/locate/hidden_channels.rs b/crates/sigs/src/locate/hidden_channels.rs
+index 625c9ee1..cebeccc6 100644
+--- a/crates/sigs/src/locate/hidden_channels.rs
++++ b/crates/sigs/src/locate/hidden_channels.rs
+@@ -65,6 +65,8 @@ const BODY: usize = 0xE8;
+ const ELEMENT: usize = 0x20;
+ const STEPS_TO_CLICK: usize = 4;
+ const RECORD: [(isize, u8); 6] = [(0, 8), (8, 4), (0xF, 1), (0x10, 1), (0x11, 1), (0x12, 1)];
++const AFTER_REFRESH: usize = 8;
++const DUE: usize = 0x18;
+ const STATE: [(isize, u8); 7] = [(0, 4), (4, 1), (5, 1), (6, 1), (7, 1), (8, 1), (9, 1)];
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+@@ -79,6 +81,12 @@ pub struct Hosting {
+    pub kind:          usize,
+ }
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct Due {
++   pub func: usize,
++   pub now:  usize,
++}
++
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+ pub struct HiddenChannels {
+    pub list:    usize,
+@@ -101,6 +109,7 @@ pub struct HiddenChannels {
+    pub item:    usize,
+    pub preload: usize,
+    pub tick:    usize,
++   pub due:     Option<Due>,
+    pub pane:    usize,
+    pub jump:    usize,
+    pub bursts:  Option<usize>,
+@@ -132,13 +141,15 @@ pub fn hidden_channels(ix: &Index<'_>) -> Found<HiddenChannels> {
+    let hosting = hosting(ix)?;
+    let moves = moves(ix)?;
+    let (signed, account) = account(ix, moves)?;
++   let tick = tick(ix, kept)?;
+    Ok(HiddenChannels {
+       list,
+       kept,
+       hosting,
+       item: item(ix, hosting.id)?,
+       preload: preload(ix)?,
+-      tick: tick(ix, kept)?,
++      tick,
++      due: due(ix, tick),
+       asks,
+       granted: granted(ix, &under)?,
+       collect: collect(ix, asks)?,
+@@ -529,6 +540,54 @@ fn tick(ix: &Index<'_>, kept: usize) -> Found<usize> {
+    )
+ }
+ 
++fn due(ix: &Index<'_>, tick: usize) -> Option<Due> {
++   let &[slot] = ix.pointers_to(tick).as_slice() else {
++      return None;
++   };
++   let func = ix.image.read_usize(slot + AFTER_REFRESH)?;
++   let code = ix.image.read(func, DUE)?;
++   let mut code = Decoder::with_ip(64, code, func as u64, DecoderOptions::NONE).into_iter();
++   let mut field = |register| {
++      code
++         .next()
++         .filter(|insn| {
++            insn.mnemonic() == Mnemonic::Mov
++               && insn.op0_register() == register
++               && insn.op1_kind() == OpKind::Memory
++               && insn.memory_base() == Register::RCX
++               && insn.memory_index() == Register::None
++         })
++         .map(|insn| insn.memory_displacement64())
++   };
++   let (set, at) = (field(Register::RAX)?, field(Register::RDX)?);
++   if at != set + 8 || code.next()?.mnemonic() != Mnemonic::Ret {
++      return None;
++   }
++   let refresh = decoded(ix, &ix.func(tick).ok()?)?;
++   let compares = refresh.iter().any(|insn| {
++      insn.mnemonic() == Mnemonic::Cmp
++         && insn.op0_kind() == OpKind::Memory
++         && insn.memory_displacement64() == set
++         && insn.try_immediate(1).ok() == Some(1)
++   });
++   let asks = refresh
++      .iter()
++      .position(|insn| insn.mnemonic() == Mnemonic::Call)?;
++   let given = refresh[..asks].last()?;
++   let now = &refresh[asks];
++   (compares
++      && given.mnemonic() == Mnemonic::Mov
++      && given.op0_register() == Register::RCX
++      && given.op1_register() == Register::RDX
++      && now.op0_kind() == OpKind::NearBranch64)
++      .then(|| {
++         usize::try_from(now.near_branch_target())
++            .ok()
++            .map(|now| Due { func, now })
++      })
++      .flatten()
++}
++
+ fn account(ix: &Index<'_>, moves: usize) -> Found<(usize, usize)> {
+    let code = decoded(ix, &ix.func(moves)?).ok_or("the question's code is unmapped")?;
+    let signed = code.iter().find_map(|insn| {
+diff --git a/crates/sigs/src/located.rs b/crates/sigs/src/located.rs
+index f66435dd..71a2d0fe 100644
+--- a/crates/sigs/src/located.rs
++++ b/crates/sigs/src/located.rs
+@@ -1284,6 +1284,11 @@ pub static CHANNEL_NAMES: Locator<locate::channel_names::ChannelNames> =
+    Locator::new("channel_names::channel_names", |ix| {
+       locate::channel_names::channel_names(ix, CHANNEL_ROW.get(ix)?.func)
+    });
++#[cfg(windows)]
++pub static CHANNEL_ROWS: Locator<locate::channel_rows::ChannelRows> =
++   Locator::new("channel_rows::channel_rows", |ix| {
++      locate::channel_rows::channel_rows(ix)
++   });
+ pub static FORUM_DEFAULTS: Locator<usize> = Locator::new("forum_defaults::default_view", |ix| {
+    locate::forum_defaults::default_view(ix)
+ });
+@@ -1476,6 +1481,8 @@ static ALL: &[&dyn Prefetch] = &[
+    &STICKER_WAITS,
+    &LINK_PASTE,
+    &CHANNEL_NAMES,
++   #[cfg(windows)]
++   &CHANNEL_ROWS,
+    &FORUM_DEFAULTS,
+    &CHANNEL_MODEL,
+    &LIST_ROW,
+@@ -2170,7 +2177,7 @@ fn keep(name: &'static str, outer: Duration, took: Duration, value: Option<Value
+ 
+ /// Writes what changed for the next start, and logs how many results were
+ /// reused.
+-pub fn save() -> (usize, usize) {
++pub fn save(good: bool) -> (usize, usize) {
+    let Some(cache) = cache().take() else {
+       return (0, 0);
+    };
+@@ -2179,7 +2186,9 @@ pub fn save() -> (usize, usize) {
+       cache.reused,
+       cache.found.len()
+    );
+-   if cache.changed
++   if !good {
++      let _ = fs::remove_file(&cache.path);
++   } else if cache.changed
+       && let Err(err) = write_cache(&cache.path, &cache.saved)
+    {
+       log::warn!("locators: could not save {}: {err}", cache.path.display());
