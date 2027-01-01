@@ -1,0 +1,694 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 00:00:00 +0100
+Subject: [PATCH 214/214] Find places on newer Canary builds, repair typing
+ faces and plain profiles
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/folder_icons.rs |   6 +-
+ crates/runtime-desktop/src/typing_line.rs  |  13 ++-
+ crates/sigs/src/locate.rs                  |   5 +-
+ crates/sigs/src/locate/folder_icon.rs      |  48 ++++++--
+ crates/sigs/src/locate/gif_menu.rs         |   8 ++
+ crates/sigs/src/locate/list_row.rs         |  43 +++++--
+ crates/sigs/src/locate/mentions.rs         |  33 +++++-
+ crates/sigs/src/locate/onboarding.rs       | 115 +++++++++++++++++--
+ crates/sigs/src/locate/selectable.rs       | 125 ++++++++++++++++++++-
+ plugins/no-profile-themes/src/lib.rs       |  25 +++++
+ 10 files changed, 377 insertions(+), 44 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/folder_icons.rs b/crates/runtime-desktop/src/folder_icons.rs
+index 312e0ab1..cf58683b 100644
+--- a/crates/runtime-desktop/src/folder_icons.rs
++++ b/crates/runtime-desktop/src/folder_icons.rs
+@@ -384,9 +384,9 @@ impl Hooked {
+       let ctx = id.wrapping_offset(open.ctx);
+       // SAFETY: only the folder calls the grid, with `id` in its frame, which
+       // also holds the context `open.ctx` past it, filled before either call.
+-      // Its first word pointing back at `id` confirms the frame.
+-      let first = unsafe { ctx.cast::<[u8; size_of::<usize>()]>().read() };
+-      if usize::from_ne_bytes(first) != id.addr() {
++      // Its word at `open.id` pointing back at `id` confirms the frame.
++      let held = unsafe { ctx.add(open.id).cast::<[u8; size_of::<usize>()]>().read() };
++      if usize::from_ne_bytes(held) != id.addr() {
+          return None;
+       }
+       // SAFETY: the locator found the tile, taking this context, on this
+diff --git a/crates/runtime-desktop/src/typing_line.rs b/crates/runtime-desktop/src/typing_line.rs
+index e23f1582..872d21d2 100644
+--- a/crates/runtime-desktop/src/typing_line.rs
++++ b/crates/runtime-desktop/src/typing_line.rs
+@@ -54,7 +54,6 @@ use crate::{
+       self,
+       RawAnyElement,
+       RcFnVtbl,
+-      SharedString,
+       zoomed,
+    },
+    jump_links,
+@@ -306,11 +305,17 @@ unsafe fn sentence(parts: *const u8, count: usize) -> Option<Vec<(String, bool)>
+    }
+    (0..count)
+       .map(|at| {
+-         // SAFETY: the caller's parts, each with a `SharedString` first.
++         // SAFETY: the caller's parts, each with a `String` first: its room,
++         // where it is and how long.
+          unsafe {
+             let part = parts.add(at * PART);
+-            let (text, len) = SharedString::text_at(part)?;
+-            if len > LONGEST * 4 {
++            let word = |at: usize| part.add(at * WORD).cast::<usize>().read_unaligned();
++            let (room, text, len) = (
++               word(0),
++               ptr::with_exposed_provenance::<u8>(word(1)),
++               word(2),
++            );
++            if text.is_null() || len > room || len > LONGEST * 4 {
+                return None;
+             }
+             let text = std::str::from_utf8(std::slice::from_raw_parts(text, len)).ok()?;
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 7ec7d2b7..8bdb959c 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -4232,9 +4232,10 @@ pub const LOCATORS: &[Locator] = &[
+          let found = folder_icon::open_tile(ix, grid)?;
+          let sign = if found.ctx < 0 { '-' } else { '+' };
+          Ok(format!(
+-            "tile {:#x}, context at the grid's id {sign}{:#x}",
++            "tile {:#x}, context at the grid's id {sign}{:#x}, which it holds at +{:#x}",
+             found.tile,
+-            found.ctx.unsigned_abs()
++            found.ctx.unsigned_abs(),
++            found.id
+          ))
+       },
+    },
+diff --git a/crates/sigs/src/locate/folder_icon.rs b/crates/sigs/src/locate/folder_icon.rs
+index 36031f83..473b4ae4 100644
+--- a/crates/sigs/src/locate/folder_icon.rs
++++ b/crates/sigs/src/locate/folder_icon.rs
+@@ -28,6 +28,7 @@ use crate::{
+       },
+       rail,
+       scale_fade::ScaleFadeLayout,
++      selectable::holders,
+    },
+    one,
+ };
+@@ -81,12 +82,14 @@ pub struct FolderGrid {
+ #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+ pub struct OpenTile {
+    /// `fn(out: &mut AnyElement, ctx: &TileCx, cx: &&mut App) -> out`, where
+-   /// `TileCx` starts with the folder's `&ElementId`. [`FolderGrid::grid`]
+-   /// fills the same kind of slot.
++   /// `TileCx` holds the folder's `&ElementId` at [`Self::id`].
++   /// [`FolderGrid::grid`] fills the same kind of slot.
+    pub tile: usize,
+    /// Where the folder keeps the `TileCx` from the `ElementId` it hands
+    /// [`FolderGrid::grid`]. The folder fills it before either is drawn.
+    pub ctx:  isize,
++   /// The second word of `TileCx` since 2.0.102348, the first before.
++   pub id:   usize,
+ }
+ 
+ #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+@@ -1030,8 +1033,9 @@ fn passes_first_word(ix: &Index<'_>, write: usize) -> Vec<isize> {
+ /// The open folder's tile and where the folder keeps its context.
+ ///
+ /// The tile is what the folder calls from [`GRID_SITES`] places with a frame
+-/// slot whose first word it set to the address of the `ElementId` it hands
+-/// `grid`. 2.0.100825 names the tile `open-folder-icon`, which 2498 does not.
++/// slot whose first or second word it set to the address of the `ElementId`
++/// it hands `grid`. 2.0.100825 names the tile `open-folder-icon`, which 2498
++/// does not.
+ pub fn open_tile(ix: &Index<'_>, grid: usize) -> Found<OpenTile> {
+    let isa = ix.isa;
+    let arg = isa.slot_arg(0).ok_or("no register for a first argument")?;
+@@ -1081,12 +1085,21 @@ pub fn open_tile(ix: &Index<'_>, grid: usize) -> Found<OpenTile> {
+       }
+    });
+    let id = crate::only(ids, &format!("the id {folders:#x} hands {grid:#x}"))?;
+-   let mut tiles = calls
+-      .into_iter()
+-      .filter(|&(_, slot)| points.contains(&(slot, id)))
+-      .collect::<Vec<_>>();
+-   tiles.sort_unstable();
+-   tiles.dedup();
++   let holding = |at: isize| {
++      let mut tiles = calls
++         .iter()
++         .copied()
++         .filter(|&(_, slot)| points.contains(&(slot + at, id)))
++         .collect::<Vec<_>>();
++      tiles.sort_unstable();
++      tiles.dedup();
++      tiles
++   };
++   let (mut tiles, mut id_at) = (holding(0), 0);
++   if tiles.is_empty() {
++      id_at = 8;
++      tiles = holding(8);
++   }
+    let (tile, ctx) = one(
+       &format!("the call {folders:#x} hands a context holding the grid's id"),
+       &tiles,
+@@ -1102,12 +1115,27 @@ pub fn open_tile(ix: &Index<'_>, grid: usize) -> Found<OpenTile> {
+          sites.len()
+       ));
+    }
++   if id_at != 0 && !loads_from(ix, tile, arg, id_at)? {
++      return Err(format!("{tile:#x} never reads its context's +{id_at:#x}"));
++   }
+    Ok(OpenTile {
+       tile,
+       ctx: ctx - id,
++      id: id_at.unsigned_abs(),
+    })
+ }
+ 
++fn loads_from(ix: &Index<'_>, func: usize, arg: Reg, at: isize) -> Found<bool> {
++   let steps = ix.func(func)?.flat_steps();
++   let held = holders(ix.isa, &steps, arg);
++   Ok(steps.iter().zip(held).any(|(step, held)| {
++      matches!(
++         step.op,
++         Op::Load { base, offset, size: 8, .. } if offset == at && held & 1 << base != 0
++      )
++   }))
++}
++
+ /// Where in its mask the open folder's tile keeps whether the folder is
+ /// hovered, which lights the tile's own background.
+ ///
+diff --git a/crates/sigs/src/locate/gif_menu.rs b/crates/sigs/src/locate/gif_menu.rs
+index 7b7b31b1..24a07706 100644
+--- a/crates/sigs/src/locate/gif_menu.rs
++++ b/crates/sigs/src/locate/gif_menu.rs
+@@ -815,6 +815,14 @@ fn kept_gif(ix: &Index<'_>, call: usize, item: &GifItem) -> Found<usize> {
+                .all(|field| at(gif, field).is_some_and(|at| sizes.contains(&at)))
+       })
+       .collect::<Vec<_>>();
++   if found.is_empty() {
++      found.extend(
++         lent
++            .iter()
++            .filter(|&&(_, callee)| callee == item.clone)
++            .filter_map(|&(lent, _)| usize::try_from(lent).ok()),
++      );
++   }
+    found.sort_unstable();
+    found.dedup();
+    only(found, "the GIF a menu's clicks keep")
+diff --git a/crates/sigs/src/locate/list_row.rs b/crates/sigs/src/locate/list_row.rs
+index d9e86d0b..34ffbe9d 100644
+--- a/crates/sigs/src/locate/list_row.rs
++++ b/crates/sigs/src/locate/list_row.rs
+@@ -49,22 +49,22 @@ pub fn list_row(ix: &Index<'_>) -> Found<ListRow> {
+    let row = channel_model::row(ix)?;
+    let steps = row.steps();
+    let id = id(ix, &steps)?;
+-   let fills = row
+-      .calls()
+-      .into_iter()
+-      .collect::<BTreeSet<_>>()
+-      .into_iter()
+-      .filter_map(|func| {
+-         let func = ix.func(func).ok()?;
+-         let (name, no_icon) = filled(ix, &func)?;
+-         Some((func, name, no_icon))
+-      })
+-      .collect::<Vec<_>>();
++   let called = row.calls().into_iter().collect::<BTreeSet<_>>();
++   let mut fills = fillers(ix, &called);
++   if fills.is_empty() {
++      let deeper = called
++         .iter()
++         .filter_map(|&func| ix.func(func).ok())
++         .filter(|func| only_from(func, &row))
++         .flat_map(|func| func.calls())
++         .collect::<BTreeSet<_>>();
++      fills = fillers(ix, &deeper);
++   }
+    let (fill, name, no_icon) = one("step that fills a channel's row", &fills)?;
+    if !fill
+       .callers()
+       .iter()
+-      .all(|caller| caller.start == row.start)
++      .all(|caller| caller.start == row.start || only_from(caller, &row))
+    {
+       return Err(format!("{fill:?} fills more than channel rows"));
+    }
+@@ -82,6 +82,25 @@ pub fn list_row(ix: &Index<'_>) -> Found<ListRow> {
+    })
+ }
+ 
++fn fillers<'ix>(
++   ix: &'ix Index<'ix>,
++   funcs: &BTreeSet<usize>,
++) -> Vec<(Func<'ix>, usize, Option<usize>)> {
++   funcs
++      .iter()
++      .filter_map(|&func| {
++         let func = ix.func(func).ok()?;
++         let (name, no_icon) = filled(ix, &func)?;
++         Some((func, name, no_icon))
++      })
++      .collect()
++}
++
++fn only_from(func: &Func<'_>, row: &Func<'_>) -> bool {
++   let callers = func.callers();
++   !callers.is_empty() && callers.iter().all(|caller| caller.start == row.start)
++}
++
+ fn id(ix: &Index<'_>, steps: &[Step]) -> Found<usize> {
+    let args = [0, 1, 2, 3].map(|index| ix.isa.arg(index));
+    let [Some(model), Some(text), Some(len), Some(id)] = args else {
+diff --git a/crates/sigs/src/locate/mentions.rs b/crates/sigs/src/locate/mentions.rs
+index 9695c5b0..0e42c6aa 100644
+--- a/crates/sigs/src/locate/mentions.rs
++++ b/crates/sigs/src/locate/mentions.rs
+@@ -154,6 +154,28 @@ fn text_size(insn: &Instruction) -> Option<Register> {
+       .then(|| insn.memory_base())
+ }
+ 
++fn spilled(body: &[Instruction], read: usize) -> Option<usize> {
++   let frame = |insn: &Instruction| {
++      (insn.memory_base() == Register::RBP && insn.memory_index() == Register::None)
++         .then(|| insn.memory_displacement64().cast_signed())
++   };
++   let slot = frame(&body[read])?;
++   let mut writes = body.iter().enumerate().filter(|(_, insn)| {
++      insn.op0_kind() == OpKind::Memory
++         && frame(insn).is_some_and(|at| {
++            let size = i64::try_from(insn.memory_size().size()).unwrap_or(i64::MAX);
++            at < slot + 4 && slot < at.saturating_add(size)
++         })
++   });
++   let (at, write) = writes.next()?;
++   (writes.next().is_none()
++      && at < read
++      && write.mnemonic() == Mnemonic::Movss
++      && write.op1_kind() == OpKind::Register
++      && frame(write) == Some(slot))
++      .then_some(at)
++}
++
+ fn zoomed(
+    ix: &Index<'_>,
+    body: &[Instruction],
+@@ -162,10 +184,17 @@ fn zoomed(
+ ) -> Option<(Register, usize, Zoom)> {
+    let scaled = set_before(body, used, size)?;
+    let times = &body[scaled];
+-   if times.mnemonic() != Mnemonic::Mulss || times.op1_kind() != OpKind::Register {
++   if times.mnemonic() != Mnemonic::Mulss {
+       return None;
+    }
+-   let text = set_before(body, scaled, times.op1_register())?;
++   let text = match times.op1_kind() {
++      OpKind::Register => set_before(body, scaled, times.op1_register())?,
++      OpKind::Memory => {
++         let kept = spilled(body, scaled)?;
++         set_before(body, kept, body[kept].op1_register())?
++      },
++      _ => return None,
++   };
+    let style = text_size(&body[text])?;
+    let kept = set_before(body, scaled, size)?;
+    let near = &body[text..scaled];
+diff --git a/crates/sigs/src/locate/onboarding.rs b/crates/sigs/src/locate/onboarding.rs
+index 38129837..445b0c6a 100644
+--- a/crates/sigs/src/locate/onboarding.rs
++++ b/crates/sigs/src/locate/onboarding.rs
+@@ -5,6 +5,8 @@ use crate::{
+       Index,
+       Isa,
+       Op,
++      Reg,
++      Step,
+       Value,
+       flow::Val,
+       op::Cond,
+@@ -12,6 +14,7 @@ use crate::{
+    locate::{
+       CodePatch,
+       regs_of,
++      selectable::holders,
+    },
+ };
+ 
+@@ -21,6 +24,8 @@ const LOAD: [u8; 6] = [0x41, 0xB8, SECONDS, 0, 0, 0];
+ const NEAR: usize = 8;
+ const HEAD: usize = 16;
+ const DONE: u64 = 0x100;
++const WORD: usize = 8;
++const POLL: usize = 3;
+ 
+ pub fn waits(ix: &Index<'_>) -> Found<[CodePatch; 2]> {
+    if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
+@@ -33,11 +38,23 @@ fn waits_in<'ix>(
+    ix: &'ix Index<'ix>,
+    funcs: impl Iterator<Item = &'ix Func<'ix>>,
+ ) -> Found<[CodePatch; 2]> {
+-   let mut sites = funcs
+-      .flat_map(|func| waits_of(ix, func))
+-      .collect::<Vec<_>>();
+-   sites.sort_unstable();
+-   sites.dedup();
++   let funcs = funcs.collect::<Vec<_>>();
++   let found = |timer_of: &dyn Fn(usize) -> Option<usize>| {
++      let mut sites = funcs
++         .iter()
++         .flat_map(|func| waits_of(ix, func, timer_of))
++         .collect::<Vec<_>>();
++      sites.sort_unstable();
++      sites.dedup();
++      sites
++   };
++   let mut sites = found(&|callee| ends_at_once(ix, callee).then_some(callee));
++   if let &[(_, timer)] = &sites[..] {
++      sites.extend(found(&|callee| {
++         hands_on(ix, callee, timer).then_some(timer)
++      }));
++      sites.sort_unstable();
++   }
+    let &[(first, timer), (second, other)] = &sites[..] else {
+       return Err(format!("onboarding waits {SECONDS} s in {} places, not 2", sites.len()));
+    };
+@@ -48,7 +65,11 @@ fn waits_in<'ix>(
+    Ok([zeroed(first)?, zeroed(second)?])
+ }
+ 
+-fn waits_of(ix: &Index<'_>, func: &Func<'_>) -> Vec<(usize, usize)> {
++fn waits_of(
++   ix: &Index<'_>,
++   func: &Func<'_>,
++   timer_of: &dyn Fn(usize) -> Option<usize>,
++) -> Vec<(usize, usize)> {
+    let (Some(secs), Some(nanos)) = (ix.isa.arg(2), ix.isa.arg(3)) else {
+       return Vec::new();
+    };
+@@ -58,13 +79,14 @@ fn waits_of(ix: &Index<'_>, func: &Func<'_>) -> Vec<(usize, usize)> {
+       .iter()
+       .enumerate()
+       .filter_map(|(at, step)| {
+-         let Op::Call(timer) = step.op else {
++         let Op::Call(callee) = step.op else {
+             return None;
+          };
+          let holds = |reg, value| regs[at][usize::from(reg)] == Val::Imm(value);
+-         if !holds(secs, u64::from(SECONDS)) || !holds(nanos, 0) || !ends_at_once(ix, timer) {
++         if !holds(secs, u64::from(SECONDS)) || !holds(nanos, 0) {
+             return None;
+          }
++         let timer = timer_of(callee)?;
+          let load = steps[at.saturating_sub(NEAR)..at]
+             .iter()
+             .rfind(|step| step.writes & 1 << secs != 0)?;
+@@ -73,6 +95,83 @@ fn waits_of(ix: &Index<'_>, func: &Func<'_>) -> Vec<(usize, usize)> {
+       .collect()
+ }
+ 
++fn hands_on(ix: &Index<'_>, start: usize, timer: usize) -> bool {
++   let (Some(secs), Some(nanos)) = (ix.isa.arg(2), ix.isa.arg(3)) else {
++      return false;
++   };
++   let Ok(func) = ix.func(start) else {
++      return false;
++   };
++   let steps = func.steps();
++   let kept = |reg, wide| {
++      steps
++         .iter()
++         .zip(holders(ix.isa, &steps, reg))
++         .filter_map(|(step, held)| {
++            match step.op {
++               Op::Store {
++                  value: Value::Reg(value),
++                  base,
++                  offset,
++                  size,
++               } if size == wide && held & 1 << value != 0 => Some((base, offset)),
++               _ => None,
++            }
++         })
++         .collect::<Vec<_>>()
++   };
++   let (&[(base, at)], &[(other, after)]) = (&kept(secs, 8)[..], &kept(nanos, 4)[..]) else {
++      return false;
++   };
++   if other != base || after != at + 8 {
++      return false;
++   }
++   let mut polls = func
++      .loads()
++      .into_iter()
++      .filter_map(|table| {
++         let word = |slot: usize| ix.image.read_usize(table + slot * WORD);
++         (word(2) == Some(WORD)).then(|| word(POLL)).flatten()
++      })
++      .filter(|&poll| waits_as_told(ix, poll, timer))
++      .collect::<Vec<_>>();
++   polls.sort_unstable();
++   polls.dedup();
++   polls.len() == 1
++}
++
++fn waits_as_told(ix: &Index<'_>, poll: usize, timer: usize) -> bool {
++   let (Some(secs), Some(nanos)) = (ix.isa.arg(2), ix.isa.arg(3)) else {
++      return false;
++   };
++   let Ok(func) = ix.func(poll) else {
++      return false;
++   };
++   let steps = func.steps();
++   let calls = steps
++      .iter()
++      .enumerate()
++      .filter(|(_, step)| step.op == Op::Call(timer))
++      .map(|(at, _)| at)
++      .collect::<Vec<_>>();
++   let &[call] = &calls[..] else {
++      return false;
++   };
++   matches!(
++      (loaded(&steps[..call], secs, 8), loaded(&steps[..call], nanos, 4)),
++      (Some((base, at)), Some((other, after))) if other == base && after == at + 8
++   )
++}
++
++fn loaded(before: &[Step], into: Reg, wide: u8) -> Option<(Reg, isize)> {
++   match before.iter().rfind(|step| step.writes & 1 << into != 0)?.op {
++      Op::Load {
++         base, offset, size, ..
++      } if size == wide => Some((base, offset)),
++      _ => None,
++   }
++}
++
+ fn ends_at_once(ix: &Index<'_>, start: usize) -> bool {
+    let (Some(secs), Some(nanos)) = (ix.isa.arg(2), ix.isa.arg(3)) else {
+       return false;
+diff --git a/crates/sigs/src/locate/selectable.rs b/crates/sigs/src/locate/selectable.rs
+index 7544021c..4f3a6023 100644
+--- a/crates/sigs/src/locate/selectable.rs
++++ b/crates/sigs/src/locate/selectable.rs
+@@ -151,7 +151,7 @@ pub fn selectable(ix: &Index<'_>) -> Found<Selectable> {
+    }
+    let into_any = text_into_any(ix)?;
+    let size = read_extent(ix, &into_any, arg(ix, 1)?);
+-   let text = text_layout(ix, &into_any)?;
++   let text = text_layout(ix, &into_any, size)?;
+    if text.caller + 8 != size {
+       return Err(format!(
+          "SelectableText is {size:#x} bytes but its caller field ends at {:#x}",
+@@ -386,8 +386,9 @@ fn write_extent(ix: &Index<'_>, func: &Func<'_>, entry: Reg) -> usize {
+ ///
+ /// `new(out, text, caller)` converts the text into `&out.text`, stores
+ /// `caller` into the key and the caller fields, zeroes the key's tag and
+-/// leaves the highlights an empty `Vec` with the dangling pointer 8.
+-fn text_layout(ix: &Index<'_>, into_any: &Func<'_>) -> Found<TextLayout> {
++/// leaves the highlights an empty `Vec` with the dangling pointer 8. Where
++/// every `new` is inlined, the callers fill the text in their own frames.
++fn text_layout(ix: &Index<'_>, into_any: &Func<'_>, size: usize) -> Found<TextLayout> {
+    let parents = into_any.callers();
+    let grandparents = parents.callers();
+    let mut near = parents
+@@ -402,6 +403,15 @@ fn text_layout(ix: &Index<'_>, into_any: &Func<'_>) -> Found<TextLayout> {
+       .filter_map(|start| ix.func(start).ok())
+       .filter(|func| func.size() <= SHORT)
+       .filter_map(|func| new_layout(ix, &func))
++      .collect::<Vec<_>>();
++   if layouts.is_empty() {
++      layouts = parents
++         .iter()
++         .flat_map(|parent| inlined_layouts(ix, parent, into_any.start, size))
++         .collect();
++   }
++   let mut layouts = layouts
++      .into_iter()
+       .map(|layout| {
+          (
+             layout.size,
+@@ -428,6 +438,115 @@ fn text_layout(ix: &Index<'_>, into_any: &Func<'_>) -> Found<TextLayout> {
+    })
+ }
+ 
++fn inlined_layouts(
++   ix: &Index<'_>,
++   parent: &Func<'_>,
++   into_any: usize,
++   size: usize,
++) -> Vec<TextLayout> {
++   let Some(text) = ix.isa.arg(1) else {
++      return Vec::new();
++   };
++   let mut puts = Vec::new();
++   let mut found = Vec::new();
++   flow::walk(ix.isa, &parent.steps(), |_, step, regs| {
++      let held = |reg: Reg| regs[usize::from(reg)];
++      match step.op {
++         Op::Store {
++            value,
++            base,
++            offset,
++            size,
++         } => {
++            if let Val::Stack(at) = held(base) {
++               let value = match value {
++                  Value::Imm(value) => Val::Imm(value),
++                  Value::Reg(reg) => held(reg),
++               };
++               puts.push((at + offset, isize::from(size), value));
++            }
++         },
++         Op::Call(callee) if callee == into_any => {
++            if let Val::Stack(slot) = held(text) {
++               found.extend(filled_layout(ix, &puts, slot, size));
++            }
++         },
++         Op::Other => {
++            puts.extend(
++               accesses(ix, step)
++                  .into_iter()
++                  .filter(|access| access.write)
++                  .filter_map(|access| {
++                     let Val::Stack(at) = held(access.base) else {
++                        return None;
++                     };
++                     Some((
++                        at + access.offset,
++                        isize::try_from(access.size).ok()?,
++                        Val::Unknown,
++                     ))
++                  }),
++            );
++         },
++         _ => {},
++      }
++   });
++   found
++}
++
++fn filled_layout(
++   ix: &Index<'_>,
++   puts: &[(isize, isize, Val)],
++   slot: isize,
++   size: usize,
++) -> Option<TextLayout> {
++   let words = (0..size)
++      .step_by(8)
++      .map(|word| {
++         let at = slot + isize::try_from(word).ok()?;
++         puts
++            .iter()
++            .rfind(|&&(put, wide, _)| put < at + 8 && at < put + wide)
++            .filter(|&&(put, wide, _)| put <= at && at + 8 <= put + wide)
++            .map(|&(.., value)| value)
++      })
++      .collect::<Option<Vec<_>>>()?;
++   let places = |is: &dyn Fn(Val) -> bool| {
++      (0..size)
++         .step_by(8)
++         .zip(&words)
++         .filter(|&(_, &value)| is(value))
++         .map(|(at, _)| at)
++         .collect::<Vec<_>>()
++   };
++   let located = places(&|value| matches!(value, Val::Addr(at) if ix.location_at(at).is_some()));
++   let &[key, caller] = &located[..] else {
++      return None;
++   };
++   let &[pointer] = &places(&|value| value == Val::Imm(8))[..] else {
++      return None;
++   };
++   let texts = places(&|value| matches!(value, Val::Unknown | Val::Spilled { .. }));
++   let &[text, second, third] = &texts[..] else {
++      return None;
++   };
++   let (key_tag, highlights) = (key.checked_sub(8)?, pointer.checked_sub(8)?);
++   let mut empty = [key_tag, highlights, pointer + 8];
++   empty.sort_unstable();
++   (words[key / 8] == words[caller / 8]
++      && second == text + 8
++      && third == text + 16
++      && places(&|value| value == Val::Imm(0)) == empty)
++      .then_some(TextLayout {
++         size,
++         key_tag,
++         key,
++         highlights,
++         text,
++         caller,
++      })
++}
++
+ fn new_layout(ix: &Index<'_>, func: &Func<'_>) -> Option<TextLayout> {
+    let (out, caller) = (ix.isa.arg(0)?, ix.isa.arg(2)?);
+    let steps = func.steps();
+diff --git a/plugins/no-profile-themes/src/lib.rs b/plugins/no-profile-themes/src/lib.rs
+index 84991cd5..0521fe4c 100644
+--- a/plugins/no-profile-themes/src/lib.rs
++++ b/plugins/no-profile-themes/src/lib.rs
+@@ -114,6 +114,9 @@ const EVENTS: [&str; 15] = [
+    Event::RelationshipUpdate.name(),
+ ];
+ 
++const NITRO: u64 = 2;
++const NITRO_CLASSIC: &str = "1";
++
+ thread_local! {
+    static SELF: RefCell<Option<u64>> = const { RefCell::new(None) };
+    static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
+@@ -133,6 +136,28 @@ fn strip(json: &Value) {
+       .then(|| SELF.with_borrow(|own| *own))
+       .flatten();
+    json.remove_deep(&keys, keep);
++   if options.colors {
++      without_avatar_colors(json);
++   }
++}
++
++fn without_avatar_colors(profile: &Value) {
++   let Some(owner) = profile
++      .fields(&["user_profile".to_owned(), "user".to_owned()])
++      .into_iter()
++      .collect::<Option<Vec<_>>>()
++      .and_then(|parts| parts.last()?.get("id")?.unsigned())
++   else {
++      return;
++   };
++   let nitro = profile
++      .get("premium_type")
++      .and_then(|kind| kind.unsigned())
++      == Some(NITRO);
++   let own = [SELF.with_borrow(|own| *own), current_user()];
++   if nitro && own != [None; 2] && !own.contains(&Some(owner)) {
++      profile.set("premium_type", NITRO_CLASSIC);
++   }
+ }
+ 
+ fn listen(options: &Options) -> Result<(), String> {

@@ -32,7 +32,8 @@ pub const MOST_KEYWORDS: usize = 100;
 const LONGEST: usize = 500;
 const TEXT_MAX: usize = 4_096;
 const SAID_MAX: usize = 1_000;
-const BUDGET_MS: u64 = 40;
+pub const BUDGET_MS: u64 = 40;
+const ONE_LOOK_MS: u64 = 15;
 const PAGE_BUDGET_MS: u64 = 500;
 const PAGE_SLICE: usize = 10;
 const CHANNELS_MAX: usize = 2_048;
@@ -257,7 +258,7 @@ fn texts(message: &Json) -> Vec<String> {
     texts
 }
 
-pub fn hit(message: &Json, spot: &Spot, until: u64) -> Option<String> {
+pub fn hit(message: &Json, spot: &Spot, left: &mut u64) -> Option<String> {
     READY.with_borrow(|ready| {
         let mut texts_of = None;
         for Ready { keyword, pattern } in ready {
@@ -271,7 +272,7 @@ pub fn hit(message: &Json, spot: &Spot, until: u64) -> Option<String> {
                 continue;
             };
             for text in texts_of.get_or_insert_with(|| texts(message)).iter() {
-                if now() > until {
+                if *left == 0 {
                     if !SLOW.replace(true) {
                         write(
                             Level::Warn,
@@ -280,7 +281,11 @@ pub fn hit(message: &Json, spot: &Spot, until: u64) -> Option<String> {
                     }
                     return None;
                 }
-                let Some(found) = pattern.find(text).into_iter().next() else {
+                let began = now();
+                let found = pattern.find(text).into_iter().next();
+                let took = now().saturating_sub(began).min(ONE_LOOK_MS);
+                *left = left.saturating_sub(took);
+                let Some(found) = found else {
                     continue;
                 };
                 let whole = usize::try_from(found.whole.start)
@@ -293,10 +298,6 @@ pub fn hit(message: &Json, spot: &Spot, until: u64) -> Option<String> {
         }
         None
     })
-}
-
-pub fn until() -> u64 {
-    now().saturating_add(BUDGET_MS)
 }
 
 pub fn remember_me(id: u64, user: &Json) {
@@ -472,10 +473,10 @@ pub async fn page(request: &Request, status: u16, body: &Body) {
         return;
     };
     let server = server_of(channel).await;
-    let until = now().saturating_add(PAGE_BUDGET_MS);
+    let mut left = PAGE_BUDGET_MS;
     for slice in page.items().chunks(PAGE_SLICE) {
         for message in slice {
-            incoming::loaded(message, account, channel, server, until);
+            incoming::loaded(message, account, channel, server, &mut left);
         }
         sleep(0).await;
     }

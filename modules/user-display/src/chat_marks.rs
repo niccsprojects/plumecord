@@ -143,11 +143,16 @@ pub fn badges(flags: u64) -> Vec<Piece> {
     BADGES
         .iter()
         .filter(|(bit, ..)| flags & (1 << bit) != 0)
-        .map(|(_, name, hash)| Piece {
+        .enumerate()
+        .map(|(at, (_, name, hash))| Piece {
             text: (*name).to_owned(),
             color: None,
             icons: vec![Glyph {
-                art: GlyphArt::Svg(BADGE.to_owned()),
+                art: GlyphArt::Svg(if at == 0 {
+                    BADGE.replace("style=\"", "style=\"margin-left:3px;")
+                } else {
+                    BADGE.to_owned()
+                }),
                 color: None,
                 uri: Some(format!("https://cdn.discordapp.com/badge-icons/{hash}.png")),
             }],

@@ -128,7 +128,7 @@ fn is_silenced(author: u64) -> bool {
     })
 }
 
-pub fn loaded(message: &Json, id: u64, channel: u64, server: Option<u64>, until: u64) {
+pub fn loaded(message: &Json, id: u64, channel: u64, server: Option<u64>, left: &mut u64) {
     let Some(author) = message.get("author") else {
         return;
     };
@@ -136,7 +136,7 @@ pub fn loaded(message: &Json, id: u64, channel: u64, server: Option<u64>, until:
         return;
     };
     let spot = spot(&author, from, channel, server);
-    let Some(word) = keywords::hit(message, &spot, until) else {
+    let Some(word) = keywords::hit(message, &spot, left) else {
         return;
     };
     let mentioned = mentioned(message);
@@ -177,8 +177,9 @@ pub fn rewrite(payload: &Payload) {
     }
     let mentioned = mentioned(&message);
     let spot = spot(&author, from, channel, unsigned(&message, "guild_id"));
+    let mut left = keywords::BUDGET_MS;
     let word = on(Toggle::KeywordNotify)
-        .then(|| keywords::hit(&message, &spot, keywords::until()))
+        .then(|| keywords::hit(&message, &spot, &mut left))
         .flatten();
     let answered = message
         .get("referenced_message")
