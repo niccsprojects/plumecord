@@ -1,0 +1,1104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 00:00:00 +0100
+Subject: [PATCH 213/213] Draw pages, phones and letter counts right on newer
+ builds
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/folder_icons.rs |   7 +
+ crates/runtime-desktop/src/phone_dots.rs   |  21 ++-
+ crates/runtime-desktop/src/status_dots.rs  | 105 ++++++-------
+ crates/runtime-desktop/src/typed_count.rs  |  32 ++++
+ crates/sigs/src/locate.rs                  |   2 +-
+ crates/sigs/src/locate/code_block.rs       |  25 +++-
+ crates/sigs/src/locate/folder_icon.rs      |   2 +-
+ crates/sigs/src/locate/hosted/color.rs     |  38 ++++-
+ crates/sigs/src/locate/names.rs            | 127 +++++-----------
+ crates/sigs/src/locate/phones.rs           | 132 ++++++++++++++++-
+ crates/sigs/src/locate/settings.rs         |  16 +-
+ crates/sigs/src/locate/typed_count.rs      | 164 ++++++++++++++++++++-
+ 12 files changed, 495 insertions(+), 176 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/folder_icons.rs b/crates/runtime-desktop/src/folder_icons.rs
+index 09550a3b..312e0ab1 100644
+--- a/crates/runtime-desktop/src/folder_icons.rs
++++ b/crates/runtime-desktop/src/folder_icons.rs
+@@ -84,6 +84,7 @@ struct Id([u8; ID_BYTES]);
+ const _: () = assert!(
+    size_of::<Mask<{ MASK_SIZES[0] }>>() == MASK_SIZES[0]
+       && size_of::<Mask<{ MASK_SIZES[1] }>>() == MASK_SIZES[1]
++      && size_of::<Mask<{ MASK_SIZES[2] }>>() == MASK_SIZES[2]
+       && size_of::<Source>() == SOURCE_BYTES
+       && size_of::<Layer>() == LAYER_BYTES
+       && size_of::<Id>() == ID_BYTES
+@@ -200,6 +201,12 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+             wrapped::<{ MASK_SIZES[1] }> as *const () as usize,
+          )
+       },
++      Some(2) => {
++         (
++            badged::<{ MASK_SIZES[2] }> as *const () as usize,
++            wrapped::<{ MASK_SIZES[2] }> as *const () as usize,
++         )
++      },
+       _ => {
+          log::warn!(
+             "folder icons: no buffer for a {:#x} byte mask",
+diff --git a/crates/runtime-desktop/src/phone_dots.rs b/crates/runtime-desktop/src/phone_dots.rs
+index 9e7d2e39..2d8d6c00 100644
+--- a/crates/runtime-desktop/src/phone_dots.rs
++++ b/crates/runtime-desktop/src/phone_dots.rs
+@@ -47,7 +47,12 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    // and hands out what is behind the id or null.
+    let presence = unsafe { std::mem::transmute::<usize, PresenceFn>(found.presence) };
+    let (found, _) = STORE.get_or_init(|| (found, presence));
+-   for &site in &found.sites {
++   if found.remembered.is_none() {
++      log::warn!(
++         "phone dots: the Friends page remembers phones elsewhere, it shows people online alone"
++      );
++   }
++   for &site in found.sites.iter().chain(&found.remembered) {
+       // SAFETY: runs before Discord's threads do. The locator checked that the
+       // call goes to `on_phone`, which takes both arguments in registers.
+       let ask = unsafe {
+@@ -59,6 +64,9 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+          )
+       };
+       let Some(ask) = ask else {
++         if found.remembered == Some(site) {
++            break;
++         }
+          return;
+       };
+       let _ = ASK.set(ask);
+@@ -69,7 +77,10 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    } else {
+       log::warn!("phone dots: the clients of a status moved, icons fill in as statuses change");
+    }
+-   log::info!("phone dots: hooked {} calls", found.sites.len());
++   log::info!(
++      "phone dots: hooked {} calls",
++      found.sites.len() + usize::from(found.remembered.is_some())
++   );
+ }
+ 
+ pub fn ready() -> bool {
+@@ -166,9 +177,9 @@ unsafe fn away_on_phone(
+       return false;
+    }
+    // SAFETY: a presence is borrowed from the store, which nothing changes
+-   // during this call, and holds a byte for each client.
++   // during this call, and holds a byte for each client, desktop and headset
++   // at the ends.
+    let status = |client: usize| unsafe { presence.add(client).read() };
+    matches!(status(at.mobile), IDLE | DO_NOT_DISTURB)
+-      && status(at.desktop) != ONLINE
+-      && status(at.vr) != ONLINE
++      && (at.desktop.min(at.vr)..=at.desktop.max(at.vr)).all(|client| status(client) != ONLINE)
+ }
+diff --git a/crates/runtime-desktop/src/status_dots.rs b/crates/runtime-desktop/src/status_dots.rs
+index 337ca769..a2a188be 100644
+--- a/crates/runtime-desktop/src/status_dots.rs
++++ b/crates/runtime-desktop/src/status_dots.rs
+@@ -1,8 +1,11 @@
+-use std::sync::{
+-   OnceLock,
+-   atomic::{
+-      AtomicBool,
+-      Ordering,
++use std::{
++   cell::Cell,
++   sync::{
++      OnceLock,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
+    },
+ };
+ 
+@@ -19,8 +22,8 @@ use phoenix_sigs::locate::{
+ };
+ 
+ type BuildFn = unsafe extern "C" fn(*mut u8, *const u8, usize, usize) -> *mut u8;
+-type LeafFn = unsafe extern "C" fn(*mut u8, usize, usize, usize) -> *mut u8;
+ type RenderFn = unsafe extern "C" fn(*mut u8, *mut u8, usize, usize) -> *mut u8;
++type SpokenFn = unsafe extern "C" fn(*mut u8, usize, usize, usize) -> *mut u8;
+ 
+ const PATHS: &[u8] = b"mana/status-";
+ pub const ROUND: &str = "mana/status-online.svg";
+@@ -29,10 +32,14 @@ const ONLINE: u8 = 0;
+ static PATCHES: OnceLock<Vec<CodePatch>> = OnceLock::new();
+ static AVATARS: OnceLock<Avatars> = OnceLock::new();
+ static BUILD: OnceLock<BuildFn> = OnceLock::new();
+-static LEAF: OnceLock<LeafFn> = OnceLock::new();
+ static RENDER: OnceLock<RenderFn> = OnceLock::new();
++static SPOKEN: OnceLock<SpokenFn> = OnceLock::new();
+ static ON: AtomicBool = AtomicBool::new(false);
+ 
++thread_local! {
++   static WAS: Cell<Option<u8>> = const { Cell::new(None) };
++}
++
+ struct Avatars {
+    nodes:   NodeAvatar,
+    element: ElementAvatar,
+@@ -46,7 +53,11 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+       },
+       Err(err) => log::warn!("status dots: {err}, they keep their shapes"),
+    }
+-   let AvatarDots { nodes, element } = match crate::located::AVATAR_DOTS.get(ix) {
++   let AvatarDots {
++      nodes,
++      element,
++      spoken,
++   } = match crate::located::AVATAR_DOTS.get(ix) {
+       Ok(found) => found,
+       Err(err) => {
+          log::warn!("status dots: {err}, avatars keep their shapes");
+@@ -76,14 +87,6 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+       ) {
+          let _ = BUILD.set(orig);
+       }
+-      if let Some(orig) = crate::hook::<LeafFn>(
+-         image,
+-         nodes.leaf,
+-         leaf_detour as *const () as usize,
+-         "status dots: avatar leaf hook failed",
+-      ) {
+-         let _ = LEAF.set(orig);
+-      }
+       if let Some(orig) = crate::hook::<RenderFn>(
+          image,
+          element.render,
+@@ -92,12 +95,21 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+       ) {
+          let _ = RENDER.set(orig);
+       }
++      if let Some(orig) = spoken.and_then(|spoken| {
++         crate::hook::<SpokenFn>(
++            image,
++            spoken,
++            spoken_detour as *const () as usize,
++            "status dots: status name hook failed",
++         )
++      }) {
++         let _ = SPOKEN.set(orig);
++      }
+    }
+    if avatars_ready() {
+       log::info!(
+-         "status dots: hooked avatars @ {:#x}, {:#x} and {:#x}",
++         "status dots: hooked avatars @ {:#x} and {:#x}",
+          nodes.build,
+-         nodes.leaf,
+          element.render
+       );
+    }
+@@ -110,7 +122,7 @@ fn word(bytes: &[u8]) -> u32 {
+ }
+ 
+ pub fn avatars_ready() -> bool {
+-   BUILD.get().is_some() && LEAF.get().is_some() && RENDER.get().is_some()
++   BUILD.get().is_some() && RENDER.get().is_some()
+ }
+ 
+ pub fn ready() -> bool {
+@@ -240,7 +252,7 @@ unsafe fn put_element_online(
+    wanted: Wanted,
+    colors: &[u32; STATUSES],
+    avatar: *mut u8,
+-) {
++) -> Option<u8> {
+    // SAFETY: forwarded from the caller. The color is an `Option<u32>`, its tag
+    // first, and both flags are `bool`s.
+    unsafe {
+@@ -248,15 +260,14 @@ unsafe fn put_element_online(
+       let was = status.read();
+       let flags = avatar.add(at.flags).cast::<[u8; 2]>();
+       let [phone, headset] = flags.read();
+-      let Some(on_phone) = wanted.phone(was, phone != 0, headset != 0) else {
+-         return;
+-      };
++      let on_phone = wanted.phone(was, phone != 0, headset != 0)?;
+       let color = avatar.add(at.color).cast::<[u32; 2]>();
+       if color.read_unaligned()[0] == 0 {
+          color.write_unaligned([1, colors[usize::from(was)]]);
+       }
+       status.write(ONLINE);
+       flags.write([u8::from(on_phone), 0]);
++      Some(was)
+    }
+ }
+ 
+@@ -279,38 +290,32 @@ unsafe extern "C" fn build_detour(
+    }
+ }
+ 
+-unsafe extern "C" fn leaf_detour(made_of: *mut u8, a1: usize, a2: usize, a3: usize) -> *mut u8 {
+-   if let Some((found, wanted)) = avatars()
+-      && !made_of.is_null()
+-   {
+-      // SAFETY: the colors and the avatar behind them are handed over to this
+-      // call, and the locator checked that both fit the leaf.
+-      unsafe {
+-         put_online(
+-            &found.nodes,
+-            wanted,
+-            made_of.add(found.nodes.avatar),
+-            made_of,
+-         )
+-      };
+-   }
+-   // SAFETY: Discord's own arguments.
+-   unsafe { LEAF.wait()(made_of, a1, a2, a3) }
+-}
+-
+ unsafe extern "C" fn render_detour(
+    out: *mut u8,
+    avatar: *mut u8,
+    window: usize,
+    app: usize,
+ ) -> *mut u8 {
+-   if let Some((found, wanted)) = avatars()
+-      && !avatar.is_null()
+-   {
+-      // SAFETY: the avatar is handed over to this call, which clears the same
+-      // fields itself for avatars too large for a dot.
+-      unsafe { put_element_online(&found.element, wanted, &found.colors, avatar) };
+-   }
++   let was = avatars()
++      .filter(|_| !avatar.is_null())
++      .and_then(|(found, wanted)| {
++         // SAFETY: the avatar is handed over to this call, which clears the
++         // same fields itself for avatars too large for a dot.
++         unsafe { put_element_online(&found.element, wanted, &found.colors, avatar) }
++      });
++   let outer = WAS.replace(was);
+    // SAFETY: Discord's own arguments.
+-   unsafe { RENDER.wait()(out, avatar, window, app) }
++   let drawn = unsafe { RENDER.wait()(out, avatar, window, app) };
++   WAS.set(outer);
++   drawn
++}
++
++unsafe extern "C" fn spoken_detour(out: *mut u8, status: usize, a2: usize, a3: usize) -> *mut u8 {
++   let status = match WAS.get() {
++      Some(was) if status as u8 == ONLINE => usize::from(was),
++      _ => status,
++   };
++   // SAFETY: Discord's own arguments, but for the status, which is the one the
++   // avatar being drawn came with.
++   unsafe { SPOKEN.wait()(out, status, a2, a3) }
+ }
+diff --git a/crates/runtime-desktop/src/typed_count.rs b/crates/runtime-desktop/src/typed_count.rs
+index c6d8c541..c41bbb71 100644
+--- a/crates/runtime-desktop/src/typed_count.rs
++++ b/crates/runtime-desktop/src/typed_count.rs
+@@ -27,6 +27,7 @@ type StyleFn = unsafe extern "C" fn(usize, u16) -> usize;
+ type LeastFn = unsafe extern "C" fn(*mut u8, *mut u8, u32, f32) -> *mut u8;
+ type EdgeFn = unsafe extern "C" fn(usize, f32) -> usize;
+ type ReadFn = unsafe fn(usize, u32, u32) -> Editor;
++type AskFn = unsafe extern "C" fn(*const u64, usize, usize) -> bool;
+ 
+ #[repr(C)]
+ #[derive(Clone, Copy)]
+@@ -62,6 +63,8 @@ thread_local! {
+    static BESIDE: Cell<Option<Shown>> = const { Cell::new(None) };
+    static UNDER: Cell<bool> = const { Cell::new(false) };
+    static SMALL: Cell<bool> = const { Cell::new(false) };
++   static ASKING: Cell<bool> = const { Cell::new(false) };
++   static SAID: Cell<Option<(u64, bool)>> = const { Cell::new(None) };
+ }
+ 
+ const PLACES: usize = 4;
+@@ -75,6 +78,7 @@ static ROOM: OnceLock<Room> = OnceLock::new();
+ static LEAST: OnceLock<LeastFn> = OnceLock::new();
+ static BOTTOM: OnceLock<EdgeFn> = OnceLock::new();
+ static READ: OnceLock<ReadFn> = OnceLock::new();
++static ASK: OnceLock<AskFn> = OnceLock::new();
+ static DISCORD: OnceLock<Discord> = OnceLock::new();
+ static FITS: AtomicBool = AtomicBool::new(false);
+ static READY: AtomicBool = AtomicBool::new(false);
+@@ -159,6 +163,15 @@ fn answer(image: &Image<'static>, found: &TypedCount) -> bool {
+          if let Some(kind) = place.kind {
+             let _ = KINDS[at].set(kind);
+          }
++         if let Some(asked) = place.asked {
++            // SAFETY: as above. It takes an editor, a message and the app, and
++            // answers in one byte.
++            let hooked =
++               unsafe { crate::hook::<AskFn>(image, asked, ask as *const () as usize, WHAT) };
++            if !hooked.is_some_and(|original| ASK.set(original).is_ok()) {
++               return false;
++            }
++         }
+          // SAFETY: as above.
+          let hooked = unsafe {
+             crate::hook_call::<CountFn>(image, place.count, counts[at] as *const () as usize, WHAT)
+@@ -352,6 +365,21 @@ unsafe fn take(discord: &Discord, count: *mut u8, selected: usize) -> Shown {
+    }
+ }
+ 
++unsafe extern "C" fn ask(editor: *const u64, edited: usize, app: usize) -> bool {
++   ASKING.set(true);
++   // SAFETY: Discord's own arguments.
++   let counts = unsafe { ASK.wait()(editor, edited, app) };
++   ASKING.set(false);
++   // SAFETY: the two halves of the editor's id, which Discord just read.
++   let editor = unsafe { editor.read_unaligned() };
++   let said = match SAID.get() {
++      Some((last, said)) if last == editor && room().is_some() => !said,
++      _ => counts,
++   };
++   SAID.set(Some((editor, said)));
++   said
++}
++
+ unsafe extern "C" fn count<const AT: usize>(
+    out: *mut u8,
+    text: *const u8,
+@@ -359,6 +387,10 @@ unsafe extern "C" fn count<const AT: usize>(
+    limit: usize,
+ ) -> *mut u8 {
+    let editor = EDITOR.replace(std::ptr::null());
++   if ASKING.get() {
++      // SAFETY: Discord's own arguments.
++      return unsafe { COUNTS[AT].wait()(out, text, len, limit) };
++   }
+    SHOWN.set(None);
+    BESIDE.set(None);
+    UNDER.set(false);
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 71084e71..7ec7d2b7 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -1912,7 +1912,7 @@ pub const LOCATORS: &[Locator] = &[
+             return Ok("windows only".to_owned());
+          }
+          let found = names::avatar_dots(ix)?;
+-         for func in [found.nodes.build, found.nodes.leaf, found.element.render] {
++         for func in [found.nodes.build, found.element.render] {
+             hookable(ix, func)?;
+          }
+          Ok(format!("{found:x?}"))
+diff --git a/crates/sigs/src/locate/code_block.rs b/crates/sigs/src/locate/code_block.rs
+index cfecfdeb..4f283580 100644
+--- a/crates/sigs/src/locate/code_block.rs
++++ b/crates/sigs/src/locate/code_block.rs
+@@ -121,11 +121,13 @@ fn reads_code(body: &[Instruction], start: usize) -> bool {
+ 
+ fn find_code_steps(ix: &Index<'_>) -> Found<CodeSteps> {
+    let copies = ix.literal(GROUP).and(&ix.literal(COPY));
+-   let Shared { row, copy, .. } = shared_in_a_chat(ix, &copies)?;
++   let Shared {
++      row, whole, copy, ..
++   } = shared_in_a_chat(ix, &copies)?;
+    let (hide, reveal, style) = hiding(ix, &copy)?;
+    Ok(CodeSteps {
+       row: row.start,
+-      group: group_step(ix, &copies)?,
++      group: group_step(ix, &copies, &whole)?,
+       child: super::header::message_header(ix)?.child_node,
+       hide,
+       reveal,
+@@ -133,13 +135,22 @@ fn find_code_steps(ix: &Index<'_>) -> Found<CodeSteps> {
+    })
+ }
+ 
+-fn group_step(ix: &Index<'_>, copies: &Funcs<'_>) -> Found<usize> {
+-   let mut groups = ix
+-      .literal(GROUP)
++fn group_step(ix: &Index<'_>, copies: &Funcs<'_>, whole: &Func<'_>) -> Found<usize> {
++   let named = ix.literal(GROUP);
++   let names = named
+       .iter()
+       .filter(|func| copies.iter().all(|copy| copy.start != func.start))
+-      .filter_map(|func| names_a_group(ix, func))
++      .filter_map(|func| Some((func.start, names_a_group(ix, func)?)))
+       .collect::<Vec<_>>();
++   let called = whole.calls();
++   let mut groups = names
++      .iter()
++      .filter(|(start, _)| called.contains(start))
++      .map(|&(_, group)| group)
++      .collect::<Vec<_>>();
++   if groups.is_empty() {
++      groups = names.into_iter().map(|(_, group)| group).collect();
++   }
+    groups.sort_unstable();
+    groups.dedup();
+    let group = crate::one("step that names a group", &groups)?;
+@@ -247,7 +258,7 @@ fn find_whole_block(ix: &Index<'_>) -> Found<CodeBlock> {
+       block: block.start,
+       code: whole.start,
+       copy: copy.start,
+-      group: group_step(ix, &copies)?,
++      group: group_step(ix, &copies, &whole)?,
+       hide,
+       reveal,
+       style,
+diff --git a/crates/sigs/src/locate/folder_icon.rs b/crates/sigs/src/locate/folder_icon.rs
+index bd2ac014..36031f83 100644
+--- a/crates/sigs/src/locate/folder_icon.rs
++++ b/crates/sigs/src/locate/folder_icon.rs
+@@ -121,7 +121,7 @@ pub struct LayerLayout {
+ 
+ pub const FIELDS: usize = 9;
+ /// Returned by value, so a hook needs a buffer of exactly one of these.
+-pub const MASK_SIZES: [usize; 2] = [0x1B8, 0x1E0];
++pub const MASK_SIZES: [usize; 3] = [0x1B8, 0x1E0, 0x1C8];
+ pub const SOURCE_BYTES: usize = 0x20;
+ /// A layer is 0x38 bytes on the builds read so far.
+ pub const LAYER_BYTES: usize = 0x40;
+diff --git a/crates/sigs/src/locate/hosted/color.rs b/crates/sigs/src/locate/hosted/color.rs
+index 88552362..5b3f9a3c 100644
+--- a/crates/sigs/src/locate/hosted/color.rs
++++ b/crates/sigs/src/locate/hosted/color.rs
+@@ -23,8 +23,10 @@ use crate::{
+    layout,
+    locate::hosted::{
+       self,
++      Call,
+       anchored_calls,
+       anchored_new,
++      calls_from,
+       extent,
+       inlined,
+       slider::floats,
+@@ -34,6 +36,7 @@ use crate::{
+ };
+ 
+ const ANCHOR: &[u8] = b"product-role-color-picker";
++const OTHER: &[u8] = b"official-color-picker";
+ /// The tail of the state's type name, which the functions `cx.new` calls to
+ /// name the entity load.
+ const STATE: &[u8] = b"::ColorPickerState";
+@@ -85,14 +88,37 @@ pub struct StateLayout {
+ /// The builders, or `None` on a build that inlines `new`, which then has
+ /// none to call.
+ pub fn color_picker(ix: &Index<'_>) -> Found<Option<ColorPicker>> {
+-   let (page, hit, calls) = anchored_calls(ix, ANCHOR)?;
+-   if inlined(ix, &page, hit) {
++   anchored_calls(ix, ANCHOR)
++      .and_then(|(page, hit, calls)| picker_on(ix, ANCHOR, &page, hit, &calls))
++      .or_else(|err| {
++         let mut found = Vec::new();
++         for hit in ix.text(OTHER) {
++            for page in ix.loaders(hit..hit + 1).iter() {
++               let calls = calls_from(ix, page, hit)?;
++               found.extend(picker_on(ix, OTHER, page, hit, &calls).ok().flatten());
++            }
++         }
++         match found[..] {
++            [found] => Ok(Some(found)),
++            _ => Err(format!("{err}, and {} other pages build one", found.len())),
++         }
++      })
++}
++
++fn picker_on(
++   ix: &Index<'_>,
++   anchor: &[u8],
++   page: &Func<'_>,
++   hit: usize,
++   calls: &[Call],
++) -> Found<Option<ColorPicker>> {
++   if inlined(ix, page, hit) {
+       return Ok(None);
+    }
+-   let new = anchored_new(&calls, hit, ANCHOR)?;
+-   // The picker is small enough for `into_any_element` to copy without `memcpy`:
+-   // its size is how far `new` fills it.
+-   let (_, into_any) = hosted::into_any(ix, &calls)?;
++   let new = anchored_new(calls, hit, anchor)?;
++   // The picker is small enough for `into_any_element` to copy without
++   // `memcpy`: its size is how far `new` fills it.
++   let (_, into_any) = hosted::into_any(ix, calls)?;
+    let named = crate::locate::hosted_type(ix, "color::ColorPicker")
+       .into_iter()
+       .any(|hit| {
+diff --git a/crates/sigs/src/locate/names.rs b/crates/sigs/src/locate/names.rs
+index 69759358..78246266 100644
+--- a/crates/sigs/src/locate/names.rs
++++ b/crates/sigs/src/locate/names.rs
+@@ -262,20 +262,18 @@ const MEMO: &[u8] = b"status-memo";
+ const NO_STATUS: u8 = 0xFF;
+ const DEVICES: usize = 7;
+ pub const STATUSES: usize = 5;
+-const VTABLE_SIZE: usize = 8;
+-const VTABLE_BUILD: usize = 0x18;
++const SPOKEN: [&[u8]; 2] = [b"STATUS_ONLINE", b"STATUS_DND"];
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+ pub struct AvatarDots {
+    pub nodes:   NodeAvatar,
+    pub element: ElementAvatar,
++   pub spoken:  Option<usize>,
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+ pub struct NodeAvatar {
+    pub build:   usize,
+-   pub leaf:    usize,
+-   pub avatar:  usize,
+    pub status:  usize,
+    pub phone:   usize,
+    pub headset: usize,
+@@ -292,12 +290,38 @@ pub struct ElementAvatar {
+ }
+ 
+ pub fn avatar_dots(ix: &Index<'_>) -> Found<AvatarDots> {
++   let element = element_avatar(ix)?;
+    Ok(AvatarDots {
+-      nodes:   node_avatar(ix)?,
+-      element: element_avatar(ix)?,
++      nodes: node_avatar(ix)?,
++      element,
++      spoken: spoken_status(ix, element.render),
+    })
+ }
+ 
++fn spoken_status(ix: &Index<'_>, render: usize) -> Option<usize> {
++   let near = ix.func(render).ok()?.calls();
++   let next = near
++      .iter()
++      .filter_map(|&start| ix.func(start).ok())
++      .flat_map(|func| func.calls());
++   let reached = near.iter().copied().chain(next).collect::<Vec<_>>();
++   let [online, busy] = SPOKEN;
++   let named = ix.literal(online).and(&ix.literal(busy));
++   let mut found = named.iter().filter(|func| {
++      reached.contains(&func.start)
++         && words(ix, func.start, 0).is_ok()
++         && insns(ix, func).iter().take(8).any(|insn| {
++            insn.mnemonic() == Mnemonic::Movzx
++               && insn.op1_kind() == OpKind::Register
++               && insn.op1_register() == Register::DL
++         })
++   });
++   found
++      .next()
++      .filter(|_| found.next().is_none())
++      .map(|func| func.start)
++}
++
+ fn node_avatar(ix: &Index<'_>) -> Found<NodeAvatar> {
+    crate::locate::one_decoded("node avatar", ix.literal(GLYPH).iter(), |build| {
+       node_avatar_in(ix, build)
+@@ -376,99 +400,14 @@ fn node_avatar_in(ix: &Index<'_>, build: &Func<'_>) -> Found<NodeAvatar> {
+       "node avatar dot color",
+    )?;
+    let at = |offset: u64| usize::try_from(offset).map_err(|err| err.to_string());
+-   let mut found = NodeAvatar {
++   words(ix, build.start, 0)?;
++   Ok(NodeAvatar {
+       build:   build.start,
+-      leaf:    0,
+-      avatar:  0,
+       status:  at(status)?,
+       phone:   at(phone)?,
+       headset: at(headset)?,
+       colored: at(colored)?,
+-   };
+-   (found.leaf, found.avatar) = avatar_leaf(ix, &found)?;
+-   for func in [found.build, found.leaf] {
+-      words(ix, func, 0)?;
+-   }
+-   Ok(found)
+-}
+-
+-fn jumps<'ix>(ix: &'ix Index<'_>) -> impl Iterator<Item = (usize, usize)> + 'ix {
+-   const JMP: u8 = 0xE9;
+-   const LEN: usize = 5;
+-   ix.image
+-      .segments
+-      .iter()
+-      .filter(|segment| segment.executable)
+-      .flat_map(|segment| {
+-         let bytes = &segment.bytes[..];
+-         bytes
+-            .iter()
+-            .enumerate()
+-            .filter(|(_, byte)| **byte == JMP)
+-            .filter_map(move |(at, _)| {
+-               let by = i32::from_le_bytes(bytes.get(at + 1..at + LEN)?.try_into().ok()?);
+-               let site = segment.addr + at;
+-               Some((site, (site + LEN).checked_add_signed(isize::try_from(by).ok()?)?))
+-            })
+-      })
+-}
+-
+-fn avatar_leaf(ix: &Index<'_>, avatar: &NodeAvatar) -> Found<(usize, usize)> {
+-   const STEP: usize = 0x10;
+-   let pointed = |start: usize| !ix.pointers_to(start).is_empty();
+-   let callers = ix.func(avatar.build)?.callers();
+-   let mut drawn = callers
+-      .iter()
+-      .filter(|func| pointed(func.start))
+-      .map(|func| (*func, func.start))
+-      .collect::<Vec<_>>();
+-   if drawn.is_empty() {
+-      for (site, target) in jumps(ix) {
+-         if let Some(func) = callers.iter().find(|func| func.start == target)
+-            && let Some(step) = (site.saturating_sub(STEP)..=site).rfind(|&at| pointed(at))
+-         {
+-            drawn.push((*func, step));
+-         }
+-      }
+-   }
+-   let (draw, entry) = crate::one("avatar leaf", &drawn)?;
+-   let held = crate::only(
+-      insns(ix, &draw)
+-         .iter()
+-         .filter(|insn| {
+-            insn.mnemonic() == Mnemonic::Add
+-               && insn.op0_register() == Register::RCX
+-               && matches!(insn.op1_kind(), OpKind::Immediate8to64 | OpKind::Immediate32to64)
+-         })
+-         .map(|insn| insn.immediate(1))
+-         .collect(),
+-      "avatar in its leaf",
+-   )?;
+-   let held = usize::try_from(held).map_err(|err| err.to_string())?;
+-   let slot = crate::one("avatar leaf vtable", &ix.pointers_to(entry))?;
+-   let vtable = slot - VTABLE_BUILD;
+-   let size = ix
+-      .image
+-      .read_usize(vtable + VTABLE_SIZE)
+-      .ok_or("the avatar leaf has no size")?;
+-   let last = avatar.status.max(avatar.phone).max(avatar.headset);
+-   if avatar.colored + 8 > held || held + last >= size || size > 0x400 {
+-      return Err(format!("the avatar does not fit its leaf of {size:#x} bytes"));
+-   }
+-   let makers = ix.loaders(vtable..vtable + 1);
+-   let leaf = makers
+-      .iter()
+-      .filter(|maker| {
+-         makers
+-            .iter()
+-            .all(|other| other.start == maker.start || other.calls().contains(&maker.start))
+-      })
+-      .map(|maker| maker.start)
+-      .collect::<Vec<_>>();
+-   if makers.iter().count() < 2 {
+-      return Err("nothing hands an avatar to its leaf".to_owned());
+-   }
+-   Ok((crate::one("avatar leaf maker", &leaf)?, held))
++   })
+ }
+ 
+ fn around_dot<'ix>(ix: &Index<'_>, dot: Func<'ix>) -> Found<Func<'ix>> {
+diff --git a/crates/sigs/src/locate/phones.rs b/crates/sigs/src/locate/phones.rs
+index 976657d6..6257c524 100644
+--- a/crates/sigs/src/locate/phones.rs
++++ b/crates/sigs/src/locate/phones.rs
+@@ -26,23 +26,26 @@ use crate::{
+ 
+ const NAMED: &[u8] = b"online-mobile";
+ const HEADER: &str = "src/dm_header.rs";
+-const DRAWN: [&str; 3] = ["src/nav/friends.rs", HEADER, "src/ui/sidebar.rs"];
++const FRIENDS: &str = "src/nav/friends.rs";
++const DRAWN: [&str; 3] = [FRIENDS, HEADER, "src/ui/sidebar.rs"];
+ const LOOKUP: usize = 0x200;
+ const HEAD: usize = 24;
+ const SUMMARIES: usize = 3;
++const KEPT: usize = 3;
+ const USER: i64 = 8;
+ 
+ pub const NOBODY: u32 = 2;
+ 
+ #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+ pub struct PhoneStatus {
+-   pub sites:     Vec<usize>,
+-   pub presence:  usize,
+-   pub mobile:    usize,
+-   pub desktop:   usize,
+-   pub vr:        usize,
+-   pub signed_in: usize,
+-   pub account:   usize,
++   pub sites:      Vec<usize>,
++   pub remembered: Option<usize>,
++   pub presence:   usize,
++   pub mobile:     usize,
++   pub desktop:    usize,
++   pub vr:         usize,
++   pub signed_in:  usize,
++   pub account:    usize,
+ }
+ 
+ struct Asked {
+@@ -115,6 +118,9 @@ pub fn phone_status(ix: &Index<'_>) -> Found<PhoneStatus> {
+       return Err(format!("{} avatars ask for phones", sites.len()));
+    }
+ 
++   let remembered =
++      remembered(ix, &both, phone.start, headset).filter(|site| !sites.contains(site));
++
+    let presence = presence(ix, &asked)?;
+    words(ix, presence, 0)?;
+    let status =
+@@ -122,6 +128,7 @@ pub fn phone_status(ix: &Index<'_>) -> Found<PhoneStatus> {
+    let at = |offset: u64| usize::try_from(offset).map_err(|err| err.to_string());
+    Ok(PhoneStatus {
+       sites,
++      remembered,
+       presence,
+       mobile: status(asked.mobile)?,
+       desktop: status(asked.desktop)?,
+@@ -131,6 +138,115 @@ pub fn phone_status(ix: &Index<'_>) -> Found<PhoneStatus> {
+    })
+ }
+ 
++fn remembered(ix: &Index<'_>, both: &Funcs<'_>, phone: usize, headset: usize) -> Option<usize> {
++   let at = one(
++      ix.source(FRIENDS)
++         .and(both)
++         .iter()
++         .filter_map(|func| takes_back(&insns(ix, func), phone, headset)),
++   )?;
++   one(
++      both
++         .iter()
++         .filter_map(|func| puts_away(&insns(ix, func), phone, headset, at)),
++   )
++}
++
++fn takes_back(body: &[Instruction], phone: usize, headset: usize) -> Option<i64> {
++   one(
++      asked_both(body, phone, headset).filter_map(|(site, phone, headset)| {
++         let [empty, leave] = body[..site].windows(2).rfind(|pair| {
++            compares(&pair[0], 4, u64::from(NOBODY))
++               && pair[0].memory_index() == Register::None
++               && pair[1].mnemonic() == Mnemonic::Jne
++         })?
++         else {
++            return None;
++         };
++         let [first, second] = body
++            .windows(2)
++            .find(|pair| pair[0].ip() == leave.near_branch_target())?
++         else {
++            return None;
++         };
++         let at = first.memory_displacement64().cast_signed();
++         (loads(first)
++            && loads(second)
++            && first.op0_register() == phone.op0_register()
++            && second.op0_register() == headset.op0_register()
++            && phone.op0_kind() == OpKind::Register
++            && headset.op0_kind() == OpKind::Register
++            && first.memory_base() == empty.memory_base()
++            && second.memory_base() == empty.memory_base()
++            && second.memory_displacement64().cast_signed() == at + 1)
++            .then(|| at - empty.memory_displacement64().cast_signed())
++            .filter(|&at| at > 0)
++      }),
++   )
++}
++
++fn puts_away(body: &[Instruction], phone: usize, headset: usize, at: i64) -> Option<usize> {
++   let stored = |answer: &Instruction, at: i64| {
++      one(body.windows(2).filter_map(|pair| {
++         let [load, store] = pair else {
++            return None;
++         };
++         (loads(load)
++            && answer.op0_kind() == OpKind::Memory
++            && load.memory_base() == answer.memory_base()
++            && load.memory_displacement64() == answer.memory_displacement64()
++            && store.mnemonic() == Mnemonic::Mov
++            && store.op0_kind() == OpKind::Memory
++            && store.op1_kind() == OpKind::Register
++            && store.op1_register() == load.op0_register()
++            && store.memory_index() == Register::None
++            && store.memory_base() != load.memory_base()
++            && store.memory_base() != Register::RSP
++            && store.memory_displacement64().cast_signed() == at)
++            .then(|| store.memory_base())
++      }))
++   };
++   one(
++      asked_both(body, phone, headset).filter_map(|(site, phone, headset)| {
++         (stored(phone, at)? == stored(headset, at + 1)?).then_some(site)
++      }),
++   )
++   .and_then(|site| usize::try_from(body[site].ip()).ok())
++}
++
++fn asked_both(
++   body: &[Instruction],
++   phone: usize,
++   headset: usize,
++) -> impl Iterator<Item = (usize, &Instruction, &Instruction)> {
++   let calls = move |at: usize, callee: usize| {
++      body[at].op0_kind() == OpKind::NearBranch64
++         && usize::try_from(body[at].near_branch_target()) == Ok(callee)
++   };
++   let kept = |at: usize| {
++      body[at + 1..].iter().take(KEPT).find(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.op1_kind() == OpKind::Register
++            && insn.op1_register() == Register::AL
++      })
++   };
++   (0..body.len()).filter_map(move |site| {
++      if body[site].mnemonic() != Mnemonic::Call || !calls(site, phone) {
++         return None;
++      }
++      let next = (site + 1..body.len()).find(|&at| body[at].mnemonic() == Mnemonic::Call)?;
++      (calls(next, headset)).then_some((site, kept(site)?, kept(next)?))
++   })
++}
++
++fn loads(insn: &Instruction) -> bool {
++   insn.mnemonic() == Mnemonic::Mov
++      && insn.op0_kind() == OpKind::Register
++      && insn.op0_register().size() == 1
++      && insn.op1_kind() == OpKind::Memory
++      && insn.memory_index() == Register::None
++}
++
+ fn on_phone<'ix>(ix: &'ix Index<'_>) -> Found<Func<'ix>> {
+    let called = |funcs: &Funcs<'_>| {
+       only(
+diff --git a/crates/sigs/src/locate/settings.rs b/crates/sigs/src/locate/settings.rs
+index 0e1c2b14..50aebed5 100644
+--- a/crates/sigs/src/locate/settings.rs
++++ b/crates/sigs/src/locate/settings.rs
+@@ -1441,16 +1441,26 @@ fn outlined_setter(ix: &Index<'_>, changed: usize, offset: isize, head: usize) -
+          && stores_page(ix, store, offset)
+          && head[..call].iter().all(|step| step.writes & kept == 0)
+       {
+-         found.push((func.size(), func.start, store));
++         let loads = steps[call + 1..]
++            .iter()
++            .take_while(|step| step.op != Op::Call(changed))
++            .any(|step| {
++               matches!(step.op, Op::Store {
++                  value: Value::Imm(1),
++                  size: 1,
++                  ..
++               })
++            });
++         found.push((!loads, func.size(), func.start, store));
+       }
+    }
+    found.sort_unstable();
+    found.dedup();
+    let select = only(
+-      found.iter().map(|&(_, _, store)| store).collect(),
++      found.iter().map(|&(.., store)| store).collect(),
+       "settings page store",
+    )?;
+-   let &(_, setter, _) = found.first().ok_or("settings page setter not found")?;
++   let &(_, _, setter, _) = found.first().ok_or("settings page setter not found")?;
+    Ok(PageSelect { setter, select })
+ }
+ 
+diff --git a/crates/sigs/src/locate/typed_count.rs b/crates/sigs/src/locate/typed_count.rs
+index c128c3b3..85075527 100644
+--- a/crates/sigs/src/locate/typed_count.rs
++++ b/crates/sigs/src/locate/typed_count.rs
+@@ -39,6 +39,9 @@ const STYLES: u16 = 64;
+ const SMALL: f32 = 10.0;
+ const LINE: f32 = 12.0;
+ const THEME_COLORS: u64 = 0x100;
++const BEHIND: usize = 0x200;
++const ASKER: usize = 0x60;
++const KEEP: usize = 4;
+ 
+ #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+ pub struct TypedCount {
+@@ -77,6 +80,7 @@ pub struct TextBox {
+    pub count: usize,
+    pub read:  Option<usize>,
+    pub kind:  Option<Kind>,
++   pub asked: Option<usize>,
+ }
+ 
+ #[derive(
+@@ -157,11 +161,33 @@ pub fn typed_count(ix: &Index<'_>) -> Found<TypedCount> {
+                   count: usize::try_from(insn.ip()).map_err(|err| err.to_string())?,
+                   read:  editor_read(&body[..at], &text),
+                   kind:  corner.as_ref().ok().map(|corner| corner.kind(func.start)),
++                  asked: None,
+                });
+             }
+          }
+       }
+    }
++   let edits = |boxes: &[TextBox]| boxes.iter().any(|place| place.kind == Some(Kind::Edit));
++   if let Ok(corner) = &corner
++      && !edits(&boxes)
++   {
++      let under = above
++         .iter()
++         .filter(|(_, above)| above.contains(&corner.edit))
++         .map(|(drawn, _)| *drawn)
++         .collect::<Vec<_>>();
++      if !under.is_empty()
++         && let Some(place) = behind(ix, corner.edit, length, layout, &text)
++      {
++         used.extend(under);
++         boxes.push(place);
++      }
++   }
++   let room = corner.and_then(|corner| {
++      edits(&boxes)
++         .then_some(corner.room)
++         .ok_or_else(|| "the box of an edited message counts elsewhere".to_owned())
++   });
+    let reads = boxes
+       .iter()
+       .filter_map(|place| called_at(ix, place.read?))
+@@ -184,10 +210,146 @@ pub fn typed_count(ix: &Index<'_>) -> Found<TypedCount> {
+       boxes,
+       drawn: used,
+       text,
+-      room: corner.map(|corner| corner.room),
++      room,
+    })
+ }
+ 
++fn behind(
++   ix: &Index<'_>,
++   edit: usize,
++   length: usize,
++   layout: Layout,
++   text: &EditorText,
++) -> Option<TextBox> {
++   let counts = |start: usize| {
++      ix.func(start).is_ok_and(|func| {
++         func.size() <= STATE_MOST
++            && func.calls().first() == Some(&length)
++            && self::layout(ix, &func.steps())
++               == Some(Layout {
++                  always: false,
++                  ..layout
++               })
++      })
++   };
++   let callees = ix
++      .func(edit)
++      .ok()?
++      .calls()
++      .into_iter()
++      .collect::<BTreeSet<_>>();
++   one(callees.into_iter().filter_map(|start| {
++      let func = ix.func(start).ok().filter(|func| func.size() <= BEHIND)?;
++      let body = insns(ix, &func);
++      let at = one((0..body.len()).filter(|&at| called(&body[at]).is_some_and(&counts)))?;
++      if !hands_on(&body[..at]) {
++         return None;
++      }
++      let sites = ix.call_sites(start);
++      let (here, others): (Vec<usize>, Vec<usize>) = sites
++         .into_iter()
++         .partition(|&site| ix.function(site).is_some_and(|func| func.start == edit));
++      let ([_], &[other]) = (here.as_slice(), others.as_slice()) else {
++         return None;
++      };
++      let asker = ix.function(other)?;
++      if !asks(ix, &asker, start) || !remembered(ix, asker.start) {
++         return None;
++      }
++      Some(TextBox {
++         count: usize::try_from(body[at].ip()).ok()?,
++         read:  Some(editor_read(&body[..at], text)?),
++         kind:  Some(Kind::Edit),
++         asked: Some(asker.start),
++      })
++   }))
++}
++
++fn hands_on(body: &[Instruction]) -> bool {
++   let moved = |insn: &Instruction| {
++      (insn.mnemonic() == Mnemonic::Mov
++         && insn.op0_kind() == OpKind::Register
++         && insn.op1_kind() == OpKind::Register)
++         .then(|| (insn.op0_register(), insn.op1_register()))
++   };
++   let kept = body
++      .iter()
++      .take(NEAR)
++      .filter_map(moved)
++      .find(|&(_, from)| from == Register::RCX)
++      .map(|(kept, _)| kept);
++   let given = body
++      .iter()
++      .rfind(|insn| {
++         insn.op_count() > 0
++            && insn.op0_kind() == OpKind::Register
++            && insn.op0_register() == Register::RCX
++      })
++      .and_then(moved)
++      .map(|(_, from)| from);
++   kept.is_some() && kept == given
++}
++
++fn asks(ix: &Index<'_>, asker: &Func<'_>, helper: usize) -> bool {
++   let body = insns(ix, asker);
++   let Some(at) = one((0..body.len()).filter(|&at| called(&body[at]) == Some(helper))) else {
++      return false;
++   };
++   asker.size() <= ASKER
++      && body[at..].windows(2).any(|pair| {
++         pair[0].mnemonic() == Mnemonic::Cmp
++            && pair[0].op0_kind() == OpKind::Register
++            && pair[0].op1_kind() != OpKind::Register
++            && pair[0].op1_kind() != OpKind::Memory
++            && pair[0].immediate(1) == NONE
++            && pair[1].mnemonic() == Mnemonic::Setne
++            && pair[1].op0_register() == Register::AL
++      })
++}
++
++fn remembered(ix: &Index<'_>, asker: usize) -> bool {
++   let kept = ix
++      .call_sites(asker)
++      .into_iter()
++      .map(|site| {
++         let body = insns(ix, &ix.function(site)?);
++         let at = body
++            .iter()
++            .position(|insn| usize::try_from(insn.ip()) == Ok(site))?;
++         let after = &body[at + 1..];
++         let held = |insn: &Instruction| (insn.memory_base(), insn.memory_displacement64());
++         let stored = after.iter().take(KEEP).position(|insn| {
++            insn.mnemonic() == Mnemonic::Mov
++               && insn.op0_kind() == OpKind::Memory
++               && insn.memory_index() == Register::None
++               && insn.op1_kind() == OpKind::Register
++               && insn.op1_register() == Register::AL
++         })?;
++         let place = held(&after[stored]);
++         let compared = after[..stored].windows(2).any(|pair| {
++            pair[0].mnemonic() == Mnemonic::Mov
++               && pair[0].op0_kind() == OpKind::Register
++               && pair[0].op1_kind() == OpKind::Memory
++               && held(&pair[0]) == place
++               && pair[1].mnemonic() == Mnemonic::Xor
++               && pair[1].op0_kind() == OpKind::Register
++               && pair[1].op0_register() == pair[0].op0_register()
++               && pair[1].op1_kind() == OpKind::Register
++               && pair[1].op1_register() == Register::AL
++         });
++         Some((place.1, compared))
++      })
++      .collect::<Option<Vec<_>>>();
++   kept.is_some_and(|kept| {
++      kept.iter().filter(|(_, compared)| *compared).count() == 1
++         && kept.iter().all(|(place, _)| *place == kept[0].0)
++   })
++}
++
++fn one<T>(mut found: impl Iterator<Item = T>) -> Option<T> {
++   found.next().filter(|_| found.next().is_none())
++}
++
+ fn called_at(ix: &Index<'_>, site: usize) -> Option<usize> {
+    insns(ix, &ix.function(site)?)
+       .iter()
