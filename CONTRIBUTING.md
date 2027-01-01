@@ -21,6 +21,12 @@ cargo test --workspace
 
 That covers `crates/`. Modules also need clang and `wasm-opt` from Binaryen. The launcher and the runtime build only on Windows, with the C++ tools of Visual Studio and clang.
 
+On Windows, this builds the mod itself, from a commit without open changes.
+
+```sh
+cargo xtask dist --channel alpha --version 0.1.0-dev.1 --serial 1
+```
+
 ## Before a pull request
 
 `cargo deny` needs `cargo install cargo-deny --locked` once.
