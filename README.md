@@ -21,272 +21,372 @@ Only for Discord's new app, Phoenix. **[Do I have it?](#do-i-have-phoenix)**
 
 ## Features
 
-Plumecord adds more than 180 extras to Discord's new Windows app. You find them in Discord's settings, and almost all are off until you turn them on.
-
-- **Deleted messages** stay in the chat, and edited ones show the old text
-- **Music** sits above your name, with lyrics that follow the song
-- **Themes** and wallpapers, also videos, and colors that follow your song
-- **DMs** show the last message, and which ones still wait for your answer
-- **Translate** what others write, and your own messages before you send them
-- **Links** to X, Instagram and TikTok that you send get working previews again
-- **Privacy** with hidden typing and links without tracking
+Plumecord adds more than 180 extras to Discord's new Windows app. You find them in Discord's settings under Plumecord Settings, in the same groups as here, and almost all are off until you turn them on. The search at the top of the settings finds each one by its name, and by the name of its Vencord plugin too.
 
 <details>
-<summary><b>All 183 features</b></summary>
+<summary><b>Message Logger</b> (2)</summary>
 
-<br>
+| Feature | What it does |
+|---|---|
+| **Keep deleted and edited messages** | You still see what others deleted or changed |
+| **Message log window and ghost pings** | Search everything that was kept, including ghost pings |
 
-**Message Logger**
+</details>
 
-- **Keep deleted and edited messages.** You still see what others deleted or changed
-- **Message log window and ghost pings.** Search everything that was kept, including ghost pings
+<details>
+<summary><b>Look &amp; Feel</b> (4)</summary>
 
-**Look & Feel**
+| Feature | What it does |
+|---|---|
+| **Themes** | Turns on the theme you pick, make or import on the Themes page. The wallpaper can take the colors of the song that plays, and each account can keep its own theme |
+| **Custom fonts** | Pick your own fonts for Discord |
+| **Client theme** | Tint Discord's grays with one color |
+| **Emoji set** | Emoji in Apple's, Google's or another style |
 
-- **Themes.** Turns on the theme you pick, make or import on the Themes page
-- **Custom fonts.** Pick your own fonts for Discord
-- **Client theme.** Tint Discord's grays with one color
-- **Emoji set.** Emoji in Apple's, Google's or another style
+</details>
 
-**Music**
+<details>
+<summary><b>Music</b> (4)</summary>
 
-- **Music panel.** What's playing, with buttons, above your name
-- **Share the song.** `/song` writes what's playing into your message box
-- **Lyrics.** Words that follow the song, from the Music panel
-- **Spotify tweaks.** Spotify keeps playing while you talk in voice
+| Feature | What it does |
+|---|---|
+| **Music panel** | What's playing, with buttons, above your name |
+| **Share the song** | `/song` writes what's playing into your message box |
+| **Lyrics** | Words that follow the song, from the Music panel |
+| **Spotify tweaks** | Spotify keeps playing while you talk in voice |
 
-**Names & Badges**
+</details>
 
-- **Show usernames.** Usernames before nicknames in chat
-- **Private names and pictures.** Give people a name and a picture that only you see
-- **Role colors everywhere.** Role colors in mentions, reactions, polls and voice
-- **Name colors.** A steady color for names without a role color
-- **Time zones.** See what time it is for the people you pick
-- **Badges from other mods.** Shows badges people have in Vencord and other mods
-- **Fix unknown mentions.** Names instead of `@unknown-user`
-- **Expand roles.** Profiles show every role right away
-- **Typing in channel list.** See in the channel list where people are typing
-- **Pictures in mentions.** Profile pictures before names, role icons after them
-- **More tags on names.** Tags for server owners, admins, mods and webhooks
-- **Badges in chat.** Discord's profile badges next to names in messages
-- **Roles in chat.** The highest role of someone next to their name in messages
-- **Owner crown.** The crown beside a server's owner in the member list
-- **More in role menus.** See who has a role, copy its color, view its icon
-- **Always animate.** Profile pictures and server icons move without pointing
-- **Round status dots.** Every status dot is a full circle, told apart by its color
-- **Typing tweaks.** Profile pictures and role colors where it says who is typing
-- **Platform icons.** Shows if people are on desktop, phone, web or console
+<details>
+<summary><b>Names &amp; Badges</b> (19)</summary>
 
-**Server & Channel List**
+| Feature | What it does |
+|---|---|
+| **Show usernames** | Usernames before nicknames in chat |
+| **Private names and pictures** | Give people a name and a picture that only you see |
+| **Role colors everywhere** | Role colors in mentions, reactions, polls and voice |
+| **Name colors** | A steady color for names without a role color |
+| **Time zones** | See what time it is for the people you pick |
+| **Badges from other mods** | Shows badges people have in Vencord and other mods |
+| **Fix unknown mentions** | Names instead of `@unknown-user` |
+| **Expand roles** | Profiles show every role right away |
+| **Typing in channel list** | See in the channel list where people are typing |
+| **Pictures in mentions** | Profile pictures before names, role icons after them |
+| **More tags on names** | Tags for server owners, admins, mods and webhooks |
+| **Badges in chat** | Discord's profile badges next to names in messages |
+| **Roles in chat** | The highest role of someone next to their name in messages |
+| **Owner crown** | The crown beside a server's owner in the member list |
+| **More in role menus** | See who has a role, copy its color, view its icon |
+| **Always animate** | Profile pictures and server icons move without pointing |
+| **Round status dots** | Every status dot is a full circle, told apart by its color |
+| **Typing tweaks** | Profile pictures and role colors where it says who is typing |
+| **Platform icons** | Shows if people are on desktop, phone, web or console |
 
-- **Friend and server counts.** Friends online or your server count under Home
-- **Mark all as read.** A button that marks every server as read
-- **Collapse channel list.** Fold the channel list away with a button or Ctrl+Shift+B
-- **Better folders.** Open folders get a bar of their own and can close by themselves
-- **Plain folder icons.** Closed folders show a folder, not four small server icons
-- **Own folder icons.** Give a folder a picture or an emoji of your own
-- **Resize the member list.** Drag its left edge, as you do with the channel list
-- **Hide servers.** Right-click a server or folder to hide it from the list
-- **Last message in DMs.** See the last message under each name, and how old it is
-- **Unanswered DMs.** A small ghost on DMs where you didn't write back
-- **Unread counts.** See how many messages you haven't read in a channel
-- **Plain channel names.** Channel names without emoji and decoration
+</details>
 
-**Writing Messages**
+<details>
+<summary><b>Server &amp; Channel List</b> (12)</summary>
 
-- **Silent typing.** Others don't see when you're typing
-- **Silent messages.** Send messages without a ping or sound
-- **Text replace.** Replaces words in your messages as you send them
-- **Send timestamps.** Send times that show in each reader's own time zone
-- **No ping on your replies.** Your replies start with the ping turned off
-- **Ctrl+Enter to send.** Enter starts a new line, Ctrl+Enter sends
-- **Translate.** Translate messages, and your own before you send them
-- **Message preview.** See your message as it will look before you send it
-- **Character counter.** See how long your message is while you write it
-- **Plain link paste.** A link pasted over selected text replaces the text
-- **Custom commands.** Save texts as tags and send them with your own slash commands
+| Feature | What it does |
+|---|---|
+| **Friend and server counts** | Friends online or your server count under Home |
+| **Mark all as read** | A button that marks every server as read |
+| **Collapse channel list** | Fold the channel list away with a button or <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>B</kbd> |
+| **Better folders** | Open folders get a bar of their own and can close by themselves |
+| **Plain folder icons** | Closed folders show a folder, not four small server icons |
+| **Own folder icons** | Give a folder a picture or an emoji of your own |
+| **Resize the member list** | Drag its left edge, as you do with the channel list |
+| **Hide servers** | Right-click a server or folder to hide it from the list |
+| **Last message in DMs** | See the last message under each name, and how old it is |
+| **Unanswered DMs** | A small ghost on DMs where you didn't write back |
+| **Unread counts** | See how many messages you haven't read in a channel |
+| **Plain channel names** | Channel names without emoji and decoration |
 
-**Message Actions**
+</details>
 
-- **Quick delete.** Delete your messages without the confirmation
-- **View raw.** See and copy the raw text and data of messages and more
-- **Message click actions.** Reply, edit or delete by clicking a message
-- **Quick reply.** Reply and edit with Ctrl and the arrow keys
-- **Quick mention.** A button over messages that mentions the author
-- **Show all message buttons.** Every message button without holding Shift
-- **Pin without asking.** Pin and unpin messages without Discord's question
-- **Full menu in search results.** Reply, edit and more when you right-click a result
-- **Hide messages.** Hide single messages and DMs, only on this PC
-- **Hide media.** Hide a message's pictures, files and embeds on this PC
-- **Export messages.** Save a message as a text file
-- **Download all attachments.** Save every image and video of a message at once
-- **Copy file contents.** Copy the text of an attached file
-- **Preview any link.** Get the preview when a link shows none
-- **Find reply.** Jump from a message to its first reply
-- **Better forwards.** See where a forward is from and choose what you forward
-- **Copy mention.** Copy a mention of someone from their right-click menu
-- **Copy user URLs.** Copy a link to someone's profile from their right-click menu
-- **Copy status links.** Copy the links behind the buttons in someone's status
-- **Copy profile colors.** Copy the two color codes of someone's profile
-- **Quote picture.** Turn a message into a picture with name and avatar
+<details>
+<summary><b>Writing Messages</b> (11)</summary>
 
-**Emoji & GIFs**
+| Feature | What it does |
+|---|---|
+| **Silent typing** | Others don't see when you're typing |
+| **Silent messages** | Send messages without a ping or sound |
+| **Text replace** | Replaces words in your messages as you send them |
+| **Send timestamps** | Send times that show in each reader's own time zone |
+| **No ping on your replies** | Your replies start with the ping turned off |
+| **Ctrl+Enter to send** | <kbd>Enter</kbd> starts a new line, <kbd>Ctrl</kbd>+<kbd>Enter</kbd> sends |
+| **Translate** | Translate messages, and your own before you send them |
+| **Message preview** | See your message as it will look before you send it |
+| **Character counter** | See how long your message is while you write it |
+| **Plain link paste** | A link pasted over selected text replaces the text |
+| **Custom commands** | Save texts as tags and send them with your own slash commands |
 
-- **More quick reactions.** More emoji in the bar when you point at a message
-- **Favorite any media.** Add images, videos and files to your favorites
-- **GIF shuffle.** A button in the GIF picker that sends a random favorite
-- **GIF names.** Name your GIFs and send them with `:name:`
-- **Paste GIFs.** Picked GIFs wait in the message box until you send
-- **Favorite emoji first.** Your favorites come first when you type an emoji name
-- **Paste stickers.** Picked stickers wait in the message box until you send
-- **Favorite GIFs first.** The GIF picker opens on your favorites
-- **Who reacted.** Shows who reacted, right inside each reaction
+</details>
 
-**Images & Files**
+<details>
+<summary><b>Message Actions</b> (21)</summary>
 
-- **Reverse image search.** Find an image on Google, Yandex, SauceNAO, TinEye and more
-- **View icons.** Open and save avatars, icons and banners full size
-- **Full quality images.** Images open in full quality, not as Discord's smaller copies
-- **No image grid.** Images in a message sit one under another, uncropped
-- **Image file names.** Point at an image to see its file name
-- **Keep image links.** The link stays visible above its image
-- **GIF descriptions.** GIFs without alt text get one from their tags or file name
-- **Zip preview.** See what is inside a zip before you save it
-- **Direct file download.** Files save to a folder you pick, not through your browser
-- **Download voice messages.** A download button in every voice message, after the volume
-- **More avatar zoom.** Zoom in further when you crop an avatar or server icon
+| Feature | What it does |
+|---|---|
+| **Quick delete** | Delete your messages without the confirmation |
+| **View raw** | See and copy the raw text and data of messages and more |
+| **Message click actions** | Reply, edit or delete by clicking a message |
+| **Quick reply** | Reply and edit with <kbd>Ctrl</kbd> and the arrow keys |
+| **Quick mention** | A button over messages that mentions the author |
+| **Show all message buttons** | Every message button without holding <kbd>Shift</kbd> |
+| **Pin without asking** | Pin and unpin messages without Discord's question |
+| **Full menu in search results** | Reply, edit and more when you right-click a result |
+| **Hide messages** | Hide single messages and DMs, only on this PC |
+| **Hide media** | Hide a message's pictures, files and embeds on this PC |
+| **Export messages** | Save a message as a text file |
+| **Download all attachments** | Save every image and video of a message at once |
+| **Copy file contents** | Copy the text of an attached file |
+| **Preview any link** | Get the preview when a link shows none |
+| **Find reply** | Jump from a message to its first reply |
+| **Better forwards** | See where a forward is from and choose what you forward |
+| **Copy mention** | Copy a mention of someone from their right-click menu |
+| **Copy user URLs** | Copy a link to someone's profile from their right-click menu |
+| **Copy status links** | Copy the links behind the buttons in someone's status |
+| **Copy profile colors** | Copy the two color codes of someone's profile |
+| **Quote picture** | Turn a message into a picture with name and avatar |
 
-**Links & Previews**
+</details>
 
-- **Show or hide embeds.** Take previews off a message for everyone, or bring them back
-- **Fix social embeds.** Working previews for X, Instagram and TikTok links you send
-- **DeArrow.** YouTube titles and thumbnails without clickbait, by the community
-- **Message link embeds.** Shows the message behind a message link
-- **Message tooltips.** Point at a message link or a reply to read the message
-- **Plain message links.** Message links from PTB or Canary are sent as normal discord.com links
-- **Load missing replies.** Shows the message a reply answers when Discord couldn't load it
-- **Reply timestamps.** Replies show when the message they answer was sent
-- **Link colors.** Links to websites you pick get their own color
-- **Open links in apps.** Spotify, Steam and other links you click open in their apps
-- **Always trust links.** Links open without Discord asking, also ones that hide where they lead
-- **Better YouTube embeds.** YouTube players without ads, and more videos play inside Discord
-- **Quieter Spotify embeds.** Spotify players in messages start at the volume you pick
-- **Search engine.** Search selected text with an engine you pick
+<details>
+<summary><b>Emoji &amp; GIFs</b> (9)</summary>
 
-**Voice & Calls**
+| Feature | What it does |
+|---|---|
+| **More quick reactions** | More emoji in the bar when you point at a message |
+| **Favorite any media** | Add images, videos and files to your favorites |
+| **GIF shuffle** | A button in the GIF picker that sends a random favorite |
+| **GIF names** | Name your GIFs and send them with `:name:` |
+| **Paste GIFs** | Picked GIFs wait in the message box until you send |
+| **Favorite emoji first** | Your favorites come first when you type an emoji name |
+| **Paste stickers** | Picked stickers wait in the message box until you send |
+| **Favorite GIFs first** | The GIF picker opens on your favorites |
+| **Who reacted** | Shows who reacted, right inside each reaction |
 
-- **Call timer.** How long you've been in the call
-- **Stay in calls.** Discord no longer removes you from calls when you're idle
-- **Ignore calls.** Calls from people or groups you pick don't ring
-- **Double-click to join.** Join voice channels only with a double-click
-- **Voice indicator.** An icon after the name of anyone in voice
-- **Noise suppression in the menu.** Pick Krisp, Standard or None from the microphone menu
-- **Call log.** Who joined, left or moved while you were in the call
-- **Voice badge on muted servers.** Muted servers also show when someone is in voice
-- **Say who joins.** A voice tells you who joins, leaves or moves out of your call
+</details>
 
-**Notifications & Pings**
+<details>
+<summary><b>Images &amp; Files</b> (11)</summary>
 
-- **New login alerts.** A banner when your account signs in on a new device
-- **Notification volume.** Set how loud Discord's own sounds are
-- **Notification title.** Windows notifications say who replied to whom, and where
-- **One ping per DM.** Only the first unread message of a chat makes a sound
-- **Reply ping control.** Only people you pick ping you when they reply to you
-- **Silence people.** People you pick no longer ping you
-- **Open account badge.** The taskbar badge counts only the account you have open
-- **Better sessions.** Name your devices and see which ones are new
-- **Removal alerts.** A banner when you lose a friend, server, group or role
-- **Keyword pings.** Messages with your keywords ping you like a mention
-- **Messages as cards.** New messages come up as small cards inside Discord
+| Feature | What it does |
+|---|---|
+| **Reverse image search** | Find an image on Google, Yandex, SauceNAO, TinEye and more |
+| **View icons** | Open and save avatars, icons and banners full size |
+| **Full quality images** | Images open in full quality, not as Discord's smaller copies |
+| **No image grid** | Images in a message sit one under another, uncropped |
+| **Image file names** | Point at an image to see its file name |
+| **Keep image links** | The link stays visible above its image |
+| **GIF descriptions** | GIFs without alt text get one from their tags or file name |
+| **Zip preview** | See what is inside a zip before you save it |
+| **Direct file download** | Files save to a folder you pick, not through your browser |
+| **Download voice messages** | A download button in every voice message, after the volume |
+| **More avatar zoom** | Zoom in further when you crop an avatar or server icon |
 
-**Status & Activity**
+</details>
 
-- **Game activity button.** A button next to Mute that shows or hides the game you play
-- **Idle time.** Choose when Discord sets you idle, or never
-- **Status while you play.** Sets you to Do Not Disturb in a game, and back after it
-- **Activity icons.** Shows what people play or listen to, after their name
-- **Hide games and apps.** Pick games and apps that never show on your profile
-- **Status presets.** Save custom statuses and set one again with a click
+<details>
+<summary><b>Links &amp; Previews</b> (14)</summary>
 
-**Sounds**
+| Feature | What it does |
+|---|---|
+| **Show or hide embeds** | Take previews off a message for everyone, or bring them back |
+| **Fix social embeds** | Working previews for X, Instagram and TikTok links you send |
+| **DeArrow** | YouTube titles and thumbnails without clickbait, by the community |
+| **Message link embeds** | Shows the message behind a message link |
+| **Message tooltips** | Point at a message link or a reply to read the message |
+| **Plain message links** | Message links from PTB or Canary are sent as normal discord.com links |
+| **Load missing replies** | Shows the message a reply answers when Discord couldn't load it |
+| **Reply timestamps** | Replies show when the message they answer was sent |
+| **Link colors** | Links to websites you pick get their own color |
+| **Open links in apps** | Spotify, Steam and other links you click open in their apps |
+| **Always trust links** | Links open without Discord asking, also ones that hide where they lead |
+| **Better YouTube embeds** | YouTube players without ads, and more videos play inside Discord |
+| **Quieter Spotify embeds** | Spotify players in messages start at the volume you pick |
+| **Search engine** | Search selected text with an engine you pick |
 
-- **Your own sounds.** Play your own files instead of Discord's sounds, or turn some off
-- **Secret ringtone.** Calls always ring with one of Discord's two secret ringtones
+</details>
 
-**Privacy**
+<details>
+<summary><b>Voice &amp; Calls</b> (9)</summary>
 
-- **Block Discord analytics.** Stops Discord's reports on how you use the app
-- **Clean links.** Remove tracking from links you send and receive
-- **Anonymous file names.** Others see a new name instead of your file's name
-- **Keep apps out of Discord.** Games and apps on your PC can't connect to Discord
-- **Streamer mode while you stream.** Turns on Discord's streamer mode when you share your screen
+| Feature | What it does |
+|---|---|
+| **Call timer** | How long you've been in the call |
+| **Stay in calls** | Discord no longer removes you from calls when you're idle |
+| **Ignore calls** | Calls from people or groups you pick don't ring |
+| **Double-click to join** | Join voice channels only with a double-click |
+| **Voice indicator** | An icon after the name of anyone in voice |
+| **Noise suppression in the menu** | Pick Krisp, Standard or None from the microphone menu |
+| **Call log** | Who joined, left or moved while you were in the call |
+| **Voice badge on muted servers** | Muted servers also show when someone is in voice |
+| **Say who joins** | A voice tells you who joins, leaves or moves out of your call |
 
-**Less Clutter**
+</details>
 
-- **Hide Nitro and Shop.** Removes Nitro, Shop, Quests and the Gift button
-- **Hide message box buttons.** Hide the Gift, GIF, sticker and Apps buttons, each on its own
-- **Hide request badges.** Removes the counts for requests and Nitro offers
-- **Plain profiles.** No Nitro colors on other people's profiles
-- **Fewer animations.** Messages appear and disappear without fading
-- **No F1 help.** F1 no longer opens Discord's help page
-- **No onboarding delay.** Server welcome screens open without the 3 second wait
-- **Better settings.** Settings open without fading, and the gear menu by your name is sorted
+<details>
+<summary><b>Notifications &amp; Pings</b> (11)</summary>
 
-**Filters & Blocking**
+| Feature | What it does |
+|---|---|
+| **New login alerts** | A banner when your account signs in on a new device |
+| **Notification volume** | Set how loud Discord's own sounds are |
+| **Notification title** | Windows notifications say who replied to whom, and where |
+| **One ping per DM** | Only the first unread message of a chat makes a sound |
+| **Reply ping control** | Only people you pick ping you when they reply to you |
+| **Silence people** | People you pick no longer ping you |
+| **Open account badge** | The taskbar badge counts only the account you have open |
+| **Better sessions** | Name your devices and see which ones are new |
+| **Removal alerts** | A banner when you lose a friend, server, group or role |
+| **Keyword pings** | Messages with your keywords ping you like a mention |
+| **Messages as cards** | New messages come up as small cards inside Discord |
 
-- **Block keywords.** Hide messages that contain words you choose
-- **Hide blocked messages.** Messages from blocked people disappear completely
-- **Blur NSFW.** Blur media in age-restricted channels until you point at it
-- **Show likely spammers.** Show messages from people Discord marks as likely spammers
+</details>
 
-**Profiles & Friends**
+<details>
+<summary><b>Status &amp; Activity</b> (6)</summary>
 
-- **ReviewDB.** Read and write reviews of people and servers
-- **Linked accounts on profiles.** Icons of someone's linked accounts on their profile
-- **Community banners.** Banners from the USRBG list for people without their own
-- **Profile colors from bios.** Shows the two profile colors some people hide in their bio
-- **Mutual groups.** See which group chats you share with someone
+| Feature | What it does |
+|---|---|
+| **Game activity button** | A button next to Mute that shows or hides the game you play |
+| **Idle time** | Choose when Discord sets you idle, or never |
+| **Status while you play** | Sets you to Do Not Disturb in a game, and back after it |
+| **Activity icons** | Shows after the name what people play or listen to |
+| **Hide games and apps** | Pick games and apps that never show on your profile |
+| **Status presets** | Save custom statuses and set one again with a click |
 
-**Server Tools**
+</details>
 
-- **Member count.** Total and online members above the member list
-- **New server defaults.** Your notification settings for every server you join
-- **Timeout duration.** See how long someone's timeout still lasts
-- **Server info.** A server's owner, age, boosts and more in one place
-- **Permissions viewer.** See who may do what, and which role gives it
-- **Show paused invites.** See when a server has paused its invites
-- **Show hidden channels.** See channels you have no access to in the channel list
-- **Forum defaults.** Forums open sorted and laid out the way you like
+<details>
+<summary><b>Sounds</b> (2)</summary>
 
-**Reading Messages**
+| Feature | What it does |
+|---|---|
+| **Your own sounds** | Play your own files instead of Discord's sounds, or turn some off |
+| **Secret ringtone** | Calls always ring with one of Discord's two secret ringtones |
 
-- **Message delay.** Show when a message arrived late
-- **Tables.** Tables people type with | and dashes show as real tables
-- **Color codes.** Show codes like `#FF0042` or rgb(255, 0, 66) in their color
-- **Tone indicators.** Explain tags like `/srs` or `/j` when you point at them
-- **Open all spoilers.** Ctrl-click one spoiler to open all of them in its message
-- **Cover words you choose.** Your words look like a spoiler until you click them
-- **No gap under code blocks.** Text under a code block starts right below it
-- **Custom timestamps.** Show message times in your own format
-- **Don't round times.** After 7.6 years it says 7 years ago, not 8
-- **Better code blocks.** Adds themes, line numbers and a copy button to code
+</details>
 
-**Getting Around**
+<details>
+<summary><b>Privacy</b> (5)</summary>
 
-- **Jump to.** Right-click a channel or DM to jump to its first or last message
-- **Jump to top.** An arrow over the chat that jumps to its first message
-- **Keep current channel.** Discord opens the channel you had open last
-- **Recent chats with Ctrl+Tab.** Hold Ctrl and press Tab to pick one of your last chats
-- **Your own shortcuts.** Set keys for lyrics, music, themes and more
-- **Jump to your last message.** Right-click a channel or DM to jump to what you wrote last
+| Feature | What it does |
+|---|---|
+| **Block Discord analytics** | Stops Discord's reports on how you use the app |
+| **Clean links** | Remove tracking from links you send and receive |
+| **Anonymous file names** | Others see a new name instead of your file's name |
+| **Keep apps out of Discord** | Games and apps on your PC can't connect to Discord |
+| **Streamer mode while you stream** | Turns on Discord's streamer mode when you share your screen |
 
-**Uploads**
+</details>
 
-- **Upload with one click.** Click the plus to upload a file, right-click it for its menu
+<details>
+<summary><b>Less Clutter</b> (8)</summary>
 
-**Streaming & Clips**
+| Feature | What it does |
+|---|---|
+| **Hide Nitro and Shop** | Removes Nitro, Shop, Quests and the Gift button |
+| **Hide message box buttons** | Hide the Gift, GIF, sticker and Apps buttons, each on its own |
+| **Hide request badges** | Removes the counts for requests and Nitro offers |
+| **Plain profiles** | No Nitro colors on other people's profiles |
+| **Fewer animations** | Messages appear and disappear without fading |
+| **No F1 help** | <kbd>F1</kbd> no longer opens Discord's help page |
+| **No onboarding delay** | Server welcome screens open without the 3 second wait |
+| **Better settings** | Settings open without fading, and the gear menu by your name is sorted |
 
-- **Full size stream preview.** See what someone is streaming before you join
+</details>
+
+<details>
+<summary><b>Filters &amp; Blocking</b> (4)</summary>
+
+| Feature | What it does |
+|---|---|
+| **Block keywords** | Hide messages that contain words you choose |
+| **Hide blocked messages** | Messages from blocked people disappear completely |
+| **Blur NSFW** | Blur media in age-restricted channels until you point at it |
+| **Show likely spammers** | Show messages from people Discord marks as likely spammers |
+
+</details>
+
+<details>
+<summary><b>Profiles &amp; Friends</b> (5)</summary>
+
+| Feature | What it does |
+|---|---|
+| **ReviewDB** | Read and write reviews of people and servers |
+| **Linked accounts on profiles** | Icons of someone's linked accounts on their profile |
+| **Community banners** | Banners from the USRBG list for people without their own |
+| **Profile colors from bios** | Shows the two profile colors some people hide in their bio |
+| **Mutual groups** | See which group chats you share with someone |
+
+</details>
+
+<details>
+<summary><b>Server Tools</b> (8)</summary>
+
+| Feature | What it does |
+|---|---|
+| **Member count** | Total and online members above the member list |
+| **New server defaults** | Your notification settings for every server you join |
+| **Timeout duration** | See how long someone's timeout still lasts |
+| **Server info** | A server's owner, age, boosts and more in one place |
+| **Permissions viewer** | See who may do what, and which role gives it |
+| **Show paused invites** | See when a server has paused its invites |
+| **Show hidden channels** | See channels you have no access to in the channel list |
+| **Forum defaults** | Forums open sorted and laid out the way you like |
+
+</details>
+
+<details>
+<summary><b>Reading Messages</b> (10)</summary>
+
+| Feature | What it does |
+|---|---|
+| **Message delay** | Show when a message arrived late |
+| **Tables** | Tables people type with `\|` and dashes show as real tables |
+| **Color codes** | Codes like `#FF0042` show in their color, and a click copies them |
+| **Tone indicators** | Point at a tag like `/srs` or `/j` to read what it means |
+| **Open all spoilers** | <kbd>Ctrl</kbd>-click one spoiler to open all of them in its message |
+| **Cover words you choose** | Your words look like a spoiler until you click them |
+| **No gap under code blocks** | Text under a code block starts right below it |
+| **Custom timestamps** | Show message times in your own format |
+| **Don't round times** | After 7.6 years it says 7 years ago, not 8 |
+| **Better code blocks** | Adds themes, line numbers and a copy button to code |
+
+</details>
+
+<details>
+<summary><b>Getting Around</b> (6)</summary>
+
+| Feature | What it does |
+|---|---|
+| **Jump to** | Right-click a channel or DM to jump to its first or last message |
+| **Jump to top** | An arrow over the chat that jumps to its first message |
+| **Keep current channel** | Discord opens the channel you had open last |
+| **Recent chats with Ctrl+Tab** | Hold <kbd>Ctrl</kbd> and press <kbd>Tab</kbd> to pick one of your last chats |
+| **Your own shortcuts** | Set keys for lyrics, music, themes and more |
+| **Jump to your last message** | Right-click a channel or DM to jump to what you wrote last |
+
+</details>
+
+<details>
+<summary><b>Uploads</b> (1)</summary>
+
+| Feature | What it does |
+|---|---|
+| **Upload with one click** | Click the plus to upload a file, right-click it for its menu |
+
+</details>
+
+<details>
+<summary><b>Streaming &amp; Clips</b> (1)</summary>
+
+| Feature | What it does |
+|---|---|
+| **Full size stream preview** | See what someone is streaming before you join |
 
 </details>
 
