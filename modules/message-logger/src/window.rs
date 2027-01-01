@@ -259,7 +259,7 @@ fn build(footer: String, filter: &str) -> Option<Window> {
             multiline: false,
         }),
     )?;
-    head.insert(&search, None);
+    head.insert(&hint(search, &["focus", "center"]), None);
     head.insert(
         &glyph("More", MORE_ICON, Hook::Options, ButtonStyle::Secondary)?,
         None,

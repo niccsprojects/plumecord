@@ -2,12 +2,28 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use plumecord_manifest::{Backend, Grant, Index, Module, Risk, Source, Status, Toggle, Upstream};
 
+use crate::groups::{old_name, sorted};
 use crate::search::{also_called, matches, names, starts_word};
 
 pub const ACCOUNT_RISK_WARNING: &str = "Discord can see that your client is modified, and using this can put your account at risk. Turn it on anyway?";
 
 const NEEDS_REVIEW: &str = "Needs review after an engine update";
 const REPLACED: &str = "Replaced by your own copy, see Plugins";
+
+pub const TRY_FIRST: [&str; 12] = [
+    "MessageLogger",
+    "MessagePeek",
+    "MusicPanel",
+    "NoAds",
+    "SilentTyping",
+    "CallTimer",
+    "Translate",
+    "FixEmbeds",
+    "ViewIcons",
+    "MemberCount",
+    "StatusPresets",
+    "Quoter",
+];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PluginView {
@@ -103,6 +119,7 @@ pub enum Call {
 pub enum Filter {
     #[default]
     All,
+    First,
     On,
     New,
     NotWorking,
@@ -286,18 +303,29 @@ fn built_in_row(module: &Module, toggle: &Toggle) -> ToggleRow {
     }
 }
 
+const GROUP_ONLY: u8 = 5;
+
 fn rank(module: &Module, toggle: &Toggle, query: &str) -> Option<u8> {
-    let steps = [
+    let own = [
         vec![toggle.title.as_str()],
         names(toggle),
         vec![toggle.description.as_str()],
         vec![also_called(toggle.id.as_str())],
-        vec![module.name.as_str(), module.summary.as_str()],
     ];
     let mut fields = Vec::new();
-    (0..).zip(steps).find_map(|(rank, step)| {
+    let own = (0..).zip(own).find_map(|(rank, step)| {
         fields.extend(step);
         matches(query, &fields).then_some(rank)
+    });
+    own.or_else(|| {
+        let named = query.trim().eq_ignore_ascii_case(&module.name)
+            || query.split_whitespace().any(|word| matches(word, &fields));
+        fields.extend([
+            module.name.as_str(),
+            module.summary.as_str(),
+            old_name(module.id.as_str()),
+        ]);
+        matches(query, &fields).then_some(if named { GROUP_ONLY - 1 } else { GROUP_ONLY })
     })
 }
 
@@ -312,6 +340,7 @@ const fn broken(state: &ToggleState) -> bool {
 fn passes(filter: Filter, toggle: &Toggle, state: &ToggleState, new: &BTreeSet<String>) -> bool {
     match filter {
         Filter::All => true,
+        Filter::First => TRY_FIRST.contains(&toggle.id.as_str()),
         Filter::On => *state == ToggleState::On,
         Filter::New => new.contains(toggle.id.as_str()),
         Filter::NotWorking => broken(state),
@@ -338,7 +367,7 @@ pub fn found(
     kept: &BTreeSet<String>,
 ) -> Vec<Found> {
     let mut found = Vec::new();
-    for module in &snapshot.index.modules {
+    for module in sorted(snapshot.index) {
         let entry = |row| Found {
             module: module.id.0.clone(),
             place: module.name.clone(),
@@ -349,14 +378,26 @@ pub fn found(
                 || passes(filter, toggle, &state(snapshot, module, toggle), new);
             if let Some(rank) = rank(module, toggle, query).filter(|_| shown) {
                 let inside = !starts_word(query, &toggle.title);
-                found.push(((false, rank, inside), entry(row(snapshot, module, toggle))));
+                let place = TRY_FIRST
+                    .iter()
+                    .position(|id| filter == Filter::First && *id == toggle.id.as_str());
+                found.push((
+                    (place, false, rank, inside),
+                    entry(row(snapshot, module, toggle)),
+                ));
             }
         }
         for toggle in native(module).filter(|_| filter == Filter::All) {
             if let Some(rank) = rank(module, toggle, query) {
-                found.push(((true, rank, false), entry(built_in_row(module, toggle))));
+                found.push((
+                    (None, true, rank, false),
+                    entry(built_in_row(module, toggle)),
+                ));
             }
         }
+    }
+    if found.iter().any(|((.., rank, _), _)| *rank < GROUP_ONLY) {
+        found.retain(|((.., rank, _), _)| *rank < GROUP_ONLY);
     }
     found.sort_by_key(|(order, _)| *order);
     found.into_iter().map(|(_, found)| found).collect()
@@ -364,10 +405,8 @@ pub fn found(
 
 #[must_use]
 pub fn cards(snapshot: &Snapshot<'_>, query: &str) -> Vec<ModuleCard> {
-    snapshot
-        .index
-        .modules
-        .iter()
+    sorted(snapshot.index)
+        .into_iter()
         .filter(|module| {
             shipped(module)
                 .chain(native(module))

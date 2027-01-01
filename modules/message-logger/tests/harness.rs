@@ -258,6 +258,18 @@ scenario!(an_unvouched_link_added_to_a_kept_message_is_dropped, |app| {
     assert!(page(app, channel).is_empty());
 });
 
+scenario!(an_address_before_a_line_break_goes_back_only_as_it_was, |app| {
+    app.setting("MessageLogger").switch(true);
+    let (message, channel) = bot_message(app);
+    let message = message.saying("notes at https://example.com\nand more");
+
+    let kept = kept_across_a_restart(app, &message, channel);
+    assert_eq!(kept.content(), "notes at https://example.com\nand more");
+
+    app.restart_storing(&app.stored().replace("and more", ".evil.example/track"));
+    assert!(page(app, channel).is_empty());
+});
+
 scenario!(a_whole_page_survives_one_bad_message, |app| {
     app.setting("MessageLogger").switch(true);
     let (message, channel) = linked_bot_message(app);

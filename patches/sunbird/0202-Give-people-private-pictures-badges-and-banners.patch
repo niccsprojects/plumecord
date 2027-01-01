@@ -1,0 +1,4836 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 00:00:00 +0100
+Subject: [PATCH 202/210] Give people private pictures, badges and banners
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/accessories.rs     | 131 ++++-
+ crates/runtime-desktop/src/avatar_viewer.rs   |  25 +-
+ crates/runtime-desktop/src/badges.rs          |  21 +-
+ crates/runtime-desktop/src/favorite_media.rs  | 262 +++++++--
+ crates/runtime-desktop/src/managed.rs         |  30 ++
+ crates/runtime-desktop/src/moving_pictures.rs | 400 ++++++++++++++
+ crates/runtime-desktop/src/person_pictures.rs | 291 ++++++++++
+ crates/runtime-desktop/src/profile_banners.rs | 287 ++++++++++
+ crates/runtime-desktop/src/profile_card.rs    | 203 ++++++-
+ crates/runtime-desktop/src/profile_colors.rs  |  98 ++++
+ crates/runtime-desktop/src/quote_picture.rs   | 496 ++++++++++++++++++
+ crates/runtime-desktop/src/shown_profile.rs   |  74 +++
+ crates/runtime/src/person_files.rs            | 170 ++++++
+ crates/runtime/src/private_names.rs           | 120 ++++-
+ crates/sigs/src/locate/favorite_media.rs      |  97 ++++
+ crates/sigs/src/locate/moving_pictures.rs     | 145 +++++
+ crates/sigs/src/locate/profile_banner.rs      | 331 ++++++++++++
+ crates/sigs/src/locate/profile_body.rs        |  93 +++-
+ plugins/edit-users/src/lib.rs                 | 293 ++++++++---
+ plugins/edit-users/src/window.rs              | 265 ++++++++--
+ plugins/view-raw/src/lib.rs                   |  19 +-
+ 21 files changed, 3643 insertions(+), 208 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/moving_pictures.rs
+ create mode 100644 crates/runtime-desktop/src/person_pictures.rs
+ create mode 100644 crates/runtime-desktop/src/profile_banners.rs
+ create mode 100644 crates/runtime-desktop/src/profile_colors.rs
+ create mode 100644 crates/runtime-desktop/src/quote_picture.rs
+ create mode 100644 crates/runtime-desktop/src/shown_profile.rs
+ create mode 100644 crates/runtime/src/person_files.rs
+ create mode 100644 crates/sigs/src/locate/moving_pictures.rs
+ create mode 100644 crates/sigs/src/locate/profile_banner.rs
+
+diff --git a/crates/runtime-desktop/src/accessories.rs b/crates/runtime-desktop/src/accessories.rs
+index 189b15c92dbc6219f85df6f9fbf5f48a1d2ac412..213a7993ade2291fca1df141ac7f61dad2a01b9e 100644
+--- a/crates/runtime-desktop/src/accessories.rs
++++ b/crates/runtime-desktop/src/accessories.rs
+@@ -144,11 +144,28 @@ pub struct RenderedAccessory {
+    /// Draws the message's pictures in gray.
+    pub gray:       bool,
+    pub time:       bool,
++   pub beside:     bool,
+    /// The wasm decorator that drew it on a message, whose plugin alone
+    /// hears a click on it.
+    pub owner:      Option<u64>,
+    pub tag:        Option<String>,
+    pub reason:     Option<String>,
++   pub line:       Option<Line>,
++   #[cfg(windows)]
++   pub chip:       Option<crate::header_parts::Chip>,
++   pub unread:     Option<Unread>,
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Unread {
++   pub count:     String,
++   pub muted_too: bool,
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Line {
++   pub text:  String,
++   pub spare: bool,
+ }
+ 
+ /// Where a decoration draws in its row.
+@@ -170,12 +187,52 @@ impl RenderedAccessory {
+       self.icons.is_empty() && self.text.is_empty()
+    }
+ 
++   fn belongs_to_name(&self) -> bool {
++      #[cfg(windows)]
++      if self.chip.is_some() {
++         return true;
++      }
++      let badge = |icon: &gpui::Icon| {
++         icon
++            .uri
++            .as_deref()
++            .and_then(|uri| uri.strip_prefix(CDN))
++            .is_some_and(|path| path.starts_with(BADGES))
++      };
++      self.icons.iter().any(badge) || self.tag.is_some() && self.draws_nothing()
++   }
++
+    /// What a wasm decorator drew, with its icons registered for drawing.
+    pub fn from_wasm(rendered: &Rendered, side: Side) -> Self {
+-      let (tags, pieces) = rendered
++      let (tags, mut pieces) = rendered
+          .pieces
+          .iter()
+          .partition::<Vec<_>, _>(|piece| marked(piece, Glyph::TAG));
++      let line = pieces
++         .extract_if(.., |piece| {
++            marked(piece, Glyph::LINE) || marked(piece, Glyph::SPARE_LINE)
++         })
++         .find(|piece| !piece.text.is_empty())
++         .map(|piece| {
++            Line {
++               text:  piece.text.clone(),
++               spare: marked(piece, Glyph::SPARE_LINE),
++            }
++         });
++      let unread = pieces
++         .extract_if(.., |piece| {
++            marked(piece, Glyph::UNREAD) || marked(piece, Glyph::UNREAD_MUTED)
++         })
++         .find(|piece| !piece.text.is_empty())
++         .map(|piece| {
++            Unread {
++               count:     piece.text.clone(),
++               muted_too: marked(piece, Glyph::UNREAD_MUTED),
++            }
++         });
++      let (chips, pieces) = pieces
++         .into_iter()
++         .partition::<Vec<_>, _>(|piece| marked(piece, Glyph::CHIP));
+       Self {
+          priority: rendered.priority,
+          text: pieces.iter().map(|piece| piece.text.as_str()).collect(),
+@@ -202,7 +259,14 @@ impl RenderedAccessory {
+             Vec::new()
+          },
+          tag: tags.first().map(|piece| piece.text.clone()),
+-         reason: tags.get(1).map(|piece| piece.text.clone()),
++         reason: tags
++            .get(1)
++            .or_else(|| chips.first())
++            .map(|piece| piece.text.clone()),
++         line,
++         unread,
++         #[cfg(windows)]
++         chip: chips.first().map(|piece| chip_of(piece)),
+          ..Self::default()
+       }
+    }
+@@ -280,6 +344,10 @@ impl RenderedAccessory {
+                },
+                start: decoration == Decoration::MessageHeaderStart,
+                time: decoration == Decoration::MessageTime,
++               beside: rendered
++                  .pieces
++                  .iter()
++                  .any(|piece| marked(piece, Glyph::BESIDE)),
+                markup: (decoration == Decoration::MessageContentMarkup)
+                   .then(|| crate::markup::prepare(&rendered.text(), message_id))
+                   .flatten(),
+@@ -316,6 +384,18 @@ impl RenderedAccessory {
+    }
+ }
+ 
++#[cfg(windows)]
++fn chip_of(piece: &Piece) -> crate::header_parts::Chip {
++   let glyph = piece.icons.first();
++   crate::header_parts::Chip {
++      text:  piece.text.clone(),
++      icon:  glyph
++         .and_then(|glyph| glyph.frames.first())
++         .and_then(|svg| crate::icons::register(svg)),
++      color: glyph.and_then(|glyph| glyph.color),
++   }
++}
++
+ fn marked(piece: &Piece, uri: &str) -> bool {
+    piece
+       .icons
+@@ -356,7 +436,7 @@ fn icon_of(glyph: &Glyph, text: &str) -> Option<gpui::Icon> {
+    if glyph
+       .uri
+       .as_deref()
+-      .is_some_and(|uri| uri.starts_with(Glyph::CARD))
++      .is_some_and(|uri| uri == Glyph::BESIDE || uri.starts_with(Glyph::CARD))
+    {
+       return None;
+    }
+@@ -439,15 +519,36 @@ fn discords_own(glyph: &Glyph) -> Option<&'static str> {
+    crate::icons::path(&phoenix_runtime::IconSpec::Mana(uri.to_owned()))
+ }
+ 
++const CDN: &str = "https://cdn.discordapp.com/";
++const BADGES: &str = "badge-icons/";
++const PROXY: &str = "https://media.discordapp.net/external/";
++
++pub fn is_of_app(uri: &str) -> bool {
++   let plain = |path: &str, more: &[u8]| {
++      !path.contains("..")
++         && path.bytes().all(|byte| {
++            byte.is_ascii_alphanumeric() || b"/_.?=-".contains(&byte) || more.contains(&byte)
++         })
++   };
++   uri.strip_prefix(CDN).is_some_and(|path| {
++      (path.starts_with("app-icons/") || path.starts_with("app-assets/")) && plain(path, b"")
++   }) || uri
++      .strip_prefix(PROXY)
++      .is_some_and(|path| plain(path, b"%~"))
++}
++
+ fn picture(glyph: &Glyph) -> Option<(&str, bool)> {
+-   const CDN: &str = "https://cdn.discordapp.com/";
+    let uri = glyph.uri.as_deref()?;
++   if is_of_app(uri) {
++      return Some((uri, false));
++   }
+    let path = uri.strip_prefix(CDN)?;
+    let plain = path
+       .bytes()
+-      .all(|byte| byte.is_ascii_alphanumeric() || b"/_.?=".contains(&byte));
++      .all(|byte| byte.is_ascii_alphanumeric() || b"/_.?=-".contains(&byte));
+    let round = path.starts_with("avatars/") || path.starts_with("embed/avatars/");
+-   (plain && !path.contains("..") && (round || path.starts_with("emojis/")))
++   let square = path.starts_with("emojis/") || path.starts_with(BADGES);
++   (plain && !path.contains("..") && (round || square))
+       .then_some((uri, round))
+ }
+ 
+@@ -786,7 +887,14 @@ fn lookup_cached(message_id: u64, render: RenderContext) -> Option<Vec<RenderedA
+          .get(message_id)?
+          .shown()
+          .iter()
+-         .filter(|item| !(item.start || in_header && item.header != Header::No))
++         .filter(|item| {
++            let elsewhere = if in_header {
++               item.header != Header::No
++            } else {
++               item.beside
++            };
++            !(item.start || elsewhere)
++         })
+          .cloned()
+          .collect::<Vec<_>>();
+       (!items.is_empty()).then_some(items)
+@@ -1469,11 +1577,16 @@ fn add_accessories(sret: *mut RawAnyElement, message_id: u64, render: RenderCont
+    let pieces = |items: &[RenderedAccessory]| {
+       items
+          .iter()
+-         .filter(|item| item.tag.is_none() || !item.text.is_empty() || !item.icons.is_empty())
++         .filter(|item| !item.belongs_to_name())
+          .map(RenderedAccessory::piece)
+          .collect::<Vec<_>>()
+    };
+-   let (header, marks) = (pieces(&header), pieces(&marks));
++   let (mut header, marks) = (pieces(&header), pieces(&marks));
++   if let Some(first) = header.first_mut()
++      && let Some(text) = first.text.strip_prefix("\u{b7} ")
++   {
++      first.text = text.to_owned();
++   }
+    let lines = rest
+       .into_iter()
+       .filter(|item| !item.text.is_empty())
+diff --git a/crates/runtime-desktop/src/avatar_viewer.rs b/crates/runtime-desktop/src/avatar_viewer.rs
+index 66d1690cdf1765be26ac7d368eaae8cca4eea353..625798609acafd1639189756523803fee9f3ddc4 100644
+--- a/crates/runtime-desktop/src/avatar_viewer.rs
++++ b/crates/runtime-desktop/src/avatar_viewer.rs
+@@ -26,7 +26,10 @@ use std::{
+ };
+ 
+ use phoenix_hook::image::Image;
+-use phoenix_runtime::UiRefusal;
++use phoenix_runtime::{
++   UiRefusal,
++   person_files::Address,
++};
+ use phoenix_sigs::locate::media_viewer::{
+    AvatarViewer,
+    Opener,
+@@ -191,9 +194,16 @@ extern "C" fn build(
+          // runs.
+          let original = *ORIGINAL.wait();
+          let picture = OPENING.take();
++         let own = if picture.is_none() && url != 0 {
++            // SAFETY: Discord passes the builder a live `&str`.
++            unsafe { real_one(url as *const u8, len) }
++         } else {
++            None
++         };
+          let (url, len, animated) =
+             picture
+                .as_ref()
++               .or(own.as_ref())
+                .map_or((url, len, animated), |picture| {
+                   (
+                      picture.url.as_ptr().addr(),
+@@ -202,7 +212,6 @@ extern "C" fn build(
+                   )
+                });
+          // SAFETY: the trampoline runs the original with Phoenix's arguments, or
+-         // a URL of ours it copies before `picture` is dropped.
+          let returned = unsafe { kept.keep(original(out, url, len, animated, options)) };
+          if (picture.is_some() || UNLOCKED.load(Ordering::Acquire))
+             && !returned.is_null()
+@@ -217,6 +226,18 @@ extern "C" fn build(
+    )
+ }
+ 
++/// # Safety
++///
++/// `url` and `len` are a live `&str`.
++unsafe fn real_one(url: *const u8, len: usize) -> Option<Picture> {
++   // SAFETY: forwarded from the caller.
++   let url = std::str::from_utf8(unsafe { std::slice::from_raw_parts(url, len) }).ok()?;
++   Some(Picture {
++      url:  Address::of(url)?.real(),
++      size: None,
++   })
++}
++
+ /// # Safety
+ ///
+ /// `start` is a live `ViewerStart` laid out as `found` says.
+diff --git a/crates/runtime-desktop/src/badges.rs b/crates/runtime-desktop/src/badges.rs
+index 8ecc90a1569c30811239cbd7415f6788f23b8d41..6e11c8ebb681fab058c63a53e8514cc2e81fbd0b 100644
+--- a/crates/runtime-desktop/src/badges.rs
++++ b/crates/runtime-desktop/src/badges.rs
+@@ -118,6 +118,20 @@ pub fn rename(plugin: &str, json: &str) -> Option<String> {
+       .rename(json)
+ }
+ 
++#[cfg(windows)]
++fn banner(url: &str) -> Option<&'static str> {
++   crate::profile_banners::address(url).map(crate::person_pictures::banner)
++}
++
++#[cfg(not(windows))]
++const fn banner(_: &str) -> Option<&'static str> {
++   None
++}
++
++pub fn fetch_hooked() -> bool {
++   ORIG_MEDIA_FETCH.get().is_some()
++}
++
+ fn wanted(url: &str, on: impl FnOnce() -> bool) -> Option<&'static str> {
+    let art = ART
+       .lock()
+@@ -195,9 +209,10 @@ unsafe fn media_fetch_detour(
+          // SAFETY: `url_ptr..url_ptr + url_len` is a valid `&str` passed by
+          // `libdiscord_media`.
+          let bytes = unsafe { slice::from_raw_parts(url_ptr, url_len) };
+-         wanted(str::from_utf8(bytes).ok()?, || {
+-            phoenix_runtime::wasm_requested(PLUGIN)
+-         })
++         let url = str::from_utf8(bytes).ok()?;
++         wanted(url, || phoenix_runtime::wasm_requested(PLUGIN))
++            .or_else(|| crate::person_pictures::swapped(url))
++            .or_else(|| banner(url))
+       }))
+       .ok()
+       .flatten()
+diff --git a/crates/runtime-desktop/src/favorite_media.rs b/crates/runtime-desktop/src/favorite_media.rs
+index 31b2f701824e2ec00e6b8c5ebff6a090a6bc3e7a..dc99e4a7ab0c70d3d727bdda22ab4dd0c62d095f 100644
+--- a/crates/runtime-desktop/src/favorite_media.rs
++++ b/crates/runtime-desktop/src/favorite_media.rs
+@@ -39,6 +39,7 @@ use phoenix_sigs::locate::favorite_media::{
+    FavoriteMedia,
+    GIF_CAP,
+    GifLayout,
++   LateStar,
+    NodeParts,
+    POSTER_CONTEXT_CAP,
+    POSTER_ELEMENT_CAP,
+@@ -232,6 +233,14 @@ fn install_media(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    if long {
+       found.video = None;
+       found.poster = None;
++      if let Some(late) = &found.late
++         && let Err(err) = crate::arity::calls::<LongAccessoryFn>(image, late.select)
++      {
++         log::warn!("favorite video: {err}");
++         found.late = None;
++      }
++   } else {
++      found.late = None;
+    }
+    let _ = FOUND.set(found);
+    // Installation runs before Discord starts its threads, and each locator
+@@ -360,6 +369,10 @@ fn install_media(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+ }
+ 
+ fn install_video(image: &Image<'static>, found: &FavoriteMedia) {
++   if found.late.is_some() {
++      log::info!("favorite media: videos get their star once they are built");
++      return;
++   }
+    let Some(video) = &found.video else {
+       log::warn!("favorite video: not located on this build, inline players get no star");
+       return;
+@@ -393,6 +406,9 @@ fn install_video(image: &Image<'static>, found: &FavoriteMedia) {
+ }
+ 
+ fn install_poster(image: &Image<'static>, found: &FavoriteMedia) {
++   if found.late.is_some() {
++      return;
++   }
+    let Some(poster) = &found.poster else {
+       log::warn!("favorite poster: not located on this build, posters get no star");
+       return;
+@@ -615,14 +631,18 @@ fn still_image(url: &[u8]) -> bool {
+    const STILLS: [&[u8]; 10] = [
+       b"png", b"jpg", b"jpeg", b"jfif", b"webp", b"bmp", b"tif", b"tiff", b"heic", b"heif",
+    ];
++   ends(url, &STILLS)
++}
++
++fn ends(url: &[u8], extensions: &[&[u8]]) -> bool {
+    let path = url
+       .split(|&b| b == b'?' || b == b'#')
+       .next()
+       .unwrap_or_default();
+    path.iter().rposition(|&b| b == b'.').is_some_and(|dot| {
+-      STILLS
++      extensions
+          .iter()
+-         .any(|still| path[dot + 1..].eq_ignore_ascii_case(still))
++         .any(|extension| path[dot + 1..].eq_ignore_ascii_case(extension))
+    })
+ }
+ 
+@@ -948,10 +968,186 @@ fn rendering(media: Media, play: u8, draw: impl FnOnce(u8) -> usize) -> usize {
+       && FOUND
+          .get()
+          .is_some_and(|found| promoted_image(media.item, found));
++   // SAFETY: the renderer is about to run on the live item and context.
++   let star = unsafe { VideoShare::new(&media) };
+    let outer = RENDERING_MEDIA.replace(Some(media));
+    let result = draw(if promoted { 1 } else { play });
+    RENDERING_MEDIA.set(outer);
+-   result
++   match star {
++      Some(star) if result != 0 => star.over(result),
++      _ => result,
++   }
++}
++
++struct VideoShare {
++   late:     LateStar,
++   rc:       *mut usize,
++   vtable:   *const usize,
++   favorite: Favorite<'static>,
++   id:       usize,
++}
++
++impl Drop for VideoShare {
++   fn drop(&mut self) {
++      let (_, dealloc) = crate::discord::host_allocator();
++      // SAFETY: Discord's provider handed over one count of a live `Rc`, given
++      // back on the UI thread it came from.
++      unsafe { release_dyn(self.rc, self.vtable, dealloc) };
++   }
++}
++
++impl VideoShare {
++   /// # Safety
++   ///
++   /// `media` holds the live item and accessory context of a renderer.
++   unsafe fn new(media: &Media) -> Option<Self> {
++      if !ENABLED.load(Ordering::Acquire)
++         || !gpui::located()
++         || media.item.is_null()
++         || media.context.is_null()
++      {
++         return None;
++      }
++      let found = FOUND.get()?;
++      let late = found.late?;
++      // SAFETY: a live MediaItem with the fields the locator validated.
++      let favorite = unsafe {
++         let item = media.item;
++         let url = http_string(item.add(found.url))?;
++         if item.add(found.kind).read() == found.image_kind
++            || item.add(found.animation).cast::<usize>().read_unaligned() != usize::MAX
++            || !video_file(url)
++         {
++            return None;
++         }
++         video_favorite(item, media, found)?
++      };
++      // SAFETY: the locator read the provider's `&dyn _` and its method from
++      // the renderer's own call on this context for a video.
++      let (rc, vtable) = unsafe {
++         let provider = media
++            .context
++            .add(late.data)
++            .cast::<usize>()
++            .read_unaligned();
++         let vtable = media
++            .context
++            .add(late.data + size_of::<usize>())
++            .cast::<*const u8>()
++            .read_unaligned();
++         let method = vtable.add(late.method).cast::<usize>().read_unaligned();
++         std::mem::transmute::<usize, ProviderFn>(method)(provider)
++      };
++      let star = Self {
++         late,
++         rc: rc.cast_mut().cast(),
++         vtable,
++         favorite: favorite.into_owned(),
++         id: media.id,
++      };
++      // SAFETY: a live vtable, which the animated media reads this slot of.
++      let select = unsafe { vtable.byte_add(late.slot).read_unaligned() };
++      if select != late.select {
++         if !BROKEN.swap(true, Ordering::Relaxed) {
++            log::warn!("favorite video: the star comes from another place, videos get none");
++         }
++         return None;
++      }
++      Some(star)
++   }
++
++   fn over(self, node: usize) -> usize {
++      let key = format!("plumecord-video-star-{:x}", key(&self.favorite.src));
++      let draw = move |window, app| {
++         let found = FOUND.get().filter(|_| ENABLED.load(Ordering::Acquire))?;
++         let metadata = self.favorite.borrowed(&found.gif);
++         let select = |out| {
++            // SAFETY: the method the vtable holds for this value, the borrowed
++            // Strings live in `self`, and Discord lends the window and app.
++            unsafe {
++               std::mem::transmute::<usize, LongAccessoryFn>(self.late.select)(
++                  out,
++                  rc_value(self.rc.cast(), self.vtable) as usize,
++                  metadata.as_ptr(),
++                  self.id,
++                  found.gif_format,
++                  1,
++                  1,
++                  window,
++                  app,
++               );
++            }
++         };
++         // SAFETY: the selector fills its return slot.
++         unsafe { selected_layer(select) }
++      };
++      // SAFETY: the node Discord just built for this media.
++      unsafe { crate::drawn::append_in(node, &key, Box::new(draw)) }
++   }
++}
++
++fn video_file(url: &[u8]) -> bool {
++   const VIDEOS: [&[u8]; 4] = [b"mp4", b"webm", b"mov", b"m4v"];
++   ends(url, &VIDEOS)
++}
++
++/// # Safety
++///
++/// `item` is a live `MediaItem` with the fields the locator validated.
++unsafe fn video_favorite<'a>(
++   item: *const u8,
++   media: &Media,
++   found: &FavoriteMedia,
++) -> Option<Favorite<'a>> {
++   // SAFETY: the caller's.
++   unsafe {
++      let favorite = item.add(found.favorite);
++      if favorite.cast::<usize>().read_unaligned() != usize::MAX {
++         return Some(Favorite {
++            video: true,
++            ..Favorite::read(favorite, &found.gif)?
++         });
++      }
++      let size = |field: usize, fallback: f32| {
++         dimension(item.add(field)).unwrap_or_else(|| pixels(fallback))
++      };
++      Some(Favorite::of_src(
++         http_string(item.add(found.url))?,
++         size(found.width, media.width),
++         size(found.height, media.height),
++         true,
++      ))
++   }
++}
++
++/// # Safety
++///
++/// `rc` and `vtable` are one owned count of a live `Rc<dyn _>` of this thread,
++/// allocated with the allocator `dealloc` belongs to.
++unsafe fn release_dyn(
++   rc: *mut usize,
++   vtable: *const usize,
++   dealloc: Option<crate::discord::HostDeallocFn>,
++) {
++   const COUNTS: usize = 2 * size_of::<usize>();
++   // SAFETY: the caller's. A `dyn` vtable holds drop, size, then align, and
++   // the value follows its two counts.
++   unsafe {
++      if !gpui::release_rc(rc) {
++         return;
++      }
++      let [drop, size, align] = vtable.cast::<[usize; 3]>().read_unaligned();
++      if drop != 0 {
++         std::mem::transmute::<usize, ContextDropFn>(drop)(rc_value(rc.cast(), vtable).cast_mut());
++      }
++      if gpui::release_rc(rc.add(1))
++         && let Some(dealloc) = dealloc
++      {
++         let align = align.max(align_of::<usize>());
++         let size = (COUNTS.next_multiple_of(align) + size).next_multiple_of(align);
++         dealloc(rc.cast(), size, align);
++      }
++   }
+ }
+ 
+ /// Discord's GIF star for `metadata`, shown as if hovered, in a layer over the
+@@ -971,25 +1167,39 @@ unsafe fn star_layer(
+    app: usize,
+    found: &FavoriteMedia,
+ ) -> Option<RawAnyElement> {
++   let select = |out| {
++      // SAFETY: the caller's guarantees; the other arguments are the ones the
++      // animated branch passes, with the star allowed and selected.
++      unsafe {
++         std::mem::transmute::<usize, AccessoryFn>(found.accessory)(
++            out,
++            context as usize,
++            metadata,
++            id,
++            found.gif_format,
++            1,
++            1,
++            app,
++         );
++      }
++   };
++   // SAFETY: the selector fills its return slot.
++   unsafe { selected_layer(select) }
++}
++
++/// # Safety
++///
++/// `select` writes an `Option<AnyElement>` to the slot it is given, `None` when
++/// its first word is zero.
++unsafe fn selected_layer(select: impl FnOnce(*mut u8)) -> Option<RawAnyElement> {
+    if BROKEN.load(Ordering::Relaxed) || !gpui::supports_hover_style() || !gpui::supports_push_any()
+    {
+       return None;
+    }
+    let mut star = MaybeUninit::<RawAnyElement>::zeroed();
+-   // SAFETY: the caller's guarantees; the other arguments are the ones the
+-   // animated branch passes, with the star allowed and selected. The selector
+-   // writes an `Option<AnyElement>`, `None` when its first word is zero.
++   select(star.as_mut_ptr().cast());
++   // SAFETY: the caller's.
+    let mut star = unsafe {
+-      std::mem::transmute::<usize, AccessoryFn>(found.accessory)(
+-         star.as_mut_ptr().cast(),
+-         context as usize,
+-         metadata,
+-         id,
+-         found.gif_format,
+-         1,
+-         1,
+-         app,
+-      );
+       if star.as_ptr().cast::<u64>().read() == 0 {
+          return None;
+       }
+@@ -1177,25 +1387,7 @@ impl Star {
+       }
+       let video = found.video.as_ref()?;
+       // SAFETY: a live MediaItem with the fields the locator validated.
+-      let favorite = unsafe {
+-         let favorite = item.add(found.favorite);
+-         if favorite.cast::<usize>().read_unaligned() == usize::MAX {
+-            let size = |field: usize, fallback: f32| {
+-               dimension(item.add(field)).unwrap_or_else(|| pixels(fallback))
+-            };
+-            Favorite::of_src(
+-               http_string(item.add(found.url))?,
+-               size(found.width, media.width),
+-               size(found.height, media.height),
+-               true,
+-            )
+-         } else {
+-            Favorite {
+-               video: true,
+-               ..Favorite::read(favorite, &found.gif)?
+-            }
+-         }
+-      };
++      let favorite = unsafe { video_favorite(item, &media, found) }?;
+       let mut star = Box::new(Self {
+          context:  Scratch::zeroed(),
+          favorite: favorite.into_owned(),
+diff --git a/crates/runtime-desktop/src/managed.rs b/crates/runtime-desktop/src/managed.rs
+index 7b8583ac6a2a06990da63d201d3c9e3374a03664..ab0171faa56bdc2673308372c5826a9c98b25f43 100644
+--- a/crates/runtime-desktop/src/managed.rs
++++ b/crates/runtime-desktop/src/managed.rs
+@@ -187,6 +187,36 @@ pub fn module_index() -> Option<&'static plumecord_manifest::Index> {
+    INDEX.get_or_init(|| index_in(files_dir()?)).as_ref()
+ }
+ 
++pub fn news() -> Option<&'static plumecord_manifest::News> {
++   static NEWS: OnceLock<Option<plumecord_manifest::News>> = OnceLock::new();
++
++   NEWS
++      .get_or_init(|| news_in(files_dir()?).filter(|news| Some(news.version.as_str()) == running()))
++      .as_ref()
++}
++
++fn news_in(dir: &Path) -> Option<plumecord_manifest::News> {
++   use plumecord_manifest::{
++      NEWS_FILE,
++      News,
++   };
++
++   if !files(&dir.join("state.json"))
++      .ok()?
++      .iter()
++      .any(|file| file == NEWS_FILE)
++   {
++      return None;
++   }
++   let news = std::fs::read(dir.join(NEWS_FILE))
++      .ok()
++      .and_then(|bytes| News::parse(&bytes));
++   if news.is_none() {
++      log::warn!("news: the notes of this version can't be read");
++   }
++   news
++}
++
+ fn index_in(dir: &Path) -> Option<plumecord_manifest::Index> {
+    const FILE: &str = "modules.json";
+ 
+diff --git a/crates/runtime-desktop/src/moving_pictures.rs b/crates/runtime-desktop/src/moving_pictures.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..46da87d3386969412668c6e53993d27f040983f8
+--- /dev/null
++++ b/crates/runtime-desktop/src/moving_pictures.rs
+@@ -0,0 +1,400 @@
++use std::{
++   cell::Cell,
++   ffi::c_void,
++   sync::{
++      OnceLock,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++   },
++   time::Duration,
++};
++
++use phoenix_hook::image::Image;
++use phoenix_sigs::locate::moving_pictures::{
++   TAKEN,
++   TAKEN_LED,
++};
++
++use crate::gpui::SharedString;
++
++type AddressFn = unsafe extern "C" fn(
++   *mut u8,
++   usize,
++   usize,
++   usize,
++   usize,
++   usize,
++   usize,
++   usize,
++   usize,
++   usize,
++   usize,
++) -> *mut u8;
++type DrawFn =
++   unsafe extern "C" fn(*mut u8, *mut u8, *const u8, *mut c_void, *mut c_void) -> *mut u8;
++type NextFn = unsafe extern "C" fn(u64, u32, u64, u32, *mut c_void, *mut c_void);
++type LedNextFn = unsafe extern "C" fn(u64, u32, u64, u32, u64, u32, u8, *mut c_void, *mut c_void);
++
++#[derive(Clone, Copy)]
++#[repr(C, align(8))]
++struct Options([u8; OPTIONS]);
++
++const OPTIONS: usize = 12;
++const MOVES: usize = 8;
++const ARGS: usize = 10;
++const STEP: u64 = 33_000_000;
++const PICTURE: usize = 0x90;
++const FLAGS: usize = 3;
++const KINDS: [&str; 3] = ["/icons/", "/avatars/", "/banners/"];
++
++static ADDRESS: OnceLock<(AddressFn, usize)> = OnceLock::new();
++static DRAW: OnceLock<(DrawFn, usize)> = OnceLock::new();
++static NEXT: OnceLock<NextFn> = OnceLock::new();
++static LED_NEXT: OnceLock<LedNextFn> = OnceLock::new();
++static ON: AtomicBool = AtomicBool::new(false);
++
++thread_local! {
++   static OURS: Cell<bool> = const { Cell::new(false) };
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = match crate::located::MOVING_PICTURES.get(ix) {
++      Ok(found)
++         if (1..=ARGS).contains(&found.options) && found.moves <= PICTURE - FLAGS =>
++      {
++         found
++      },
++      Ok(found) => {
++         log::warn!(
++            "moving pictures: options in place {}, the picture's flag at {:#x}",
++            found.options,
++            found.moves
++         );
++         return;
++      },
++      Err(err) => {
++         log::warn!("moving pictures: {err}");
++         return;
++      },
++   };
++   if !next_hooked(image, found.next, found.taken) {
++      return;
++   }
++   let Some(draw) = (unsafe {
++      crate::hook_sret::<DrawFn>(
++         image,
++         found.draw,
++         draw_detour as *const () as usize,
++         "moving pictures: draw",
++      )
++   }) else {
++      return;
++   };
++   let _ = DRAW.set((draw, found.moves));
++   let Some(address) = (unsafe {
++      crate::hook_sret::<AddressFn>(
++         image,
++         found.address,
++         address_detour as *const () as usize,
++         "moving pictures: address",
++      )
++   }) else {
++      return;
++   };
++   let _ = ADDRESS.set((address, found.options - 1));
++   log::info!(
++      "moving pictures: hooked the address builder @ {:#x}, draw @ {:#x}",
++      found.address,
++      found.draw
++   );
++}
++
++fn next_hooked(image: &Image<'static>, next: usize, taken: usize) -> bool {
++   const WHAT: &str = "moving pictures: next picture";
++
++   match taken {
++      TAKEN => {
++         unsafe { crate::hook::<NextFn>(image, next, next_detour as *const () as usize, WHAT) }
++            .is_some_and(|next| NEXT.set(next).is_ok())
++      },
++      TAKEN_LED => {
++         unsafe {
++            crate::hook::<LedNextFn>(image, next, led_next_detour as *const () as usize, WHAT)
++         }
++         .is_some_and(|next| LED_NEXT.set(next).is_ok())
++      },
++      _ => {
++         log::warn!("moving pictures: the next picture takes {taken} arguments");
++         false
++      },
++   }
++}
++
++pub fn ready() -> bool {
++   ADDRESS.get().is_some()
++      && DRAW.get().is_some()
++      && (NEXT.get().is_some() || LED_NEXT.get().is_some())
++}
++
++pub fn enable(on: bool) {
++   if ON.swap(on, Ordering::AcqRel) != on {
++      crate::accessories::invalidate_discord_windows();
++   }
++}
++
++fn can_move(address: &str) -> bool {
++   let (path, query) = address.split_once('?').unwrap_or((address, ""));
++   let Some((_, name)) = path.rsplit_once('/') else {
++      return false;
++   };
++   name.starts_with("a_")
++      && (name.rsplit_once('.').is_some_and(|(_, kind)| kind == "gif")
++         || query.split('&').any(|part| part == "animated=true"))
++      && KINDS.iter().any(|kind| path.contains(kind))
++}
++
++unsafe fn owns(picture: *const u8, moves: usize, source: *const u8) -> bool {
++   if picture.is_null() || !picture.addr().is_multiple_of(8) {
++      return false;
++   }
++   let flags = unsafe { picture.add(moves).cast::<[u8; FLAGS]>().read() };
++   if flags[0] != 0 || flags.iter().any(|&flag| flag > 1) {
++      return false;
++   }
++   let source = unsafe { source.cast::<SharedString>().read_unaligned() };
++   if !matches!(source.tag, SharedString::STATIC | SharedString::ARC) {
++      return false;
++   }
++   let held = unsafe { picture.cast::<[usize; PICTURE / 8]>().read_unaligned() };
++   held
++      .windows(2)
++      .any(|words| words == [source.ptr.addr(), source.len])
++}
++
++unsafe fn ours(source: *const u8) -> bool {
++   unsafe { SharedString::text_at(source) }.is_some_and(|(text, len)| {
++      let text = unsafe { std::slice::from_raw_parts(text, len) };
++      std::str::from_utf8(text).is_ok_and(can_move)
++   })
++}
++
++fn paced(secs: u64, nanos: u32) -> Option<Duration> {
++   let due = Duration::from_secs(secs).checked_add(Duration::from_nanos(nanos.into()))?;
++   let due = u64::try_from(due.as_nanos()).ok()?;
++   Some(Duration::from_nanos(due.checked_next_multiple_of(STEP)?))
++}
++
++unsafe extern "C" fn draw_detour(
++   out: *mut u8,
++   picture: *mut u8,
++   source: *const u8,
++   window: *mut c_void,
++   app: *mut c_void,
++) -> *mut u8 {
++   let &(draw, moves) = DRAW.wait();
++   if !ON.load(Ordering::Acquire) || !unsafe { owns(picture, moves, source) && ours(source) } {
++      return unsafe { draw(out, picture, source, window, app) };
++   }
++   let moves = picture.wrapping_add(moves);
++   unsafe { moves.write(1) };
++   let outer = OURS.replace(true);
++   let drawn = unsafe { draw(out, picture, source, window, app) };
++   OURS.set(outer);
++   unsafe { moves.write(0) };
++   drawn
++}
++
++unsafe extern "C" fn next_detour(
++   secs: u64,
++   nanos: u32,
++   early: u64,
++   early_nanos: u32,
++   window: *mut c_void,
++   app: *mut c_void,
++) {
++   let next = *NEXT.wait();
++   let (secs, nanos) = due(secs, nanos);
++   unsafe { next(secs, nanos, early, early_nanos, window, app) };
++}
++
++#[allow(clippy::too_many_arguments)]
++unsafe extern "C" fn led_next_detour(
++   secs: u64,
++   nanos: u32,
++   early: u64,
++   early_nanos: u32,
++   lead: u64,
++   lead_nanos: u32,
++   first: u8,
++   window: *mut c_void,
++   app: *mut c_void,
++) {
++   let next = *LED_NEXT.wait();
++   let (secs, nanos) = due(secs, nanos);
++   unsafe {
++      next(
++         secs,
++         nanos,
++         early,
++         early_nanos,
++         lead,
++         lead_nanos,
++         first,
++         window,
++         app,
++      );
++   };
++}
++
++fn due(secs: u64, nanos: u32) -> (u64, u32) {
++   let paced = OURS.get().then(|| paced(secs, nanos)).flatten();
++   paced.map_or((secs, nanos), |due| (due.as_secs(), due.subsec_nanos()))
++}
++
++#[allow(clippy::too_many_arguments, clippy::many_single_char_names)]
++unsafe extern "C" fn address_detour(
++   out: *mut u8,
++   a: usize,
++   b: usize,
++   c: usize,
++   d: usize,
++   e: usize,
++   f: usize,
++   g: usize,
++   h: usize,
++   i: usize,
++   j: usize,
++) -> *mut u8 {
++   let &(address, place) = ADDRESS.wait();
++   let mut args = [a, b, c, d, e, f, g, h, i, j];
++   let mut options = Options([0; OPTIONS]);
++   if ON.load(Ordering::Acquire)
++      && let Some(asked) = args.get_mut(place)
++      && *asked != 0
++   {
++      options = unsafe { std::ptr::with_exposed_provenance::<Options>(*asked).read_unaligned() };
++      options.0[MOVES] = 1;
++      *asked = (&raw const options).expose_provenance();
++   }
++   let [a, b, c, d, e, f, g, h, i, j] = args;
++   let built = unsafe { address(out, a, b, c, d, e, f, g, h, i, j) };
++   std::hint::black_box(&options);
++   built
++}
++
++#[cfg(test)]
++mod tests {
++   use std::{
++      ffi::c_void,
++      ptr::{
++         self,
++         NonNull,
++      },
++      thread,
++      time::Duration,
++   };
++
++   use phoenix_hook::Hook as _;
++
++   use super::{
++      DRAW,
++      DrawFn,
++      ON,
++      OURS,
++      Ordering,
++      SharedString,
++      draw_detour,
++   };
++
++   const MOVED: usize = 0x32;
++   const WINDOW: usize = 0x1111;
++   const APP: usize = 0x2222;
++   const UNFILLED: usize = 0x119;
++   const TEXT: &str = "https://cdn.discordapp.com/avatars/1/a_0.gif?size=80";
++
++   #[repr(C, align(8))]
++   struct Picture([u8; 0x90]);
++
++   #[inline(never)]
++   unsafe extern "C" fn discord_draw(
++      out: *mut u8,
++      picture: *mut u8,
++      source: *const u8,
++      window: *mut c_void,
++      app: *mut c_void,
++   ) -> *mut u8 {
++      let filled = [
++         usize::from(unsafe { picture.add(MOVED).read() }),
++         picture.addr(),
++         source.addr(),
++         window.addr(),
++         app.addr(),
++         usize::from(OURS.get()),
++         7,
++      ];
++      unsafe { out.cast::<[usize; 7]>().write_unaligned(filled) };
++      out
++   }
++
++   fn picture(source: &SharedString) -> Picture {
++      let mut picture = Picture([0; 0x90]);
++      let at = picture.0[0x40..].as_mut_ptr();
++      unsafe { ptr::copy_nonoverlapping(ptr::from_ref(source).cast::<u8>(), at, 24) };
++      picture
++   }
++
++   fn drawn(draw: DrawFn, picture: &mut Picture, source: &SharedString) -> usize {
++      let mut out = [UNFILLED; 7];
++      let picture = picture.0.as_mut_ptr();
++      let source = ptr::from_ref(source).cast::<u8>();
++      let answer = unsafe {
++         draw(
++            out.as_mut_ptr().cast(),
++            picture,
++            source,
++            ptr::without_provenance_mut(WINDOW),
++            ptr::without_provenance_mut(APP),
++         )
++      };
++      assert_eq!(answer.addr(), out.as_ptr().addr());
++      let [moved, rest @ .., ours, last] = out;
++      assert_eq!(rest, [picture.addr(), source.addr(), WINDOW, APP]);
++      assert_eq!((ours, last), (moved, 7));
++      assert_eq!(unsafe { picture.add(MOVED).read() }, 0);
++      moved
++   }
++
++   #[test]
++   fn a_picture_drawn_while_the_hook_goes_in_is_filled_and_only_its_own_moves() {
++      let draw = std::hint::black_box(discord_draw as DrawFn);
++      ON.store(true, Ordering::Release);
++      let target = NonNull::new(draw as *mut c_void).expect("a function");
++      let detour = NonNull::new(draw_detour as *mut c_void).expect("a function");
++      let hook = unsafe { phoenix_hook::Inline::attach(target, detour) }.expect("hooked");
++      let early = thread::spawn(move || {
++         let source = SharedString::from_static(TEXT);
++         drawn(draw, &mut picture(&source), &source)
++      });
++      thread::sleep(Duration::from_millis(100));
++      let original = hook.original().as_ptr();
++      let original = unsafe { std::mem::transmute::<*mut c_void, DrawFn>(original) };
++      let _ = DRAW.set((original, MOVED));
++      assert_eq!(early.join().expect("the early picture is filled"), 1);
++
++      let source = SharedString::from_static(TEXT);
++      assert_eq!(drawn(draw, &mut picture(&source), &source), 1);
++
++      let other = SharedString::from_static("https://cdn.discordapp.com/avatars/2/a_1.gif?size=80");
++      assert_eq!(drawn(draw, &mut picture(&other), &source), 0);
++
++      let still = SharedString::from_static("https://cdn.discordapp.com/avatars/1/0.webp?size=80");
++      assert_eq!(drawn(draw, &mut picture(&still), &still), 0);
++
++      let mut odd = picture(&source);
++      odd.0[MOVED + 1] = 0x55;
++      assert_eq!(drawn(draw, &mut odd, &source), 0);
++      ON.store(false, Ordering::Release);
++   }
++}
+diff --git a/crates/runtime-desktop/src/person_pictures.rs b/crates/runtime-desktop/src/person_pictures.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..12513d06a7ff2a7f6301be0adb12579a25c3b110
+--- /dev/null
++++ b/crates/runtime-desktop/src/person_pictures.rs
+@@ -0,0 +1,291 @@
++use std::{
++   collections::HashMap,
++   fs,
++   io::{
++      ErrorKind,
++      Read as _,
++      Write as _,
++   },
++   net::{
++      TcpListener,
++      TcpStream,
++   },
++   path::{
++      Path,
++      PathBuf,
++   },
++   sync::{
++      LazyLock,
++      Mutex,
++      OnceLock,
++      PoisonError,
++   },
++   time::{
++      Duration,
++      Instant,
++   },
++};
++
++use phoenix_runtime::{
++   UiRefusal,
++   person_files::{
++      Address,
++      stem,
++   },
++   remote::random_token,
++};
++use phoenix_ui_desktop::Pick;
++use plumecord_themes::{
++   store,
++   wallpaper::{
++      self,
++      Kind,
++   },
++};
++
++const PLUGIN: &str = "edit-users";
++const FOLDER: &str = "person-pictures";
++const STILL: &str = "png";
++const MOVING: [&str; 2] = ["gif", "webp"];
++const SIDE: u32 = 256;
++const MAX_FILE_BYTES: u64 = 24 << 20;
++const MAX_MOVING_BYTES: usize = 8 << 20;
++const MAX_MOVING_PIXELS: u64 = 24 << 20;
++const PART: usize = 64 << 10;
++const MAX_REQUEST: u64 = 8 << 10;
++const PATIENCE: Duration = Duration::from_secs(5);
++const TAKING: Duration = Duration::from_secs(15);
++const MOST: usize = 4096;
++const FULL: &str = "https://cdn.discordapp.com/embed/avatars/0.png";
++
++type Addresses = LazyLock<Mutex<HashMap<String, &'static str>>>;
++
++static SERVER: OnceLock<Option<String>> = OnceLock::new();
++static PICTURES: Addresses = LazyLock::new(Mutex::default);
++static BANNERS: Addresses = LazyLock::new(Mutex::default);
++static KNOWN: Addresses = LazyLock::new(Mutex::default);
++
++fn home() -> Option<PathBuf> {
++   Some(phoenix_runtime::state()?.home.join(FOLDER))
++}
++
++fn file(user: u64, stem: &str, extension: &str) -> Option<PathBuf> {
++   Some(home()?.join(format!("{user}-{stem}.{extension}")))
++}
++
++fn bytes(path: &Path, most: u64) -> Option<Vec<u8>> {
++   let mut bytes = Vec::new();
++   let file = fs::File::open(path).ok()?;
++   let read = file.take(most + 1).read_to_end(&mut bytes).ok()?;
++   (u64::try_from(read).ok()? <= most).then_some(bytes)
++}
++
++fn ours(asked: &Address<'_>) -> Option<String> {
++   let kept =
++      |extension: &&str| file(asked.user, asked.stem, extension).is_some_and(|path| path.is_file());
++   let extension = MOVING
++      .into_iter()
++      .filter(|_| asked.moves())
++      .chain([STILL])
++      .find(kept)?;
++   let server = SERVER.get_or_init(serve).as_deref()?;
++   Some(format!("{server}{}-{}.{extension}", asked.user, asked.stem))
++}
++
++pub fn swapped(url: &str) -> Option<&'static str> {
++   let asked = Address::of(url)?;
++   if !phoenix_runtime::wasm_requested(PLUGIN) {
++      return Some(kept(&PICTURES, asked.real()));
++   }
++   let known = || KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
++   if let Some(shown) = known().get(url) {
++      return Some(shown);
++   }
++   let shown = kept(&PICTURES, ours(&asked).unwrap_or_else(|| asked.real()));
++   let mut known = known();
++   if known.len() >= MOST {
++      known.clear();
++   }
++   known.insert(url.to_owned(), shown);
++   drop(known);
++   Some(shown)
++}
++
++fn look_again() {
++   KNOWN.lock().unwrap_or_else(PoisonError::into_inner).clear();
++}
++
++pub fn banner(wanted: String) -> &'static str {
++   kept(&BANNERS, wanted)
++}
++
++fn kept(list: &Addresses, wanted: String) -> &'static str {
++   let mut swapped = list.lock().unwrap_or_else(PoisonError::into_inner);
++   if let Some(known) = swapped.get(&wanted) {
++      return known;
++   }
++   if swapped.len() >= MOST {
++      return FULL;
++   }
++   let kept: &'static str = Box::leak(wanted.clone().into_boxed_str());
++   swapped.insert(wanted, kept);
++   drop(swapped);
++   kept
++}
++
++fn serve() -> Option<String> {
++   let token = random_token();
++   let start = || {
++      let listener = TcpListener::bind("127.0.0.1:0")?;
++      let port = listener.local_addr()?.port();
++      let path = format!("/{token}/");
++      std::thread::Builder::new()
++         .name("plumecord-pictures".to_owned())
++         .spawn(move || {
++            for stream in listener.incoming() {
++               match stream {
++                  Ok(stream) => {
++                     let _ = answer(stream, &path);
++                  },
++                  Err(_) => std::thread::sleep(PATIENCE),
++               }
++            }
++         })?;
++      std::io::Result::Ok(port)
++   };
++   match start() {
++      Ok(port) => Some(format!("http://127.0.0.1:{port}/{token}/")),
++      Err(err) => {
++         log::warn!("own pictures: {err}, people keep their own");
++         None
++      },
++   }
++}
++
++fn asked_file(request: &[u8], path: &str) -> Option<(Vec<u8>, &'static str)> {
++   let line = std::str::from_utf8(request.split(|byte| *byte == b'\r').next()?).ok()?;
++   let name = line
++      .strip_prefix("GET ")?
++      .split(' ')
++      .next()?
++      .strip_prefix(path)?;
++   let (stem, extension) = name.split_once('.')?;
++   let plain = stem
++      .bytes()
++      .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
++   let kind = match extension {
++      "png" => "image/png",
++      "gif" => "image/gif",
++      "webp" => "image/webp",
++      _ => return None,
++   };
++   plain
++      .then(|| bytes(&home()?.join(name), MAX_FILE_BYTES))
++      .flatten()
++      .map(|bytes| (bytes, kind))
++}
++
++fn answer(mut stream: TcpStream, path: &str) -> std::io::Result<()> {
++   let until = Instant::now() + PATIENCE;
++   let left = |until: Instant| {
++      let left = until.saturating_duration_since(Instant::now());
++      if left.is_zero() {
++         Err(ErrorKind::TimedOut)
++      } else {
++         Ok(Some(left))
++      }
++   };
++   let mut request = Vec::new();
++   let mut part = [0; 1024];
++   while !request.windows(4).any(|end| end == b"\r\n\r\n") {
++      stream.set_read_timeout(left(until)?)?;
++      let read = stream.read(&mut part)?;
++      request.extend_from_slice(&part[..read]);
++      if read == 0 || request.len() as u64 > MAX_REQUEST {
++         return Ok(());
++      }
++   }
++   let (status, bytes, kind) = asked_file(&request, path).map_or_else(
++      || ("404 Not Found", Vec::new(), "text/plain"),
++      |(bytes, kind)| ("200 OK", bytes, kind),
++   );
++   let head = format!(
++      "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: \
++       no-store\r\nConnection: close\r\n\r\n",
++      bytes.len()
++   );
++   let until = Instant::now() + TAKING;
++   for part in std::iter::once(head.as_bytes()).chain(bytes.chunks(PART)) {
++      stream.set_write_timeout(left(until)?)?;
++      stream.write_all(part)?;
++   }
++   Ok(())
++}
++
++fn moving(bytes: &[u8]) -> Option<&'static str> {
++   let kind = wallpaper::sniff(bytes)?;
++   let extension = match kind {
++      Kind::Gif => MOVING[0],
++      Kind::Webp => MOVING[1],
++      Kind::Png | Kind::Jpeg => return None,
++   };
++   let frames = wallpaper::frames(bytes, kind)?;
++   let (width, height) = wallpaper::dimensions(bytes).ok()?;
++   let pixels = u64::from(width) * u64::from(height) * u64::try_from(frames).ok()?;
++   let fits = bytes.len() <= MAX_MOVING_BYTES && pixels <= MAX_MOVING_PIXELS;
++   if !fits {
++      log::info!("own pictures: too big to move, it stands still");
++   }
++   fits.then_some(extension)
++}
++
++pub fn pick(user: u64) -> Result<Option<String>, UiRefusal> {
++   if !crate::badges::fetch_hooked() {
++      return Err(UiRefusal::NotFoundInThisBuild);
++   }
++   let pick = Pick {
++      title:      "Choose a Picture (.png, .jpg, .gif, .webp)",
++      label:      "Pictures",
++      extensions: &["png", "jpg", "jpeg", "gif", "webp"],
++   };
++   let Some(picked) = phoenix_ui_desktop::pick_path(&pick) else {
++      return Ok(None);
++   };
++   let bytes = bytes(&picked, MAX_FILE_BYTES).ok_or(UiRefusal::Failed)?;
++   let still = wallpaper::icon(&bytes, SIDE).map_err(|err| {
++      log::warn!("own pictures: {err}");
++      UiRefusal::Failed
++   })?;
++   let moving = moving(&bytes);
++   let stem = stem(&bytes);
++   let keep = |extension: &str, bytes: &[u8]| {
++      let path = file(user, &stem, extension).ok_or(ErrorKind::NotFound)?;
++      path.parent().map_or(Ok(()), fs::create_dir_all)?;
++      store::write_atomic(&path, bytes)
++   };
++   keep(STILL, &still)
++      .and_then(|()| moving.map_or(Ok(()), |extension| keep(extension, &bytes)))
++      .map_err(|err| {
++         log::warn!("own pictures: keeping a picture: {err}");
++         UiRefusal::Failed
++      })?;
++   look_again();
++   let moves = if moving.is_some() { "a_" } else { "" };
++   Ok(Some(format!("{moves}{stem}")))
++}
++
++pub fn forget(user: u64, mark: &str) {
++   let marked = format!("{mark}x0");
++   let Some((stem, _)) = phoenix_runtime::person_files::marked(&marked) else {
++      return;
++   };
++   for extension in MOVING.into_iter().chain([STILL]) {
++      if let Some(path) = file(user, stem, extension)
++         && let Err(err) = fs::remove_file(path)
++         && err.kind() != ErrorKind::NotFound
++      {
++         log::warn!("own pictures: deleting a picture: {err}");
++      }
++   }
++   look_again();
++}
+diff --git a/crates/runtime-desktop/src/profile_banners.rs b/crates/runtime-desktop/src/profile_banners.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5d42e7f32d59e8f75a88083436008b3400cbeb9b
+--- /dev/null
++++ b/crates/runtime-desktop/src/profile_banners.rs
+@@ -0,0 +1,287 @@
++use std::{
++   fmt,
++   sync::{
++      Condvar,
++      Mutex,
++      OnceLock,
++      RwLock,
++      PoisonError,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++   },
++   time::{
++      Duration,
++      Instant,
++   },
++};
++
++use phoenix_runtime::fetch::Request;
++use phoenix_sigs::locate::profile_banner::ProfileBanner;
++use serde::{
++   Deserialize,
++   Deserializer,
++   de::{
++      IgnoredAny,
++      MapAccess,
++      Visitor,
++   },
++};
++
++use crate::redraw::{
++   self,
++   Target,
++};
++
++const LIST: &str = "https://usrbg.is-hardly.online/users";
++const HOST: &str = "https://usrbg.is-hardly.online";
++const PLACES: [&str; 2] = [
++   "https://cdn.discordapp.com/banners/",
++   "https://media.discordapp.net/banners/",
++];
++const MARK: &str = "usrbg";
++const MOST_BYTES: usize = 24 << 20;
++const MOST_PEOPLE: usize = 1 << 20;
++const MOST_FOLDER: usize = 64;
++const WAIT: Duration = Duration::from_secs(60);
++const APART: Duration = Duration::from_mins(10);
++const TRIES: usize = 3;
++const NO_TEXT: usize = usize::MAX;
++const TAG: usize = 4;
++
++static ON: AtomicBool = AtomicBool::new(false);
++static OVER_OWN: AtomicBool = AtomicBool::new(false);
++static LOADING: Mutex<Loading> = Mutex::new(Loading {
++   runs:  false,
++   asked: false,
++});
++static ASKED: Condvar = Condvar::new();
++static PEOPLE: RwLock<People> = RwLock::new(People::new());
++static FOLDER: OnceLock<String> = OnceLock::new();
++
++struct Loading {
++   runs:  bool,
++   asked: bool,
++}
++
++struct People {
++   ids:  Vec<u64>,
++   tags: Vec<[u8; TAG]>,
++}
++
++#[derive(Deserialize)]
++struct List {
++   endpoint: String,
++   bucket:   String,
++   prefix:   String,
++   users:    People,
++}
++
++impl People {
++   const fn new() -> Self {
++      Self {
++         ids:  Vec::new(),
++         tags: Vec::new(),
++      }
++   }
++
++   fn tag(&self, user: u64) -> Option<&str> {
++      let tag = &self.tags[self.ids.binary_search(&user).ok()?];
++      str::from_utf8(tag).ok().map(|tag| tag.trim_end_matches('\0'))
++   }
++}
++
++impl<'de> Deserialize<'de> for People {
++   fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
++      struct Users;
++      impl<'de> Visitor<'de> for Users {
++         type Value = People;
++
++         fn expecting(&self, into: &mut fmt::Formatter<'_>) -> fmt::Result {
++            into.write_str("people and their banners")
++         }
++
++         fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<People, M::Error> {
++            let mut people = Vec::new();
++            while let Some(user) = map.next_key::<&str>()? {
++               if people.len() >= MOST_PEOPLE {
++                  map.next_value::<IgnoredAny>()?;
++                  continue;
++               }
++               let tag = map.next_value::<&str>()?;
++               if let (Ok(user), Some(tag)) = (user.parse::<u64>(), kept(tag)) {
++                  people.push((user, tag));
++               }
++            }
++            people.sort_unstable_by_key(|(user, _)| *user);
++            people.dedup_by_key(|(user, _)| *user);
++            let (ids, tags) = people.into_iter().unzip();
++            Ok(People { ids, tags })
++         }
++      }
++      from.deserialize_map(Users)
++   }
++}
++
++fn kept(tag: &str) -> Option<[u8; TAG]> {
++   let fits = (1..=TAG).contains(&tag.len()) && tag.bytes().all(|byte| byte.is_ascii_alphanumeric());
++   fits.then(|| {
++      let mut kept = [0; TAG];
++      kept[..tag.len()].copy_from_slice(tag.as_bytes());
++      kept
++   })
++}
++
++fn folder(list: &List) -> Option<String> {
++   let plain = |part: &str| {
++      part.len() <= MOST_FOLDER
++         && part
++            .bytes()
++            .all(|byte| byte.is_ascii_alphanumeric() || b"-_/".contains(&byte))
++   };
++   (list.endpoint == HOST && plain(&list.bucket) && plain(&list.prefix))
++      .then(|| format!("{HOST}/{}/{}", list.bucket, list.prefix))
++}
++
++pub fn ready() -> bool {
++   crate::badges::fetch_hooked() && crate::shown_profile::ready()
++}
++
++pub fn enable(on: bool, over_own: bool) {
++   let was = (
++      ON.swap(on, Ordering::AcqRel),
++      OVER_OWN.swap(over_own, Ordering::AcqRel),
++   );
++   if was == (on, over_own) {
++      return;
++   }
++   if on {
++      load();
++   } else {
++      *PEOPLE.write().unwrap_or_else(PoisonError::into_inner) = People::new();
++   }
++   redraw::invalidate_or_fallback(&[Target::Profiles]);
++}
++
++fn loaded() -> bool {
++   let people = PEOPLE.read().unwrap_or_else(PoisonError::into_inner);
++   !people.ids.is_empty()
++}
++
++fn load() {
++   if loaded() {
++      return;
++   }
++   let mut loading = LOADING.lock().unwrap_or_else(PoisonError::into_inner);
++   loading.asked = true;
++   if loading.runs {
++      ASKED.notify_all();
++      return;
++   }
++   let started = std::thread::Builder::new()
++      .name("plumecord-banners".to_owned())
++      .spawn(keep_asking);
++   loading.runs = started.is_ok();
++}
++
++fn keep_asking() {
++   let mut tries = TRIES;
++   loop {
++      LOADING.lock().unwrap_or_else(PoisonError::into_inner).asked = false;
++      let done = !ON.load(Ordering::Acquire) || loaded() || ask();
++      tries -= 1;
++      let mut loading = LOADING.lock().unwrap_or_else(PoisonError::into_inner);
++      if !done && tries > 0 {
++         loading = ASKED
++            .wait_timeout_while(loading, APART, |loading| !loading.asked)
++            .unwrap_or_else(PoisonError::into_inner)
++            .0;
++      } else if !loading.asked {
++         loading.runs = false;
++         return;
++      }
++      if loading.asked {
++         tries = TRIES;
++      }
++   }
++}
++
++fn ask() -> bool {
++   let request = Request {
++      url:              LIST.to_owned(),
++      method:           "GET".to_owned(),
++      headers:          Vec::new(),
++      body:             None,
++      follow_redirects: false,
++      limit:            MOST_BYTES,
++   };
++   let answer = match crate::fetch::send_anonymous(&request, MOST_BYTES, Instant::now() + WAIT) {
++      Ok(answer) if answer.status == 200 => answer.body,
++      Ok(answer) => {
++         log::info!("profile banners: the list answered {}", answer.status);
++         return false;
++      },
++      Err(err) => {
++         log::info!("profile banners: {err}");
++         return false;
++      },
++   };
++   let list = match serde_json::from_slice::<List>(&answer) {
++      Ok(list) => list,
++      Err(err) => {
++         log::warn!("profile banners: the list is not readable: {err}");
++         return true;
++      },
++   };
++   let Some(folder) = folder(&list) else {
++      log::warn!("profile banners: the list names another place for its pictures");
++      return true;
++   };
++   if FOLDER.get_or_init(|| folder.clone()) != &folder {
++      return true;
++   }
++   log::info!("profile banners: {} people have one", list.users.ids.len());
++   let mut people = PEOPLE.write().unwrap_or_else(PoisonError::into_inner);
++   if ON.load(Ordering::Acquire) {
++      *people = list.users;
++   }
++   drop(people);
++   redraw::invalidate_or_fallback(&[Target::Profiles]);
++   true
++}
++
++pub fn address(url: &str) -> Option<String> {
++   let rest = PLACES.iter().find_map(|place| url.strip_prefix(place))?;
++   let (user, name) = rest.split_once('/')?;
++   let user = user.parse::<u64>().ok()?;
++   let tag = name.strip_prefix(MARK)?.split(['.', '?']).next()?;
++   kept(tag)?;
++   Some(format!("{}{user}?{tag}", FOLDER.get()?))
++}
++
++fn marked(user: u64) -> Option<String> {
++   let people = PEOPLE.read().unwrap_or_else(PoisonError::into_inner);
++   people.tag(user).map(|tag| format!("{MARK}{tag}"))
++}
++
++/// # Safety
++///
++/// `out` is a finished profile of Discord's that `at` was read for.
++pub unsafe fn put(out: *mut u8, user: u64, at: &ProfileBanner) {
++   if !ON.load(Ordering::Acquire) {
++      return;
++   }
++   let word = |offset: usize| unsafe { out.add(offset).cast::<usize>().read_unaligned() };
++   if word(at.server) == 1 {
++      return;
++   }
++   let has_own = word(at.banner) != NO_TEXT;
++   if has_own && (!OVER_OWN.load(Ordering::Acquire) || isize::try_from(word(at.banner)).is_err()) {
++      return;
++   }
++   let Some(mark) = marked(user) else {
++      return;
++   };
++   let _ = unsafe { crate::builtins::replace_string(out.add(at.banner), &mark) };
++}
+diff --git a/crates/runtime-desktop/src/profile_card.rs b/crates/runtime-desktop/src/profile_card.rs
+index 0b64deff02d4b9f2bdbf4c0022b238d871dda5ac..86d5ddd078a6c03db9feb77a3bd5eb951dd1562a 100644
+--- a/crates/runtime-desktop/src/profile_card.rs
++++ b/crates/runtime-desktop/src/profile_card.rs
+@@ -23,11 +23,13 @@ use phoenix_runtime::{
+ };
+ use phoenix_sigs::locate::profile_body::{
+    FullProfile,
++   OwnProfile,
+    ProfileBody,
+ };
+ use phoenix_themes::Color;
+ 
+ use crate::{
++   accessories::is_of_app,
+    accounts,
+    asker::Asker,
+    cache::{
+@@ -66,12 +68,23 @@ type BuildFn = unsafe extern "C" fn(
+ type FullFn = unsafe extern "C" fn(*const u8, usize, usize, usize) -> usize;
+ type PushFn = unsafe extern "C" fn(usize, usize);
+ type SectionFn = unsafe extern "C" fn(usize, usize, *const u8);
++type PageFn =
++   unsafe extern "C" fn(usize, *const u8, usize, usize, usize, usize, usize, usize) -> usize;
++type SinceFn = unsafe extern "C" fn(
++   *mut RawAnyElement,
++   usize,
++   usize,
++   usize,
++   *const u8,
++   *mut c_void,
++) -> *mut RawAnyElement;
+ 
+ const PLACE: Decoration = Decoration::ProfileSection;
+ const MOST_PROFILES: usize = 128;
+ const MOST_PICTURES: usize = 4;
+ 
+ const GAP_PX: f32 = 8.0;
++const TITLE_MOST: f32 = 0.75;
+ const PAD_PX: [f32; 2] = [12.0, 6.0];
+ const RADIUS_PX: f32 = 8.0;
+ const LEAST_PX: f32 = 32.0;
+@@ -93,12 +106,15 @@ const DREW: u64 = 0;
+ const NO_ELEMENT: u64 = 1;
+ const DREW_IN_FULL: u64 = 2;
+ const NO_NODE: u64 = 3;
++const DREW_IN_OWN: u64 = 4;
+ const POPOUT: u8 = 0;
+ 
+ static FOUND: OnceLock<ProfileBody> = OnceLock::new();
+ static BUILD: OnceLock<BuildFn> = OnceLock::new();
+ static FULL: OnceLock<(FullFn, usize)> = OnceLock::new();
+ static PUSH: OnceLock<(PushFn, usize)> = OnceLock::new();
++static OWN_PAGE: OnceLock<(PageFn, OwnProfile, usize)> = OnceLock::new();
++static OWN_SINCE: OnceLock<(SinceFn, usize)> = OnceLock::new();
+ static SECTIONS: Mutex<Vec<WasmDecorator>> = Mutex::new(Vec::new());
+ static TABS: Mutex<Vec<WasmTab>> = Mutex::new(Vec::new());
+ static CARDS: LazyLock<Mutex<BoundedCache<Known>>> =
+@@ -110,6 +126,7 @@ static PRESS: RcFnVtbl = RcFnVtbl::zst(press as *const c_void);
+ 
+ thread_local! {
+    static IN_FULL: Cell<u64> = const { Cell::new(0) };
++   static IN_OWN: Cell<(u64, usize)> = const { Cell::new((0, 0)) };
+ }
+ 
+ struct Known {
+@@ -158,11 +175,61 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+       log::info!("profile cards: hooked the profile @ {:#x}", found.build);
+    }
+    match crate::located::FULL_PROFILE.get(ix) {
+-      Ok(found) => install_full(image, &found),
++      Ok(found) => {
++         install_full(image, &found);
++         #[cfg(windows)]
++         install_own(image, ix, found.heading);
++      },
+       Err(err) => log::warn!("profile cards: {err}, none in the full profile"),
+    }
+ }
+ 
++#[cfg(windows)]
++fn install_own(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>, heading: usize) {
++   let Some(user_offset) = FOUND.get().map(|found| found.user_offset) else {
++      return;
++   };
++   let found = match crate::located::OWN_PROFILE.get(ix) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("profile cards: {err}, none in your own full profile");
++         return;
++      },
++   };
++   // SAFETY: runs before Discord's threads. The detour forwards every argument
++   // and returns what Discord returned.
++   let since = unsafe {
++      crate::hook_call::<SinceFn>(
++         image,
++         found.since,
++         since_detour as *const () as usize,
++         "profile cards: hook of your own member since failed",
++      )
++   };
++   let Some(since) = since else {
++      return;
++   };
++   let _ = OWN_SINCE.set((since, heading));
++   // SAFETY: as above. The page takes at most the eight arguments the detour
++   // hands on.
++   let page = unsafe {
++      crate::hook::<PageFn>(
++         image,
++         found.page,
++         page_detour as *const () as usize,
++         "profile cards: hook of your own full profile failed",
++      )
++   };
++   if let Some(page) = page {
++      let _ = OWN_PAGE.set((page, found, user_offset));
++      log::info!(
++         "profile cards: hooked your own full profile @ {:#x} and its member since @ {:#x}",
++         found.page,
++         found.since
++      );
++   }
++}
++
+ fn install_full(image: &Image<'static>, found: &FullProfile) {
+    if !headers::makes_nodes() {
+       log::warn!("profile cards: no nodes to draw in, none in the full profile");
+@@ -308,7 +375,7 @@ fn card(section: &WasmDecorator, drawn: &Rendered) -> Card {
+       .iter()
+       .filter_map(|piece| {
+          let uri = piece.icons.first()?.uri.as_deref()?;
+-         is_avatar(uri).then(|| (uri.to_owned(), piece.text.clone()))
++         (is_avatar(uri) || is_of_app(uri)).then(|| (uri.to_owned(), piece.text.clone()))
+       })
+       .take(MOST_PICTURES)
+       .collect::<Vec<_>>();
+@@ -425,15 +492,8 @@ unsafe extern "C" fn section_detour(sections: usize, section: usize, theme: *con
+    if user < MIN_SNOWFLAKE || theme.is_null() || !phoenix_runtime::wasm_decorates(PLACE) {
+       return;
+    }
+-   let drawn = catch_unwind(|| {
+-      let ink = match text_offset(heading) {
+-         // SAFETY: the theme Discord builds the column with, whose color table
+-         // holds this color.
+-         Some(at) => Color::from_rgba_u32(unsafe { theme.add(at).cast::<u32>().read_unaligned() }),
+-         None => mana_theme::sunbird_palette().text,
+-      };
+-      own_section(user, ink)
+-   });
++   // SAFETY: the theme Discord builds the column with.
++   let drawn = catch_unwind(|| full_section(user, unsafe { ink(theme, heading) }));
+    let Ok(Some(node)) = drawn else {
+       return;
+    };
+@@ -442,6 +502,103 @@ unsafe extern "C" fn section_detour(sections: usize, section: usize, theme: *con
+    unsafe { push(sections, node) };
+ }
+ 
++#[cfg(windows)]
++unsafe extern "C" fn page_detour(
++   out: usize,
++   profile: *const u8,
++   third: usize,
++   fourth: usize,
++   fifth: usize,
++   sixth: usize,
++   seventh: usize,
++   eighth: usize,
++) -> usize {
++   struct Outer((u64, usize));
++   impl Drop for Outer {
++      fn drop(&mut self) {
++         IN_OWN.set(self.0);
++      }
++   }
++   let &(orig, found, user_offset) = OWN_PAGE.wait();
++   let window = [third, fourth, fifth, sixth, seventh, eighth]
++      .get(found.words.wrapping_sub(4))
++      .copied()
++      .unwrap_or_default();
++   let user = if profile.is_null() {
++      0
++   } else {
++      // SAFETY: the locator saw the page read its user's id there, off the
++      // profile Discord lends to this call.
++      unsafe { profile.add(user_offset).cast::<u64>().read_unaligned() }
++   };
++   let _outer = Outer(IN_OWN.replace((user, window)));
++   // SAFETY: Discord's own arguments.
++   unsafe { orig(out, profile, third, fourth, fifth, sixth, seventh, eighth) }
++}
++
++#[cfg(windows)]
++unsafe extern "C" fn since_detour(
++   out: *mut RawAnyElement,
++   label: usize,
++   dates: usize,
++   locale: usize,
++   theme: *const u8,
++   app: *mut c_void,
++) -> *mut RawAnyElement {
++   let &(orig, heading) = OWN_SINCE.wait();
++   // SAFETY: Discord's own arguments.
++   let out = unsafe { orig(out, label, dates, locale, theme, app) };
++   let (user, window) = IN_OWN.get();
++   if user < MIN_SNOWFLAKE
++      || out.is_null()
++      || theme.is_null()
++      || app.is_null()
++      || !phoenix_runtime::wasm_decorates(PLACE)
++   {
++      return out;
++   }
++   let _ = catch_unwind(AssertUnwindSafe(|| {
++      // SAFETY: the window this page is drawn in, live for the call.
++      unsafe {
++         redraw::capture(
++            Target::Profiles,
++            std::ptr::with_exposed_provenance_mut(window),
++         );
++      }
++      let Some(cards) = cards(user) else {
++         return;
++      };
++      // SAFETY: the theme Discord builds this page with.
++      let ink = unsafe { ink(theme, heading) };
++      let below = gpui::with_app(app, || {
++         let shown = cards.iter().filter(|card| in_full(card));
++         shown
++            .filter_map(|card| draw(card, user, Some(ink), true))
++            .collect::<Vec<_>>()
++      });
++      if below.is_empty() {
++         return;
++      }
++      // SAFETY: Discord wrote its element to `out` and has not taken it yet.
++      unsafe { under(out, below) };
++      if TOLD.first(DREW_IN_OWN) {
++         log::info!("profile cards: drew the first card in your own full profile");
++      }
++   }));
++   out
++}
++
++/// # Safety
++///
++/// `theme` is the live theme Discord builds a profile with.
++unsafe fn ink(theme: *const u8, heading: usize) -> Color {
++   let Some(at) = text_offset(heading) else {
++      return mana_theme::sunbird_palette().text;
++   };
++   // SAFETY: the caller's theme, whose color table holds this color.
++   Color::from_rgba_u32(unsafe { theme.add(at).cast::<u32>().read_unaligned() })
++}
++
+ fn text_offset(heading: usize) -> Option<usize> {
+    static AT: OnceLock<usize> = OnceLock::new();
+    if let Some(&at) = AT.get() {
+@@ -453,8 +610,11 @@ fn text_offset(heading: usize) -> Option<usize> {
+    Some(*AT.get_or_init(|| at))
+ }
+ 
+-fn own_section(user: u64, ink: Color) -> Option<usize> {
+-   let in_full = |card: &Card| card.accounts.as_ref().is_none_or(|row| row.full);
++fn in_full(card: &Card) -> bool {
++   card.accounts.as_ref().is_none_or(|row| row.full)
++}
++
++fn full_section(user: u64, ink: Color) -> Option<usize> {
+    if cards(user).is_some_and(|cards| !cards.iter().any(in_full)) {
+       return None;
+    }
+@@ -537,6 +697,7 @@ fn draw(card: &Card, user: u64, ink: Option<Color>, closes: bool) -> Option<RawD
+    gpui::style_div(&mut row, |s| {
+       s.length(s.at.size[0], gpui::W_FULL);
+       s.length(s.at.min_size[1], zoomed(LEAST_PX));
++      s.lengths(&s.at.gap, zoomed(GAP_PX));
+       s.lengths(&[s.at.padding[1], s.at.padding[3]], zoomed(PAD_PX[0]));
+       s.lengths(&[s.at.padding[0], s.at.padding[2]], zoomed(PAD_PX[1]));
+       s.lengths(&s.at.corner_radii, zoomed(RADIUS_PX));
+@@ -548,9 +709,21 @@ fn draw(card: &Card, user: u64, ink: Option<Color>, closes: bool) -> Option<RawD
+          s.float(s.at.opacity, FAINT);
+       }
+    });
+-   row = gpui::push_div(row, words(&card.title, Some(MEDIUM))?);
++   let mut title = words(&card.title, Some(MEDIUM))?;
++   gpui::style_div(&mut title, |s| {
++      s.float(s.at.flex_shrink, 0.0);
++      s.length(s.at.max_size[0], gpui::fraction(TITLE_MOST));
++      s.one_line();
++   });
++   row = gpui::push_div(row, title);
+    if card.pictures.is_empty() {
+-      row = gpui::push_div(row, words(&card.text, None)?);
++      let mut value = words(&card.text, None)?;
++      gpui::style_div(&mut value, |s| {
++         s.float(s.at.flex_shrink, 1.0);
++         s.length(s.at.min_size[0], gpui::gpui_px(0.0));
++         s.one_line();
++      });
++      row = gpui::push_div(row, value);
+    } else {
+       let mut pictures = gpui::h_row(0.0, false)?;
+       gpui::style_div(&mut pictures, |s| {
+diff --git a/crates/runtime-desktop/src/profile_colors.rs b/crates/runtime-desktop/src/profile_colors.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c3ee30ab69ab1d78940c27227b233f485d0a2a29
+--- /dev/null
++++ b/crates/runtime-desktop/src/profile_colors.rs
+@@ -0,0 +1,98 @@
++use std::{
++   slice,
++   sync::atomic::{
++      AtomicBool,
++      Ordering,
++   },
++};
++
++use phoenix_sigs::locate::profile_banner::Colors;
++
++use crate::redraw::{
++   self,
++   Target,
++};
++
++const HIDDEN: u32 = 0xE0000;
++const FIRST_BYTES: [u8; 2] = [0xF3, 0xA0];
++const NONE: u32 = 2;
++const WORD: usize = size_of::<usize>();
++const MOST_TEXT: usize = 1 << 14;
++const LUMA: [f64; 3] = [0.299, 0.587, 0.114];
++
++static ON: AtomicBool = AtomicBool::new(false);
++static OVER_OWN: AtomicBool = AtomicBool::new(false);
++
++pub fn ready() -> bool {
++   crate::shown_profile::colors()
++}
++
++pub fn enable(on: bool, over_own: bool) {
++   let was = (
++      ON.swap(on, Ordering::AcqRel),
++      OVER_OWN.swap(over_own, Ordering::AcqRel),
++   );
++   if was != (on, over_own) {
++      redraw::invalidate_or_fallback(&[Target::Profiles]);
++   }
++}
++
++fn hex(text: &str) -> Option<u32> {
++   let fits = (1..=6).contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_hexdigit());
++   fits.then(|| u32::from_str_radix(text, 16).ok()).flatten()
++}
++
++fn hidden(bio: &str) -> Option<[u32; 2]> {
++   let told = bio
++      .chars()
++      .filter_map(|letter| u32::from(letter).checked_sub(HIDDEN))
++      .filter(|code| *code < 0x80)
++      .filter_map(char::from_u32)
++      .collect::<String>();
++   told.split("[#").skip(1).find_map(|pair| {
++      let (first, second) = pair.split_once(']')?.0.split_once(",#")?;
++      Some([hex(first)?, hex(second)?])
++   })
++}
++
++fn dark(color: u32) -> bool {
++   let [_, red, green, blue] = color.to_be_bytes().map(f64::from);
++   let light = LUMA[2].mul_add(blue, LUMA[0].mul_add(red, LUMA[1] * green));
++   1.0 - light / 255.0 > 0.5
++}
++
++/// # Safety
++///
++/// `out` is a finished profile of Discord's that `at` was read for.
++pub unsafe fn put(out: *mut u8, at: &Colors) {
++   if !ON.load(Ordering::Acquire) {
++      return;
++   }
++   let own = unsafe { out.add(at.pair).cast::<u32>().read_unaligned() };
++   if own != NONE && !OVER_OWN.load(Ordering::Acquire) {
++      return;
++   }
++   let found = at.texts.iter().find_map(|&text| {
++      let word = |offset: usize| unsafe { out.add(text + offset).cast::<usize>().read_unaligned() };
++      let (room, start, length) = (word(0), word(WORD), word(2 * WORD));
++      if isize::try_from(room).is_err() || length > room.min(MOST_TEXT) || start == 0 {
++         return None;
++      }
++      let bytes =
++         unsafe { slice::from_raw_parts(std::ptr::with_exposed_provenance(start), length) };
++      bytes
++         .windows(FIRST_BYTES.len())
++         .any(|pair| pair == FIRST_BYTES)
++         .then(|| str::from_utf8(bytes).ok())
++         .flatten()
++         .and_then(hidden)
++   });
++   if let Some([first, second]) = found {
++      unsafe {
++         out.add(at.pair)
++            .cast::<[u32; 4]>()
++            .write_unaligned([1, first, 1, second]);
++         out.add(at.dark).write(u8::from(dark(first)));
++      }
++   }
++}
+diff --git a/crates/runtime-desktop/src/quote_picture.rs b/crates/runtime-desktop/src/quote_picture.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9c559e7b90e6f89a83b845766976c646cd12a687
+--- /dev/null
++++ b/crates/runtime-desktop/src/quote_picture.rs
+@@ -0,0 +1,496 @@
++use std::sync::{
++   Mutex,
++   PoisonError,
++};
++
++use phoenix_runtime::{
++   Platform as _,
++   own_urls,
++};
++use plumecord_themes::wallpaper;
++use serde::Deserialize;
++use windows::{
++   Win32::{
++      Foundation::HMODULE,
++      Graphics::{
++         Direct2D::{
++            Common::{
++               D2D_RECT_F,
++               D2D_SIZE_U,
++               D2D1_ALPHA_MODE_PREMULTIPLIED,
++               D2D1_COLOR_F,
++               D2D1_GRADIENT_STOP,
++               D2D1_PIXEL_FORMAT,
++            },
++            D2D1_BITMAP_OPTIONS,
++            D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
++            D2D1_BITMAP_OPTIONS_CPU_READ,
++            D2D1_BITMAP_OPTIONS_NONE,
++            D2D1_BITMAP_OPTIONS_TARGET,
++            D2D1_BITMAP_PROPERTIES1,
++            D2D1_BUFFER_PRECISION_8BPC_UNORM,
++            D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
++            D2D1_COLOR_SPACE_SRGB,
++            D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
++            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
++            D2D1_EXTEND_MODE_CLAMP,
++            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
++            D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
++            D2D1_MAP_OPTIONS_READ,
++            D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
++            D2D1CreateDevice,
++            ID2D1Bitmap1,
++            ID2D1DeviceContext,
++         },
++         Direct3D::D3D_DRIVER_TYPE_WARP,
++         Direct3D11::{
++            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
++            D3D11_SDK_VERSION,
++            D3D11CreateDevice,
++         },
++         DirectWrite::{
++            DWRITE_FACTORY_TYPE_SHARED,
++            DWRITE_FONT_STRETCH_NORMAL,
++            DWRITE_FONT_STYLE,
++            DWRITE_FONT_STYLE_ITALIC,
++            DWRITE_FONT_STYLE_NORMAL,
++            DWRITE_FONT_WEIGHT_LIGHT,
++            DWRITE_LINE_METRICS,
++            DWRITE_LINE_SPACING_METHOD_UNIFORM,
++            DWRITE_TEXT_ALIGNMENT_CENTER,
++            DWRITE_TRIMMING,
++            DWRITE_TRIMMING_GRANULARITY_CHARACTER,
++            DWRITE_WORD_WRAPPING_NO_WRAP,
++            DWriteCreateFactory,
++            IDWriteFactory,
++            IDWriteTextLayout,
++         },
++         Dxgi::{
++            Common::DXGI_FORMAT_B8G8R8A8_UNORM,
++            IDXGIDevice,
++         },
++      },
++   },
++   core::{
++      Interface as _,
++      Result,
++      w,
++   },
++};
++use windows_numerics::Vector2;
++
++use crate::{
++   Desktop,
++   composer,
++};
++
++const WIDE: u32 = 1200;
++const HIGH: u32 = 600;
++const SIDE: f32 = 600.0;
++const FADES_FROM: f32 = 200.0;
++const TEXT_AT: f32 = 640.0;
++const TEXT_WIDE: f32 = 520.0;
++const TEXT_HIGH: f32 = 480.0;
++const LARGEST: f32 = 42.0;
++const SMALLEST: f32 = 18.0;
++const STEP: f32 = 2.0;
++const LINE: f32 = 1.25;
++const NAME_AFTER: f32 = 60.0;
++const HANDLE_AFTER: f32 = 10.0;
++const NAME: f32 = 0.6;
++const NAME_LEAST: f32 = 22.0;
++const HANDLE: f32 = 0.45;
++const HANDLE_LEAST: f32 = 18.0;
++const WHITE: [f32; 4] = [1.0; 4];
++const GRAY: [f32; 4] = [0.533, 0.533, 0.533, 1.0];
++const BLACK: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
++const CLEAR: [f32; 4] = [0.0; 4];
++const LONGEST: usize = 6000;
++
++const MADE: u16 = 201;
++const DONE: u16 = 200;
++const REFUSED: u16 = 400;
++const FAILED: u16 = 500;
++
++const KEPT: usize = 2;
++
++static LAST: Mutex<Vec<Drawn>> = Mutex::new(Vec::new());
++static COPIED_IN: Mutex<Option<String>> = Mutex::new(None);
++
++#[derive(Deserialize)]
++struct Quote {
++   text:   String,
++   name:   String,
++   handle: String,
++   gray:   bool,
++}
++
++struct Drawn {
++   path: String,
++   png:  Vec<u8>,
++   rgb:  Vec<u8>,
++}
++
++pub fn answer(desktop: &Desktop, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
++   match path {
++      "" => draw(body),
++      "/copy" => {
++         *COPIED_IN.lock().unwrap_or_else(PoisonError::into_inner) = desktop.here().channel;
++         (copy(body), Vec::new())
++      },
++      "/paste" => {
++         let here = desktop.here().channel;
++         let stays = here == *COPIED_IN.lock().unwrap_or_else(PoisonError::into_inner);
++         let mut status = copy(body);
++         if status == DONE && !(stays && composer::input::paste(desktop).is_ok()) {
++            status = FAILED;
++         }
++         (status, Vec::new())
++      },
++      _ => (REFUSED, Vec::new()),
++   }
++}
++
++fn draw(body: &[u8]) -> (u16, Vec<u8>) {
++   let Some(split) = body.iter().position(|&byte| byte == b'\n') else {
++      return (REFUSED, Vec::new());
++   };
++   let (quote, avatar) = body.split_at(split);
++   let Ok(quote) = serde_json::from_slice::<Quote>(quote) else {
++      return (REFUSED, Vec::new());
++   };
++   let rgb = match painted(&quote, avatar.get(1..).unwrap_or_default()) {
++      Ok(rgb) => rgb,
++      Err(err) => {
++         log::warn!("quote picture: Windows did not draw it: {err}");
++         return (FAILED, Vec::new());
++      },
++   };
++   let Some(png) = wallpaper::picture_png(&rgb, (WIDE, HIGH)) else {
++      return (FAILED, Vec::new());
++   };
++   let path = own_urls::keep_png(png.clone());
++   let answer = path.clone().into_bytes();
++   let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
++   last.truncate(KEPT - 1);
++   last.insert(0, Drawn { path, png, rgb });
++   drop(last);
++   (MADE, answer)
++}
++
++fn copy(path: &[u8]) -> u16 {
++   let last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
++   let Some(drawn) = last.iter().find(|drawn| drawn.path.as_bytes() == path) else {
++      return REFUSED;
++   };
++   match phoenix_ui_desktop::copy_picture(&drawn.png, &drawn.rgb, [WIDE, HIGH]) {
++      Ok(()) => DONE,
++      Err(err) => {
++         log::warn!("quote picture: not copied: {err}");
++         FAILED
++      },
++   }
++}
++
++const fn color([r, g, b, a]: [f32; 4]) -> D2D1_COLOR_F {
++   D2D1_COLOR_F { r, g, b, a }
++}
++
++fn context() -> Result<ID2D1DeviceContext> {
++   let mut device = None;
++   // SAFETY: makes a software device of this call's own, and Direct2D on it.
++   unsafe {
++      D3D11CreateDevice(
++         None,
++         D3D_DRIVER_TYPE_WARP,
++         HMODULE::default(),
++         D3D11_CREATE_DEVICE_BGRA_SUPPORT,
++         None,
++         D3D11_SDK_VERSION,
++         Some(&raw mut device),
++         None,
++         None,
++      )?;
++      let device = device.ok_or_else(windows::core::Error::empty)?;
++      let made = D2D1CreateDevice(&device.cast::<IDXGIDevice>()?, None)?;
++      made.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
++   }
++}
++
++fn bitmap(
++   context: &ID2D1DeviceContext,
++   [width, height]: [u32; 2],
++   pixels: Option<&[u8]>,
++   options: D2D1_BITMAP_OPTIONS,
++) -> Result<ID2D1Bitmap1> {
++   if pixels.is_some_and(|all| all.len() != width as usize * height as usize * 4) {
++      return Err(windows::core::Error::empty());
++   }
++   let how = D2D1_BITMAP_PROPERTIES1 {
++      pixelFormat: D2D1_PIXEL_FORMAT {
++         format:    DXGI_FORMAT_B8G8R8A8_UNORM,
++         alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
++      },
++      dpiX: 96.0,
++      dpiY: 96.0,
++      bitmapOptions: options,
++      ..Default::default()
++   };
++   // SAFETY: the pixels hold as many rows as the size says, checked above.
++   unsafe {
++      context.CreateBitmap(
++         D2D_SIZE_U { width, height },
++         pixels.map(|all| all.as_ptr().cast()),
++         width * 4,
++         &raw const how,
++      )
++   }
++}
++
++fn face(avatar: &[u8], gray: bool) -> Option<(Vec<u8>, u32)> {
++   let (mut bgra, side) = wallpaper::cover_pixels(avatar, HIGH).ok()?;
++   if gray {
++      for pixel in bgra.as_chunks_mut::<4>().0 {
++         let [blue, green, red, _] = pixel.map(u32::from);
++         let light = (red * 30 + green * 59 + blue * 11) / 100;
++         pixel[..3].fill(u8::try_from(light).unwrap_or(u8::MAX));
++      }
++   }
++   Some((bgra, side))
++}
++
++fn painted(quote: &Quote, avatar: &[u8]) -> Result<Vec<u8>> {
++   let context = context()?;
++   let target = bitmap(&context, [WIDE, HIGH], None, D2D1_BITMAP_OPTIONS_TARGET)?;
++   let read = D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
++   let out = bitmap(&context, [WIDE, HIGH], None, read)?;
++   let face = face(avatar, quote.gray)
++      .map(|(bgra, side)| {
++         bitmap(
++            &context,
++            [side, side],
++            Some(&bgra),
++            D2D1_BITMAP_OPTIONS_NONE,
++         )
++      })
++      .transpose()?;
++   let whole = |left: f32| {
++      D2D_RECT_F {
++         left,
++         top: 0.0,
++         right: SIDE,
++         bottom: SIDE,
++      }
++   };
++   // SAFETY: Direct2D and DirectWrite calls on objects of this call's own,
++   // between BeginDraw and EndDraw where they draw.
++   unsafe {
++      let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
++      let lines = Lines::fitting(&write, quote)?;
++      context.SetTarget(&target);
++      context.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
++      context.BeginDraw();
++      context.Clear(Some(&color(BLACK)));
++      if let Some(face) = &face {
++         context.DrawBitmap(
++            face,
++            Some(&whole(0.0)),
++            1.0,
++            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
++            None,
++            None,
++         );
++      }
++      let stops = [(0.0, CLEAR), (1.0, BLACK)].map(|(position, mix)| {
++         D2D1_GRADIENT_STOP {
++            position,
++            color: color(mix),
++         }
++      });
++      let stops = context.CreateGradientStopCollection(
++         &stops,
++         D2D1_COLOR_SPACE_SRGB,
++         D2D1_COLOR_SPACE_SRGB,
++         D2D1_BUFFER_PRECISION_8BPC_UNORM,
++         D2D1_EXTEND_MODE_CLAMP,
++         D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
++      )?;
++      let shade = context.CreateLinearGradientBrush(
++         &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
++            startPoint: Vector2 {
++               X: FADES_FROM,
++               Y: 0.0,
++            },
++            endPoint:   Vector2 { X: SIDE, Y: 0.0 },
++         },
++         None,
++         &stops,
++      )?;
++      context.FillRectangle(&whole(FADES_FROM), &shade);
++      lines.draw(&context)?;
++      context.EndDraw(None, None)?;
++      out.CopyFromBitmap(None, &target, None)?;
++      let mapped = out.Map(D2D1_MAP_OPTIONS_READ)?;
++      let mut rgb = Vec::with_capacity(WIDE as usize * HIGH as usize * 3);
++      for row in 0..HIGH as usize {
++         let row = std::slice::from_raw_parts(
++            mapped.bits.add(row * mapped.pitch as usize),
++            WIDE as usize * 4,
++         );
++         for [blue, green, red, _] in row.as_chunks::<4>().0 {
++            rgb.extend_from_slice(&[*red, *green, *blue]);
++         }
++      }
++      out.Unmap()?;
++      Ok(rgb)
++   }
++}
++
++struct Lines {
++   text:    IDWriteTextLayout,
++   name:    IDWriteTextLayout,
++   handle:  IDWriteTextLayout,
++   top:     f32,
++   tall:    f32,
++   name_px: f32,
++}
++
++fn laid(
++   write: &IDWriteFactory,
++   text: &[u16],
++   px: f32,
++   style: DWRITE_FONT_STYLE,
++   line: f32,
++) -> Result<IDWriteTextLayout> {
++   // SAFETY: DirectWrite copies the text and the names it is given.
++   unsafe {
++      let format = write.CreateTextFormat(
++         w!("Segoe UI"),
++         None,
++         DWRITE_FONT_WEIGHT_LIGHT,
++         style,
++         DWRITE_FONT_STRETCH_NORMAL,
++         px,
++         w!("en-us"),
++      )?;
++      format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
++      format.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line, line)?;
++      write.CreateTextLayout(text, &format, TEXT_WIDE, SIDE)
++   }
++}
++
++fn one_line(
++   write: &IDWriteFactory,
++   text: &str,
++   px: f32,
++   style: DWRITE_FONT_STYLE,
++) -> Result<IDWriteTextLayout> {
++   let text = text.encode_utf16().collect::<Vec<_>>();
++   let laid = laid(write, &text, px, style, px)?;
++   let cut = DWRITE_TRIMMING {
++      granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
++      ..Default::default()
++   };
++   // SAFETY: calls on the live layout just made.
++   unsafe {
++      let sign = write.CreateEllipsisTrimmingSign(&laid)?;
++      laid.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
++      laid.SetTrimming(&raw const cut, &sign)?;
++   }
++   Ok(laid)
++}
++
++fn lines_of(laid: &IDWriteTextLayout) -> Result<Vec<DWRITE_LINE_METRICS>> {
++   let mut count = 0;
++   // SAFETY: asks for the count first, then for that many lines.
++   unsafe {
++      let _ = laid.GetLineMetrics(None, &raw mut count);
++      let mut lines = vec![DWRITE_LINE_METRICS::default(); count as usize];
++      laid.GetLineMetrics(Some(&mut lines), &raw mut count)?;
++      Ok(lines)
++   }
++}
++
++impl Lines {
++   fn fitting(write: &IDWriteFactory, quote: &Quote) -> Result<Self> {
++      let mut text = quote
++         .text
++         .trim()
++         .encode_utf16()
++         .take(LONGEST)
++         .collect::<Vec<_>>();
++      let mut px = LARGEST;
++      loop {
++         let line = px * LINE;
++         let name_px = (px * NAME).max(NAME_LEAST);
++         let handle_px = (px * HANDLE).max(HANDLE_LEAST);
++         let below = NAME_AFTER + name_px + HANDLE_AFTER + handle_px;
++         let body = laid(write, &text, px, DWRITE_FONT_STYLE_NORMAL, line)?;
++         let lines = lines_of(&body)?;
++         #[expect(
++            clippy::cast_possible_truncation,
++            clippy::cast_sign_loss,
++            reason = "between one and a few dozen"
++         )]
++         let most = ((TEXT_HIGH - below) / line).max(1.0) as usize;
++         if lines.len() > most {
++            if px > SMALLEST {
++               px -= STEP;
++               continue;
++            }
++            let kept = lines[..most]
++               .iter()
++               .map(|line| line.length as usize)
++               .sum::<usize>();
++            text.truncate(kept.saturating_sub(1).min(text.len()));
++            while text
++               .last()
++               .is_some_and(|&unit| unit <= 0x20 || (0xD800..0xDC00).contains(&unit))
++            {
++               text.pop();
++            }
++            text.push(0x2026);
++            continue;
++         }
++         #[expect(clippy::cast_precision_loss, reason = "at most a few dozen lines")]
++         let tall = lines.len() as f32 * line;
++         return Ok(Self {
++            text: body,
++            name: one_line(
++               write,
++               &format!("- {}", quote.name),
++               name_px,
++               DWRITE_FONT_STYLE_ITALIC,
++            )?,
++            handle: one_line(
++               write,
++               &format!("@{}", quote.handle),
++               handle_px,
++               DWRITE_FONT_STYLE_NORMAL,
++            )?,
++            top: (SIDE - tall - below) / 2.0,
++            tall,
++            name_px,
++         });
++      }
++   }
++
++   fn draw(&self, context: &ID2D1DeviceContext) -> Result<()> {
++      let name = self.top + self.tall + NAME_AFTER - self.name_px;
++      let rows = [
++         (&self.text, self.top, WHITE),
++         (&self.name, name, WHITE),
++         (&self.handle, name + self.name_px + HANDLE_AFTER, GRAY),
++      ];
++      // SAFETY: the caller's context between BeginDraw and EndDraw, and live
++      // layouts.
++      unsafe {
++         for (row, top, ink) in rows {
++            let ink = context.CreateSolidColorBrush(&color(ink), None)?;
++            let at = Vector2 { X: TEXT_AT, Y: top };
++            context.DrawTextLayout(at, row, &ink, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
++         }
++      }
++      Ok(())
++   }
++}
+diff --git a/crates/runtime-desktop/src/shown_profile.rs b/crates/runtime-desktop/src/shown_profile.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5cca2ceb5c868bbac8f028638fcf107a1f4c9c48
+--- /dev/null
++++ b/crates/runtime-desktop/src/shown_profile.rs
+@@ -0,0 +1,74 @@
++use std::sync::OnceLock;
++
++use phoenix_hook::image::Image;
++use phoenix_sigs::locate::profile_banner::ProfileBanner;
++
++type BuildFn =
++   unsafe extern "C" fn(*mut u8, usize, usize, usize, usize, usize, usize, usize) -> *mut u8;
++
++const NO_PROFILE: usize = 2;
++
++static BUILD: OnceLock<(BuildFn, ProfileBanner)> = OnceLock::new();
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = match crate::located::PROFILE_BANNER.get(ix) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("shown profile: {err}");
++         return;
++      },
++   };
++   if let Some(build) = unsafe {
++      crate::hook_sret::<BuildFn>(
++         image,
++         found.build,
++         build_detour as *const () as usize,
++         "shown profile",
++      )
++   } {
++      let _ = BUILD.set((build, found));
++      log::info!("shown profile: hooked @ {:#x}", found.build);
++   }
++}
++
++pub fn ready() -> bool {
++   BUILD.get().is_some()
++}
++
++pub fn colors() -> bool {
++   BUILD.get().is_some_and(|(_, at)| at.colors.is_some())
++}
++
++unsafe fn change(out: *mut u8, at: &ProfileBanner) {
++   let word = |offset: usize| unsafe { out.add(offset).cast::<usize>().read_unaligned() };
++   if word(0) == NO_PROFILE {
++      return;
++   }
++   let user = word(at.user) as u64;
++   if phoenix_runtime::account::current_user().is_none_or(|me| me == user) {
++      return;
++   }
++   unsafe { crate::profile_banners::put(out, user, at) };
++   if let Some(colors) = &at.colors {
++      unsafe { crate::profile_colors::put(out, colors) };
++   }
++}
++
++#[allow(clippy::too_many_arguments, clippy::many_single_char_names)]
++unsafe extern "C" fn build_detour(
++   out: *mut u8,
++   a: usize,
++   b: usize,
++   c: usize,
++   d: usize,
++   e: usize,
++   f: usize,
++   g: usize,
++) -> *mut u8 {
++   let (build, at) = BUILD.wait();
++   let answer = unsafe { build(out, a, b, c, d, e, f, g) };
++   if !out.is_null() {
++      let _ = std::panic::catch_unwind(|| unsafe { change(out, at) });
++   }
++   answer
++}
+diff --git a/crates/runtime/src/person_files.rs b/crates/runtime/src/person_files.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2659d32710e0f1d763554ba9f41cc8b590e107c4
+--- /dev/null
++++ b/crates/runtime/src/person_files.rs
+@@ -0,0 +1,170 @@
++use std::{
++   borrow::Cow,
++   sync::{
++      Mutex,
++      PoisonError,
++   },
++};
++
++use crate::UiRefusal;
++
++const MODULE: &str = "edit-users";
++const PICTURE: &str = "plumecord:person-picture/";
++const MARK: &str = "plume";
++const NONE: &str = "0";
++const SCHEME: &str = "https://";
++const HOSTS: [&str; 2] = [
++   "https://cdn.discordapp.com/",
++   "https://media.discordapp.net/",
++];
++const AVATARS: &str = "avatars/";
++const ANIMATED: &str = "animated=true";
++const DEFAULTS: u64 = 6;
++
++static PICKED: Mutex<Option<String>> = Mutex::new(None);
++
++#[must_use]
++pub fn stem(bytes: &[u8]) -> String {
++   format!("{MARK}{:08x}{:x}", crc32fast::hash(bytes), bytes.len())
++}
++
++#[must_use]
++pub fn marked(avatar: &str) -> Option<(&str, Option<&str>)> {
++   let (stem, own) = avatar
++      .strip_prefix("a_")
++      .unwrap_or(avatar)
++      .split_once('x')?;
++   let hex = stem.strip_prefix(MARK)?;
++   let plain = |text: &str| {
++      !text.is_empty()
++         && text
++            .bytes()
++            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
++   };
++   (hex.bytes().all(|byte| byte.is_ascii_hexdigit()) && !hex.is_empty() && plain(own))
++      .then_some((stem, (own != NONE).then_some(own)))
++}
++
++pub struct Address<'u> {
++   host:     &'static str,
++   pub user: u64,
++   pub stem: &'u str,
++   own:      Option<&'u str>,
++   ending:   &'u str,
++   query:    &'u str,
++}
++
++impl<'u> Address<'u> {
++   #[must_use]
++   pub fn of(url: &'u str) -> Option<Self> {
++      let (host, rest) = HOSTS
++         .iter()
++         .find_map(|host| Some((*host, url.strip_prefix(host)?.strip_prefix(AVATARS)?)))?;
++      let (user, rest) = rest.split_once('/')?;
++      let (name, query) = rest.split_once('?').unwrap_or((rest, ""));
++      let (hash, ending) = name.split_once('.').unwrap_or((name, "png"));
++      let (stem, own) = marked(hash)?;
++      Some(Self {
++         host,
++         user: user.parse().ok()?,
++         stem,
++         own,
++         ending,
++         query,
++      })
++   }
++
++   #[must_use]
++   pub fn moves(&self) -> bool {
++      self.ending == "gif" || self.query.split('&').any(|part| part == ANIMATED)
++   }
++
++   #[must_use]
++   pub fn real(&self) -> String {
++      let Self {
++         host, user, query, ..
++      } = self;
++      let Some(own) = self.own else {
++         return format!("{host}embed/avatars/{}.png", (user >> 22) % DEFAULTS);
++      };
++      let still = !own.starts_with("a_");
++      let ending = if still && self.ending == "gif" {
++         "webp"
++      } else {
++         self.ending
++      };
++      let query = query
++         .split('&')
++         .filter(|part| !(part.is_empty() || still && *part == ANIMATED))
++         .collect::<Vec<_>>()
++         .join("&");
++      let mark = if query.is_empty() { "" } else { "?" };
++      format!("{host}{AVATARS}{user}/{own}.{ending}{mark}{query}")
++   }
++}
++
++#[must_use]
++pub fn real(text: &str) -> Cow<'_, str> {
++   if !text.contains(MARK) {
++      return Cow::Borrowed(text);
++   }
++   let mut out = String::with_capacity(text.len());
++   let mut rest = text;
++   while let Some(at) = rest.find(SCHEME) {
++      out.push_str(&rest[..at]);
++      let from = &rest[at..];
++      let ends =
++         |c: char| !(c.is_ascii_alphanumeric() || matches!(c, ':' | '/' | '.' | '_' | '?' | '=' | '&' | '-' | '%'));
++      let end = from.find(ends).unwrap_or(from.len());
++      let taken = if let Some(address) = Address::of(&from[..end]) {
++         out.push_str(&address.real());
++         end
++      } else {
++         out.push_str(SCHEME);
++         SCHEME.len()
++      };
++      rest = &from[taken..];
++   }
++   out.push_str(rest);
++   Cow::Owned(out)
++}
++
++fn asked<'k>(plugin: &str, key: &'k str) -> Option<(u64, Option<&'k str>)> {
++   let rest = key.strip_prefix(PICTURE).filter(|_| plugin == MODULE)?;
++   let (user, mark) = rest
++      .split_once('/')
++      .map_or((rest, None), |(user, mark)| (user, Some(mark)));
++   Some((user.parse().ok()?, mark))
++}
++
++#[must_use]
++pub fn pick(plugin: &str, key: &str) -> Option<Result<bool, UiRefusal>> {
++   let (user, _) = asked(plugin, key)?;
++   let Some(platform) = crate::platform() else {
++      return Some(Err(UiRefusal::NotOnThisPlatform));
++   };
++   Some(platform.pick_person_picture(user).map(|picked| {
++      let any = picked.is_some();
++      *PICKED.lock().unwrap_or_else(PoisonError::into_inner) = picked;
++      any
++   }))
++}
++
++pub fn read(plugin: &str, key: &str) -> Option<Option<String>> {
++   asked(plugin, key)?;
++   let picked = PICKED.lock().unwrap_or_else(PoisonError::into_inner).take();
++   Some(picked.and_then(|mark| serde_json::to_string(&mark).ok()))
++}
++
++#[must_use]
++pub fn forget(plugin: &str, key: &str) -> bool {
++   let Some((user, mark)) = asked(plugin, key) else {
++      return false;
++   };
++   if let Some(mark) = mark
++      && let Some(platform) = crate::platform()
++   {
++      platform.forget_person_picture(user, mark);
++   }
++   true
++}
+diff --git a/crates/runtime/src/private_names.rs b/crates/runtime/src/private_names.rs
+index 6031857d5e641a84ae87eefea015b9d649454def..f5a412a57531accecb52a4c5ef7c18c7cc71357b 100644
+--- a/crates/runtime/src/private_names.rs
++++ b/crates/runtime/src/private_names.rs
+@@ -1,12 +1,25 @@
+-use std::collections::BTreeMap;
++use std::{
++   collections::BTreeMap,
++   thread,
++   time::{
++      Duration,
++      Instant,
++   },
++};
+ 
+-use serde_json::Value;
++use serde_json::{
++   Map,
++   Value,
++};
+ 
+ pub(crate) const KEY: &str = "plumecord:private-names";
+ const OWNER: &str = "edit-users";
+ const GIVEN: &str = "given";
+ const EDITS: &str = "edits";
+-const READERS: [&str; 2] = ["message-logger", "view-raw"];
++const PICTURES: &str = "pictures";
++const LEAVING: Duration = Duration::from_secs(4);
++const LOOKS: Duration = Duration::from_millis(200);
++const READERS: [&str; 3] = ["message-actions", "message-logger", "view-raw"];
+ 
+ pub(crate) fn answer(plugin: &str) -> Option<String> {
+    READERS
+@@ -17,22 +30,94 @@ pub(crate) fn answer(plugin: &str) -> Option<String> {
+ 
+ #[derive(serde::Deserialize)]
+ struct Edit {
++   name:     Option<String>,
+    original: Option<String>,
+ }
+ 
++#[must_use]
++pub fn given() -> BTreeMap<u64, String> {
++   edits()
++      .into_iter()
++      .filter_map(|(user, edit)| Some((user, edit.name?)))
++      .collect()
++}
++
++fn edits() -> BTreeMap<u64, Edit> {
++   crate::wasm::imports::stored_by(OWNER, EDITS)
++      .and_then(|text| serde_json::from_str(&text).ok())
++      .unwrap_or_default()
++}
++
++fn changed() -> BTreeMap<u64, Option<Edit>> {
++   let mut edits = edits()
++      .into_iter()
++      .map(|(id, edit)| (id, Some(edit)))
++      .collect::<BTreeMap<_, _>>();
++   let pictures = crate::wasm::imports::stored_by(OWNER, PICTURES)
++      .and_then(|text| serde_json::from_str::<BTreeMap<u64, String>>(&text).ok())
++      .unwrap_or_default();
++   for user in pictures.into_keys() {
++      edits.entry(user).or_insert(None);
++   }
++   edits
++}
++
++pub fn leave() {
++   let Some(host) = crate::wasm::host().filter(|host| host.requested(OWNER)) else {
++      return;
++   };
++   let edits = changed();
++   let until = Instant::now() + LEAVING;
++   if edits.is_empty() || host.set_enabled(OWNER, false).is_err() {
++      return;
++   }
++   while Instant::now() < until && still_given(&edits) {
++      thread::sleep(LOOKS);
++   }
++}
++
++fn still_given(edits: &BTreeMap<u64, Option<Edit>>) -> bool {
++   let Some(database) =
++      crate::state().and_then(|state| crate::store::database(&state.files_dir()).ok())
++   else {
++      return false;
++   };
++   let me = crate::account::current_user();
++   edits.iter().any(|(id, edit)| {
++      let Some(person) = person(&database, *id).filter(|_| me != Some(*id)) else {
++         return false;
++      };
++      let text = |key: &str| person.get(key).and_then(Value::as_str);
++      let given = edit.as_ref().and_then(|edit| {
++         let name = edit.name.as_deref();
++         name.filter(|name| edit.original.as_deref() != Some(name))
++      });
++      text("avatar").is_some_and(|avatar| crate::person_files::marked(avatar).is_some())
++         || given.is_some() && text("global_name") == given
++   })
++}
++
+ pub(crate) fn turned_off(plugin: &str) {
+    if plugin != OWNER {
+       return;
+    }
+-   let edits = crate::wasm::imports::stored_by(OWNER, EDITS)
+-      .and_then(|text| serde_json::from_str::<BTreeMap<u64, Edit>>(&text).ok())
+-      .unwrap_or_default();
++   let edits = changed();
+    if !edits.is_empty() && !crate::off_thread::run(move || give_back(edits)) {
+       log::warn!("private names stay until people are loaded again");
+    }
+ }
+ 
+-fn give_back(edits: BTreeMap<u64, Edit>) {
++fn person(database: &std::path::Path, id: u64) -> Option<Map<String, Value>> {
++   let rows = crate::store::query(
++      database,
++      "SELECT CAST(v AS TEXT) AS v FROM users WHERE k = ? LIMIT 1",
++      &[format!("{id:020}")],
++   )
++   .ok()?;
++   serde_json::from_str(rows.first("v")?.text()?).ok()
++}
++
++fn give_back(edits: BTreeMap<u64, Option<Edit>>) {
+    let Some((event, state)) = crate::gateway::event("USER_UPDATE").zip(crate::state()) else {
+       return;
+    };
+@@ -40,21 +125,24 @@ fn give_back(edits: BTreeMap<u64, Edit>) {
+       return;
+    };
+    for (id, edit) in edits {
+-      let person = crate::store::query(
+-         &database,
+-         "SELECT CAST(v AS TEXT) AS v FROM users WHERE k = ? LIMIT 1",
+-         &[format!("{id:020}")],
+-      )
+-      .ok()
+-      .and_then(|rows| serde_json::from_str::<Value>(rows.first("v")?.text()?).ok());
+-      let Some(Value::Object(mut person)) = person else {
++      let Some(mut person) = person(&database, id) else {
+          continue;
+       };
+       if crate::account::current_user().is_none_or(|me| me == id) {
+          continue;
+       }
+       person.insert("id".to_owned(), id.to_string().into());
+-      person.insert("global_name".to_owned(), edit.original.into());
++      if let Some(edit) = edit {
++         person.insert("global_name".to_owned(), edit.original.into());
++      }
++      let own = person
++         .get("avatar")
++         .and_then(Value::as_str)
++         .and_then(crate::person_files::marked)
++         .map(|(_, own)| own.map(str::to_owned));
++      if let Some(own) = own {
++         person.insert("avatar".to_owned(), own.into());
++      }
+       let _ = crate::gateway::enqueue_in_front(event, Value::Object(person).to_string());
+    }
+ }
+diff --git a/crates/sigs/src/locate/favorite_media.rs b/crates/sigs/src/locate/favorite_media.rs
+index 19f6ad9349e21663bbdfac3cae1fe5bccfbab9c0..635e0d505a1dbb501900bc47bce65a3bb604707c 100644
+--- a/crates/sigs/src/locate/favorite_media.rs
++++ b/crates/sigs/src/locate/favorite_media.rs
+@@ -94,6 +94,8 @@ pub struct FavoriteMedia {
+    /// `None` where the poster's video builder takes a shape the locator does
+    /// not know, leaving the other stars on.
+    pub poster:              Option<PosterStar>,
++   #[serde(default)]
++   pub late:                Option<LateStar>,
+ }
+ 
+ /// `GifFavorite { url: String, src: String, width: u32, height: u32, video:
+@@ -335,6 +337,11 @@ pub fn favorite_media(ix: &Index<'_>) -> Found<FavoriteMedia> {
+    let poster = video
+       .as_ref()
+       .and_then(|video| poster_star(ix, abi, render, video).ok());
++   let late = if video.is_none() {
++      late_star(ix, abi, [accessory, render, animated], render_args).ok()
++   } else {
++      None
++   };
+    let (clickable, click_flag) = clickable_wrapper(ix, abi, render)?;
+    let item_size = item_stride(ix, abi, build)?;
+    validate_ranges(item_size, &mut [
+@@ -370,6 +377,96 @@ pub fn favorite_media(ix: &Index<'_>) -> Found<FavoriteMedia> {
+       gif,
+       video,
+       poster,
++      late,
++   })
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct LateStar {
++   pub select: usize,
++   pub slot:   usize,
++   pub data:   usize,
++   pub method: usize,
++}
++
++pub fn late(ix: &Index<'_>, found: &FavoriteMedia) -> Found<LateStar> {
++   let abi = Abi::of(ix.isa)?;
++   let (_, _, animated) = accessory_selector(ix, abi)?;
++   late_star(
++      ix,
++      abi,
++      [found.accessory, found.render, animated],
++      found.render_args,
++   )
++}
++
++fn late_star(
++   ix: &Index<'_>,
++   abi: Abi,
++   [accessory, render, animated]: [usize; 3],
++   render_args: u8,
++) -> Found<LateStar> {
++   const WORDS: usize = 9;
++   if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
++      return Err("a finished video only takes its star on Windows".to_owned());
++   }
++   let selects = ix
++      .call_sites(accessory)
++      .into_iter()
++      .filter_map(|site| Some(ix.function(site)?.start))
++      .collect();
++   let select = only(selects, "star selector's caller")?;
++   locate::mosaic::words(ix, select, WORDS)?;
++   let flow = Body::at(ix, abi, animated)
++      .ok_or("animated media render is unreadable")?
++      .flow(ix);
++   let held = flow
++      .calls
++      .iter()
++      .filter_map(|call| {
++         let Some(Val::Inner(COMPONENT, vtable, slot)) = call.via else {
++            return None;
++         };
++         let Some(Val::Arg(window)) = call.int(WORDS - 2) else {
++            return None;
++         };
++         (call.int(WORDS - 1) == Some(Val::Arg(window + 1))).then_some((vtable - 8, slot))
++      })
++      .collect();
++   let (context, slot) = only(held, "star asked for by the animated media")?;
++   let flow = Body::at(ix, abi, render)
++      .ok_or("attachment renderer is unreadable")?
++      .flow(ix);
++   let lent = usize::from(render_args) - 1;
++   let mut methods = flow
++      .fills
++      .iter()
++      .filter_map(|fill| {
++         let Val::Ret(made) = fill.value else {
++            return None;
++         };
++         let call = flow.calls.get(made)?;
++         let Some(Val::Inner(arg, vtable, method)) = call.via else {
++            return None;
++         };
++         let built = Some(Val::Frame(fill.slot - context));
++         (arg == lent
++            && call.int(0) == Some(Val::Field(arg, vtable - 8))
++            && flow
++               .calls
++               .iter()
++               .any(|call| call.index > fill.index && call.int(0) == built))
++         .then_some((vtable - 8, method))
++      })
++      .collect::<Vec<_>>();
++   methods.sort_unstable();
++   methods.dedup();
++   let (data, method) = only(methods, "star context of a video")?;
++   Ok(LateStar {
++      select,
++      slot: at_offset(slot)?,
++      data: at_offset(data)?,
++      method: at_offset(method)?,
+    })
+ }
+ 
+diff --git a/crates/sigs/src/locate/moving_pictures.rs b/crates/sigs/src/locate/moving_pictures.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9af1789d545afe3c9f6529363b249ca4b3bdb8c5
+--- /dev/null
++++ b/crates/sigs/src/locate/moving_pictures.rs
+@@ -0,0 +1,145 @@
++use crate::{
++   Found,
++   index::{
++      Index,
++      Op,
++      Step,
++      Value,
++   },
++   one,
++};
++
++const MOVES: isize = 8;
++const FRAME: &[u8] = b"animated-frame-moment";
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct MovingPictures {
++   pub address: usize,
++   pub options: usize,
++   pub draw:    usize,
++   pub moves:   usize,
++   pub next:    usize,
++   pub taken:   usize,
++}
++
++pub const TAKEN: usize = 6;
++pub const TAKEN_LED: usize = 9;
++
++fn moves(ix: &Index<'_>, steps: &[Step], plays: usize) -> Option<usize> {
++   let picture = ix.isa.slot_arg(0)?;
++   let before = &steps[..steps.iter().position(|step| step.at == plays)?];
++   let asked = before.iter().rev().find_map(|step| {
++      match step.op {
++         Op::CmpMem {
++            base,
++            offset,
++            size: 1,
++            value: 0,
++         } => Some((base, offset)),
++         _ => None,
++      }
++   })?;
++   let (kept, value) = before.iter().enumerate().find_map(|(index, step)| {
++      match step.op {
++         Op::Store {
++            value: Value::Reg(value),
++            base,
++            offset,
++            size: 1,
++         } if (base, offset) == asked => Some((index, value)),
++         _ => None,
++      }
++   })?;
++   let read = before[..kept]
++      .iter()
++      .rfind(|step| step.writes & (1 << value) != 0)?;
++   let Op::Load {
++      base,
++      offset,
++      size: 1,
++      ..
++   } = read.op
++   else {
++      return None;
++   };
++   let held = before
++      .iter()
++      .find(|step| step.writes & (1 << base) != 0)
++      .is_some_and(|step| {
++         step.op
++            == Op::Move {
++               dst: base,
++               src: picture,
++            }
++      });
++   usize::try_from(offset).ok().filter(|_| held)
++}
++
++fn next(ix: &Index<'_>, steps: &[Step]) -> Option<usize> {
++   let texts = ix.text(FRAME);
++   let named = steps
++      .iter()
++      .position(|step| matches!(step.op, Op::Addr { target, .. } if texts.contains(&target)))?;
++   let calls = |steps: &[Step]| {
++      steps
++         .iter()
++         .filter_map(|step| {
++            match step.op {
++               Op::Call(callee) => Some(callee),
++               _ => None,
++            }
++         })
++         .collect::<Vec<_>>()
++   };
++   let shown = named
++      + steps[named..]
++         .iter()
++         .position(|step| matches!(step.op, Op::Call(_)))?;
++   let after = steps[shown + 1..].iter().find_map(|step| {
++      match step.op {
++         Op::Jump(after) => Some(Some(after)),
++         Op::Call(_) | Op::Branch(_) | Op::Ret => Some(None),
++         _ => None,
++      }
++   })??;
++   let after = steps.iter().position(|step| step.at == after)?;
++   let next = *calls(&steps[..after]).last()?;
++   let used = calls(steps)
++      .iter()
++      .filter(|&&callee| callee == next)
++      .count();
++   (used == 2).then_some(next)
++}
++
++pub fn moving_pictures(ix: &Index<'_>) -> Found<MovingPictures> {
++   let builders = ix
++      .literal(b"v_nitro")
++      .into_iter()
++      .filter_map(|func| {
++         let options = super::gpui::tested_arg(ix, &func.steps(), MOVES, 1)?;
++         Some((func.start, options))
++      })
++      .collect::<Vec<_>>();
++   let (address, options) = one("picture address builder", &builders)?;
++   let play = ix.literal(FRAME).one("moving picture")?;
++   let plays = one("moving picture's draw", &ix.call_sites(play.start))?;
++   let draw = ix
++      .function(plays)
++      .ok_or("moving picture's draw has no start")?;
++   let next = next(ix, &play.steps()).ok_or("the time of the next picture is not found")?;
++   let taken = super::stack_arity(ix, &ix.func(next)?)
++      .ok_or("the time of the next picture takes no window")?;
++   if ![TAKEN, TAKEN_LED].contains(&taken) {
++      return Err(format!(
++         "the time of the next picture takes {taken} arguments"
++      ));
++   }
++   Ok(MovingPictures {
++      address,
++      options,
++      draw: draw.start,
++      moves: moves(ix, &draw.steps(), plays).ok_or("what makes a picture move is not found")?,
++      next,
++      taken,
++   })
++}
+diff --git a/crates/sigs/src/locate/profile_banner.rs b/crates/sigs/src/locate/profile_banner.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..35ae449cc110d1bf64253737c1617f854ad0786e
+--- /dev/null
++++ b/crates/sigs/src/locate/profile_banner.rs
+@@ -0,0 +1,331 @@
++use std::collections::BTreeSet;
++
++use iced_x86::{
++   Decoder,
++   DecoderOptions,
++   Mnemonic,
++   OpKind,
++};
++
++use super::gpui::{
++   compared_arg,
++   passed_fields,
++};
++use crate::{
++   Found,
++   index::{
++      Func,
++      Index,
++      Native,
++      Op,
++      Reg,
++      Step,
++      Value,
++   },
++   one,
++};
++
++const USER_LINKS: usize = 4;
++const MOST_CHOICE: usize = 160;
++const LEAST_BYTES: usize = 1500;
++const NEAR: usize = 12;
++const NOBODY: u64 = 2;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct ProfileBanner {
++   pub build:  usize,
++   pub banner: usize,
++   pub server: usize,
++   pub user:   usize,
++   pub colors: Option<Colors>,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct Colors {
++   pub pair:  usize,
++   pub dark:  usize,
++   pub texts: [usize; 2],
++}
++
++pub fn profile_banner(ix: &Index<'_>) -> Found<ProfileBanner> {
++   let link = ix
++      .literal(b"\x08banners/\xc0\x00")
++      .and(&ix.literal(b"\x06users/\xc0\x08/banners\x00"))
++      .one("user banner address")?;
++   let choices = link
++      .callers()
++      .into_iter()
++      .filter(|func| func.size() <= MOST_CHOICE && compared_arg(ix, &func.steps(), 1) == Some(3))
++      .collect::<Vec<_>>();
++   let mut readers = reading(&link, |func| fields(ix, func, link.start));
++   for choice in &choices {
++      readers.extend(reading(choice, |func| chosen_fields(ix, func, choice.start)));
++   }
++   let (reader, [banner, server, user]) = one("profile banner reader", &readers)?;
++   let near = ix
++      .func(reader)?
++      .callers()
++      .into_iter()
++      .flat_map(|func| func.calls())
++      .collect::<BTreeSet<_>>();
++   let laid_out = [banner + 16, server, server + 8, user];
++   let mut builders = near
++      .iter()
++      .filter(|&&callee| {
++         ix.func(callee)
++            .is_ok_and(|func| func.size() >= LEAST_BYTES && builds(&func, laid_out))
++      })
++      .copied()
++      .collect::<Vec<_>>();
++   if builders.is_empty() {
++      builders.extend(near.iter().filter_map(|&callee| {
++         let func = ix.func(callee).ok()?;
++         (func.size() < LEAST_BYTES)
++            .then(|| filled(ix, &func, laid_out))
++            .flatten()
++      }));
++      builders.sort_unstable();
++      builders.dedup();
++   }
++   let build = one("shown profile", &builders)?;
++   let colors = colors(ix, &ix.func(reader)?, &ix.func(build)?, banner, user);
++   Ok(ProfileBanner {
++      build,
++      banner,
++      server,
++      user,
++      colors,
++   })
++}
++
++fn reading(
++   link: &Func<'_>,
++   read: impl Fn(&Func<'_>) -> Option<[usize; 3]>,
++) -> Vec<(usize, [usize; 3])> {
++   link
++      .callers()
++      .into_iter()
++      .filter(|func| calls(func, link.start) >= USER_LINKS)
++      .filter_map(|func| Some((func.start, read(&func)?)))
++      .collect()
++}
++
++fn chosen_fields(ix: &Index<'_>, reader: &Func<'_>, choice: usize) -> Option<[usize; 3]> {
++   let steps = reader.steps();
++   let passed = |slot: usize| passed_fields(ix, &steps, choice, 1, slot);
++   let (user, server) = (passed(2)?, passed(3)?);
++   (passed(4)? == server + 8).then_some([passed(5)?.checked_sub(8)?, server, user])
++}
++
++fn calls(func: &Func<'_>, callee: usize) -> usize {
++   func
++      .steps()
++      .iter()
++      .filter(|step| step.op == Op::Call(callee))
++      .count()
++}
++
++fn fields(ix: &Index<'_>, reader: &Func<'_>, link: usize) -> Option<[usize; 3]> {
++   let steps = reader.steps();
++   let user = passed_fields(ix, &steps, link, 1, 2)?;
++   let banner = passed_fields(ix, &steps, link, 1, 3)?.checked_sub(8)?;
++   let mut others = steps
++      .iter()
++      .filter_map(|step| match step.op {
++         Op::Call(callee) if callee != link => Some(callee),
++         _ => None,
++      })
++      .collect::<Vec<_>>();
++   others.sort_unstable();
++   others.dedup();
++   let mut servers = others
++      .into_iter()
++      .filter(|&callee| passed_fields(ix, &steps, callee, 1, 3) == Some(user))
++      .filter_map(|callee| passed_fields(ix, &steps, callee, 1, 2)?.checked_sub(8));
++   let server = servers.next()?;
++   (servers.next().is_none() && tells(&steps, server)).then_some([banner, server, user])
++}
++
++fn tells(steps: &[Step], server: usize) -> bool {
++   steps.windows(4).any(|steps| {
++      let Op::Load {
++         reg,
++         offset,
++         size: 8,
++         ..
++      } = steps[0].op
++      else {
++         return false;
++      };
++      usize::try_from(offset) == Ok(server)
++         && steps[1..]
++            .iter()
++            .any(|step| step.op == Op::Cmp { reg, value: 1 })
++   })
++}
++
++fn colors(
++   ix: &Index<'_>,
++   reader: &Func<'_>,
++   build: &Func<'_>,
++   banner: usize,
++   user: usize,
++) -> Option<Colors> {
++   const NOTHING: u64 = 2;
++   let (pair, dark) = (user.checked_sub(16)?, user + 8);
++   let steps = reader.steps();
++   let given = ix.isa.arg(1)?;
++   let profile = steps.iter().find_map(|step| match step.op {
++      Op::Move { dst, src } if src == given => Some(dst),
++      _ => None,
++   })?;
++   let mut read = None;
++   let mut texts = Vec::new();
++   let mut checked = false;
++   let mut copied = false;
++   for step in &steps {
++      copied |= copies(ix, step, profile, pair);
++      match step.op {
++         Op::Load {
++            reg,
++            base,
++            offset,
++            size: 4,
++         } if base == profile && usize::try_from(offset) == Ok(pair) => read = Some(reg),
++         Op::Cmp {
++            reg,
++            value: NOTHING,
++         } if read == Some(reg) => checked = true,
++         Op::Call(callee) if copied => {
++            checked |= ix
++               .func(callee)
++               .is_ok_and(|func| func.size() <= MOST_CHOICE && tests_tag(ix, &func, NOTHING));
++         },
++         Op::CmpMem {
++            base,
++            offset,
++            size: 8,
++            value: u64::MAX,
++         } if base == profile => texts.extend(
++            usize::try_from(offset)
++               .ok()
++               .filter(|at| (banner + 24..pair).contains(at)),
++         ),
++         _ => {},
++      }
++   }
++   let made = build.steps();
++   let stored = |at: usize, wide: u8| {
++      made.iter().any(|step| {
++         matches!(step.op, Op::Store { offset, size, .. }
++            if usize::try_from(offset) == Ok(at) && size == wide)
++      })
++   };
++   let laid_out = [(pair, 4), (pair + 4, 4), (pair + 8, 8), (dark, 1)]
++      .into_iter()
++      .all(|(at, wide)| stored(at, wide));
++   let &[first, .., last] = texts.as_slice() else {
++      return None;
++   };
++   (checked && laid_out && texts.len() == 2).then_some(Colors {
++      pair,
++      dark,
++      texts: [first, last],
++   })
++}
++
++fn copies(ix: &Index<'_>, step: &Step, from: Reg, at: usize) -> bool {
++   if !matches!(step.native, Native::X86(Mnemonic::Movups)) {
++      return false;
++   }
++   let Some(code) = ix.image.read(step.at, usize::from(step.len)) else {
++      return false;
++   };
++   let insn = Decoder::with_ip(64, code, step.at as u64, DecoderOptions::NONE).decode();
++   insn.op0_kind() == OpKind::Register
++      && super::memory_operand(&insn)
++         .is_some_and(|(base, offset, _)| base == from && usize::try_from(offset) == Ok(at))
++}
++
++fn tests_tag(ix: &Index<'_>, func: &Func<'_>, tag: u64) -> bool {
++   let steps = func.steps();
++   steps.iter().any(|step| {
++      let Op::Load {
++         reg,
++         base,
++         offset: 0,
++         size: 4,
++      } = step.op
++      else {
++         return false;
++      };
++      ix.isa.arg(0) == Some(base)
++         && steps
++            .iter()
++            .any(|step| step.op == Op::Cmp { reg, value: tag })
++   })
++}
++
++fn stores(steps: &[Step], base: Reg, at: usize) -> bool {
++   steps.iter().any(|step| {
++      matches!(step.op, Op::Store { base: into, offset, size: 8, .. }
++         if into == base && usize::try_from(offset) == Ok(at))
++   })
++}
++
++const fn nobody(step: &Step) -> Option<Reg> {
++   match step.op {
++      Op::Store {
++         value: Value::Imm(NOBODY),
++         base,
++         offset: 0,
++         size: 8,
++      } => Some(base),
++      _ => None,
++   }
++}
++
++fn builds(func: &Func<'_>, laid_out: [usize; 4]) -> bool {
++   let steps = func.steps();
++   steps
++      .iter()
++      .filter_map(nobody)
++      .any(|base| laid_out.into_iter().all(|at| stores(&steps, base, at)))
++}
++
++fn filled(ix: &Index<'_>, func: &Func<'_>, laid_out: [usize; 4]) -> Option<usize> {
++   let out = ix.isa.sret();
++   let steps = func.steps();
++   let kept = |steps: &[Step]| {
++      steps.iter().find_map(|step| {
++         match step.op {
++            Op::Move { dst, src } if src == out => Some(dst),
++            _ => None,
++         }
++      })
++   };
++   let held = kept(&steps)?;
++   steps.iter().filter_map(nobody).find(|&base| base == held)?;
++   let mut inner = steps.iter().enumerate().filter_map(|(at, step)| {
++      let Op::Call(callee) = step.op else {
++         return None;
++      };
++      let handed = steps[at.saturating_sub(NEAR)..at]
++         .iter()
++         .rev()
++         .find(|step| step.writes & (1 << out) != 0)?;
++      let func = ix.func(callee).ok()?;
++      let steps = func.steps();
++      let into = kept(&steps)?;
++      (handed.op
++         == Op::Move {
++            dst: out,
++            src: held,
++         }
++         && func.size() >= LEAST_BYTES
++         && laid_out.into_iter().all(|at| stores(&steps, into, at)))
++      .then_some(callee)
++   });
++   let found = inner.next()?;
++   inner.next().is_none().then_some(found)
++}
+diff --git a/crates/sigs/src/locate/profile_body.rs b/crates/sigs/src/locate/profile_body.rs
+index 69aaf844cfdcd886ea86a23df26e463fda11498f..67d939fbb1c43c7842b7b07849151fff0946a0aa 100644
+--- a/crates/sigs/src/locate/profile_body.rs
++++ b/crates/sigs/src/locate/profile_body.rs
+@@ -1,20 +1,31 @@
++use std::ops::RangeInclusive;
++
+ use iced_x86::Register;
+ 
+ use crate::{
+    Found,
+    index::{
++      Func,
+       Index,
+       Isa,
+       Op,
+       Reg,
+       Step,
+       Value,
++      flow::Val,
+    },
+    locate::{
+       Frame,
+-      gpui,
++      arg_offset,
++      gpui::{
++         self,
++         parts::landed,
++      },
+       profiles::ProfileName,
++      regs_of,
+       rows,
++      seeded_steps,
++      stack_arity,
+    },
+    one,
+    only,
+@@ -46,6 +57,13 @@ pub struct FullProfile {
+    pub heading:     usize,
+ }
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct OwnProfile {
++   pub page:  usize,
++   pub since: usize,
++   pub words: usize,
++}
++
+ pub fn full_profile(ix: &Index<'_>) -> Found<FullProfile> {
+    let section = |heading: &[u8]| {
+       ix.literal(heading)
+@@ -103,6 +121,79 @@ pub fn full_profile(ix: &Index<'_>) -> Found<FullProfile> {
+    })
+ }
+ 
++pub fn own_profile(ix: &Index<'_>, body: &ProfileBody) -> Found<OwnProfile> {
++   const PAGE_WORDS: RangeInclusive<usize> = 5..=8;
++   let shown = ix.literal(b"member-since-discord-icon");
++   let page = ix
++      .literal(b"prof-note")
++      .and(&shown.callers())
++      .one("your own profile page")?;
++   let since = shown
++      .filter(|func| page.calls().contains(&func.start))
++      .one("member since of your own profile")?;
++   if !gives_element(ix, &since) {
++      return Err("the member since of your own profile is no element".into());
++   }
++   let steps = page.flat_steps();
++   let profile = ix.isa.arg(1).ok_or("no second argument")?;
++   let kept = steps
++      .iter()
++      .take(HEAD)
++      .find_map(|step| {
++         match step.op {
++            Op::Move { dst, src } if src == profile => Some(dst),
++            _ => None,
++         }
++      })
++      .ok_or("your own profile page keeps no profile")?;
++   let user = isize::try_from(body.user_offset).map_err(|err| err.to_string())?;
++   let reads = steps.iter().any(|step| {
++      matches!(step.op, Op::Load { base, offset, size: 8, .. } if base == kept && offset == user)
++   });
++   if !reads {
++      return Err("your own profile page never asks whose profile it is".into());
++   }
++   let sites = steps
++      .iter()
++      .filter(|step| step.op == Op::Call(since.start) && rows::hookable(ix, step))
++      .map(|step| step.at)
++      .collect::<Vec<_>>();
++   Ok(OwnProfile {
++      page:  page.start,
++      since: only(sites, "member since calls of your own profile")?,
++      words: stack_arity(ix, &page)
++         .filter(|words| PAGE_WORDS.contains(words))
++         .ok_or("your own profile page takes other arguments")?,
++   })
++}
++
++fn gives_element(ix: &Index<'_>, func: &Func<'_>) -> bool {
++   const JUMPS: usize = 3;
++   const VTABLE: isize = 0x10;
++   let steps = func.steps();
++   let end = steps.iter().position(|step| step.op == Op::Ret);
++   let last = steps[..end.unwrap_or(steps.len())]
++      .iter()
++      .rev()
++      .find_map(|step| {
++         match step.op {
++            Op::Call(target) => Some(target),
++            _ => None,
++         }
++      });
++   let Some(maker) = last.map(|entry| (0..JUMPS).fold(entry, |at, _| landed(ix, at))) else {
++      return false;
++   };
++   ix.func(maker).is_ok_and(|maker| {
++      let steps = seeded_steps(ix, maker.steps(), &[(ix.isa.sret(), 0)]);
++      steps.iter().zip(regs_of(ix, &steps)).any(|(step, regs)| {
++         matches!(step.op, Op::Store { value: Value::Reg(value), base, offset, size: 8 }
++            if matches!(regs[usize::from(value)], Val::Addr(_))
++               && arg_offset(regs[usize::from(base)]) == Some(VTABLE - offset))
++      })
++   })
++}
++
+ fn heading_color(ix: &Index<'_>, friends: usize, member: usize) -> Found<usize> {
+    let others = ix.func(member)?.calls();
+    let shared = ix
+diff --git a/plugins/edit-users/src/lib.rs b/plugins/edit-users/src/lib.rs
+index 2a9cee0274f387fc111d7006258638d3c5fbb69f..9f57458a80eda19acd6466a5de1c801f8868e33f 100644
+--- a/plugins/edit-users/src/lib.rs
++++ b/plugins/edit-users/src/lib.rs
+@@ -23,7 +23,9 @@ use sunbird::plugin::{
+       declare,
+    },
+    discord::{
++      Endpoint,
+       Interceptor,
++      Pattern,
+       Request,
+       Response,
+       Route,
+@@ -73,6 +75,7 @@ use sunbird::plugin::{
+       MenuAction,
+       MenuTarget,
+       add_menu_action,
++      toast,
+    },
+ };
+ use sunbird_sdk::{
+@@ -93,6 +96,8 @@ pub enum Hook {
+    Menu,
+    Dialog,
+    Name,
++   Picture,
++   NoPicture,
+    Save,
+    Reset,
+    Back,
+@@ -101,7 +106,7 @@ pub enum Hook {
+    Person(u32),
+ }
+ 
+-const HOOKS: [Hook; 15] = [
++const HOOKS: [Hook; 17] = [
+    Hook::Message,
+    Hook::Ready,
+    Hook::Account,
+@@ -112,6 +117,8 @@ const HOOKS: [Hook; 15] = [
+    Hook::Menu,
+    Hook::Dialog,
+    Hook::Name,
++   Hook::Picture,
++   Hook::NoPicture,
+    Hook::Save,
+    Hook::Reset,
+    Hook::Back,
+@@ -149,6 +156,10 @@ const LIST_KEY: &str = "names";
+ 
+ const STORE_KEY: &str = "edits";
+ const GIVEN_KEY: &str = "given";
++const PICTURES_KEY: &str = "pictures";
++const PICK: &str = "plumecord:person-picture/";
++const MARK: &str = "plume";
++const NO_AVATAR: &str = "0";
+ /// Discord's own limit on display names.
+ const NAME_MAX: usize = 32;
+ /// Deep enough for a member list update's `ops[].items[].member.user`.
+@@ -156,7 +167,7 @@ const DEPTH_MAX: u8 = 8;
+ 
+ /// Read on every object walked: its id, whether it is a user, and the keys
+ /// under which Discord nests people in the payloads hooked below.
+-const KEYS: [&str; 20] = [
++const KEYS: [&str; 23] = [
+    "id",
+    "username",
+    "author",
+@@ -177,6 +188,9 @@ const KEYS: [&str; 20] = [
+    "items",
+    "item",
+    "added_members",
++   "application",
++   "applications",
++   "bot",
+ ];
+ 
+ /// Where people's user objects reach the client, as no-profile-themes found.
+@@ -209,6 +223,8 @@ const RESPONSES: [Api; 6] = [
+    Api::Relationships,
+ ];
+ 
++const COMMANDS: &str = "/application-command-index";
++
+ #[derive(Clone, sunbird_sdk::FromJson, sunbird_sdk::ToJson)]
+ struct Edit {
+    name:     String,
+@@ -225,50 +241,106 @@ struct Named {
+ 
+ #[derive(Default)]
+ struct Edits {
+-   now:   BTreeMap<u64, Edit>,
+-   given: BTreeMap<u64, Named>,
++   now:      BTreeMap<u64, Edit>,
++   given:    BTreeMap<u64, Named>,
++   pictures: BTreeMap<u64, String>,
++   unread:   Vec<&'static str>,
++}
++
++pub fn own_avatar(avatar: Option<String>) -> Option<String> {
++   let marked = avatar.as_deref().and_then(|avatar| {
++      let rest = avatar.strip_prefix("a_").unwrap_or(avatar);
++      Some(rest.strip_prefix(MARK)?.split_once('x')?.1.to_owned())
++   });
++   match marked {
++      Some(own) => (own != NO_AVATAR).then_some(own),
++      None => avatar,
++   }
++}
++
++pub fn marked(mark: &str, own: Option<&str>) -> String {
++   format!("{mark}x{}", own.unwrap_or(NO_AVATAR))
+ }
+ 
+-fn read<T: FromJson>(key: &str) -> impl Iterator<Item = (u64, T)> {
++fn read<T: FromJson>(
++   key: &'static str,
++   unread: &mut Vec<&'static str>,
++) -> impl Iterator<Item = (u64, T)> {
+    storage::get(key)
+-      .and_then(|text| BTreeMap::<String, T>::parse(&text))
++      .and_then(|text| {
++         let list = BTreeMap::<String, T>::parse(&text);
++         if list.is_none() {
++            write(Level::Warn, &format!("the list {key} can't be read, it stays as it is"));
++            unread.push(key);
++         }
++         list
++      })
+       .unwrap_or_default()
+       .into_iter()
+       .filter_map(|(id, value)| Some((id.parse().ok()?, value)))
+ }
+ 
+-fn keep<T: ToJson>(key: &str, values: &BTreeMap<u64, T>) {
++fn keep<T: ToJson>(key: &str, values: &BTreeMap<u64, T>) -> bool {
+    let stored = values
+       .iter()
+       .map(|(id, value)| (id.to_string(), value))
+       .collect::<BTreeMap<_, _>>();
+-   if let Err(err) = storage::set(key, &stored.to_json()) {
+-      write(Level::Warn, &format!("saving names: {err:?}"));
++   storage::set(key, &stored.to_json())
++      .inspect_err(|err| write(Level::Warn, &format!("saving names: {err:?}")))
++      .is_ok()
++}
++
++fn told(saved: bool) {
++   if !saved {
++      toast("Couldn't save this, it's gone when Discord restarts");
+    }
+ }
+ 
+ impl Edits {
+    fn load() -> Self {
+-      let now = read::<Edit>(STORE_KEY)
++      let mut unread = Vec::new();
++      let now = read::<Edit>(STORE_KEY, &mut unread)
+          .filter_map(|(id, edit)| {
+             let name = clean(&edit.name)?;
+             Some((id, Edit { name, ..edit }))
+          })
+          .collect::<BTreeMap<_, _>>();
+       let mut edits = Self {
+-         now:   BTreeMap::new(),
+-         given: read(GIVEN_KEY).collect(),
++         now:      BTreeMap::new(),
++         given:    read(GIVEN_KEY, &mut unread).collect(),
++         pictures: read(PICTURES_KEY, &mut unread).collect(),
++         unread,
+       };
+       let known = edits.given.len();
+       for (id, edit) in now {
+          edits.give(id, edit);
+       }
+       if edits.given.len() != known {
+-         keep(GIVEN_KEY, &edits.given);
++         edits.keep(GIVEN_KEY, &edits.given);
+       }
+       edits
+    }
+ 
++   fn has(&self, user: u64) -> bool {
++      self.now.contains_key(&user) || self.pictures.contains_key(&user)
++   }
++
++   fn people(&self) -> BTreeSet<u64> {
++      self
++         .now
++         .keys()
++         .chain(self.pictures.keys())
++         .copied()
++         .collect()
++   }
++
++   fn draw(&self, user: u64, person: &Value) {
++      if let Some(mark) = self.pictures.get(&user) {
++         let own = own_avatar(person.get("avatar").and_then(|avatar| avatar.text()));
++         person.set("avatar", &marked(mark, own.as_deref()).to_json());
++      }
++   }
++
+    fn give(&mut self, user: u64, edit: Edit) {
+       let given = self.given.entry(user).or_default();
+       if !given.names.contains(&edit.name) {
+@@ -278,9 +350,17 @@ impl Edits {
+       self.now.insert(user, edit);
+    }
+ 
+-   fn save(&self) {
+-      keep(GIVEN_KEY, &self.given);
+-      keep(STORE_KEY, &self.now);
++   fn keep<T: ToJson>(&self, key: &str, values: &BTreeMap<u64, T>) -> bool {
++      !self.unread.contains(&key) && keep(key, values)
++   }
++
++   fn save(&self) -> bool {
++      let saved = [
++         self.keep(GIVEN_KEY, &self.given),
++         self.keep(STORE_KEY, &self.now),
++         self.keep(PICTURES_KEY, &self.pictures),
++      ];
++      !saved.contains(&false)
+    }
+ 
+    fn own(&self, user: u64, cached: Option<String>) -> Option<String> {
+@@ -343,10 +423,14 @@ fn walk(
+          if user
+             && let Some(id) = id.and_then(|id| id.unsigned())
+             && me != Some(id)
+-            && let Some(edit) = edits.now.get(&id)
+          {
+-            seen.push((id, value.get("global_name").and_then(|name| name.text())));
+-            value.set("global_name", &edit.name.to_json());
++            if let Some(edit) = edits.now.get(&id) {
++               if let Some(name) = value.get("global_name") {
++                  seen.push((id, name.text()));
++               }
++               value.set("global_name", &edit.name.to_json());
++            }
++            edits.draw(id, value);
+          }
+          for child in fields.flatten() {
+             walk(edits, &child, me, depth + 1, seen);
+@@ -359,10 +443,7 @@ fn walk(
+ /// Whether a message event names anyone edited as its author, in its mentions
+ /// or as the author it replies to, read before walking it.
+ fn involves(edits: &Edits, payload: &Payload) -> bool {
+-   if payload
+-      .author()
+-      .is_some_and(|id| edits.now.contains_key(&id))
+-   {
++   if payload.author().is_some_and(|id| edits.has(id)) {
+       return true;
+    }
+    let mut fields = payload
+@@ -382,7 +463,7 @@ fn involves(edits: &Edits, payload: &Payload) -> bool {
+       .iter()
+       .filter_map(|user| user.get("id")?.unsigned())
+       .chain(quoted)
+-      .any(|id| edits.now.contains_key(&id))
++      .any(|id| edits.has(id))
+ }
+ 
+ /// Trims `text` to a name Discord would take, None when nothing is left.
+@@ -401,7 +482,7 @@ fn clean(text: &str) -> Option<String> {
+ struct State {
+    edits:        Edits,
+    mine:         BTreeSet<u64>,
+-   handed_back:  Vec<(u64, Option<String>)>,
++   handed_back:  BTreeSet<u64>,
+    hooks:        Vec<Subscription>,
+    _accounts:    Option<Subscription>,
+    interceptors: Vec<Interceptor>,
+@@ -418,7 +499,7 @@ impl State {
+    /// Hooks payloads only while someone is edited, so the plugin costs nothing
+    /// otherwise.
+    fn arm(&mut self) {
+-      if self.edits.now.is_empty() {
++      if self.edits.people().is_empty() {
+          self.hooks.clear();
+          self.interceptors.clear();
+          return;
+@@ -444,21 +525,30 @@ impl State {
+       }
+       self.interceptors = RESPONSES
+          .into_iter()
+-         .map(|api| {
++         .map(Into::into)
++         .chain([Endpoint::Path(Pattern {
++            prefix: "/".to_owned(),
++            suffix: Some(COMMANDS.to_owned()),
++         })])
++         .map(|endpoint| {
+             intercept_responses(Hook::Response.into(), &Route {
+-               method:   None,
+-               endpoint: api.into(),
++               method: None,
++               endpoint,
+             })
+          })
+          .collect();
+    }
+ 
+    fn claim(&mut self, user: u64) {
+-      if self.mine.insert(user)
+-         && let Some(edit) = self.edits.now.remove(&user)
+-      {
+-         self.edits.save();
+-         self.handed_back.push((user, edit.original));
++      if self.mine.insert(user) && self.edits.has(user) {
++         self.edits.now.remove(&user);
++         let picture = self.edits.pictures.remove(&user);
++         if self.edits.save()
++            && let Some(mark) = picture
++         {
++            forget(user, &mark);
++         }
++         self.handed_back.insert(user);
+       }
+    }
+ 
+@@ -481,20 +571,34 @@ fn text(rows: &Rows, column: usize) -> Option<String> {
+    }
+ }
+ 
+-async fn known(user: u64) -> Option<(String, Option<String>)> {
++pub fn forget(user: u64, mark: &str) {
++   storage::delete(&format!("{PICK}{user}/{mark}"));
++}
++
++pub struct Known {
++   username: String,
++   name:     Option<String>,
++   avatar:   Option<String>,
++}
++
++async fn known(user: u64) -> Option<Known> {
+    let rows = sql(
+       "SELECT json_extract(CAST(v AS TEXT), '$.username'), json_extract(CAST(v AS TEXT), \
+-       '$.global_name') FROM users WHERE k = ? LIMIT 1"
++       '$.global_name'), json_extract(CAST(v AS TEXT), '$.avatar') FROM users WHERE k = ? LIMIT 1"
+          .to_owned(),
+       vec![format!("{user:020}")],
+    )
+    .await
+    .ok()?;
+    let name = STATE.with_borrow(|state| state.edits.own(user, text(&rows, 1)));
+-   Some((text(&rows, 0)?, name))
++   Some(Known {
++      username: text(&rows, 0)?,
++      name,
++      avatar: own_avatar(text(&rows, 2)),
++   })
+ }
+ 
+-async fn refresh(user: u64, name: Option<String>) {
++async fn refresh(user: u64) {
+    if current_user().is_none_or(|me| me == user) {
+       return;
+    }
+@@ -521,7 +625,17 @@ async fn refresh(user: u64, name: Option<String>) {
+       return;
+    }
+    person.set("id", &user.to_string().to_json());
+-   person.set("global_name", &name.to_json());
++   STATE.with_borrow(|state| {
++      let cached = person.get("global_name").and_then(|name| name.text());
++      let name = state.edits.now.get(&user).map_or_else(
++         || state.edits.own(user, cached),
++         |edit| Some(edit.name.clone()),
++      );
++      let own = own_avatar(person.get("avatar").and_then(|avatar| avatar.text()));
++      person.set("global_name", &name.to_json());
++      person.set("avatar", &own.to_json());
++      state.edits.draw(user, &person);
++   });
+    if let Err(err) = enqueue(REDRAW, &person.to_json()) {
+       write(Level::Warn, &format!("redrawing a name: {err:?}"));
+    }
+@@ -530,16 +644,15 @@ async fn refresh(user: u64, name: Option<String>) {
+ async fn refresh_all() {
+    let me = current_user();
+    let people = STATE.with_borrow_mut(|state| {
+-      let (kept, mut people): (Vec<_>, Vec<_>) = std::mem::take(&mut state.handed_back)
++      let (kept, mut people): (BTreeSet<_>, BTreeSet<_>) = std::mem::take(&mut state.handed_back)
+          .into_iter()
+-         .partition(|(id, _)| me.is_none_or(|me| me == *id));
++         .partition(|id| me.is_none_or(|me| me == *id));
+       state.handed_back = kept;
+-      let edited = state.edits.now.iter();
+-      people.extend(edited.map(|(id, edit)| (*id, Some(edit.name.clone()))));
++      people.extend(state.edits.people());
+       people
+    });
+-   for (user, name) in people {
+-      refresh(user, name).await;
++   for user in people {
++      refresh(user).await;
+    }
+ }
+ 
+@@ -550,8 +663,35 @@ fn is_mine(user: u64) -> bool {
+ /// Shows `user` as `name` from now on, or as themselves again when `name` is
+ /// blank.
+ async fn save(user: u64, name: &str) -> Option<String> {
++   let name = rename(user, name).await;
++   refresh(user).await;
++   name
++}
++
++async fn dress(user: u64, name: &str, picture: Option<String>) {
++   rename(user, name).await;
++   STATE.with_borrow_mut(|state| {
++      let pictures = &mut state.edits.pictures;
++      let before = match picture.clone() {
++         Some(mark) => pictures.insert(user, mark),
++         None => pictures.remove(&user),
++      };
++      if before == picture {
++         return;
++      }
++      let saved = state.edits.save();
++      state.arm();
++      told(saved);
++      if saved && let Some(before) = before {
++         forget(user, &before);
++      }
++   });
++   refresh(user).await;
++}
++
++async fn rename(user: u64, name: &str) -> Option<String> {
+    let Some(name) = clean(name) else {
+-      reset(user).await;
++      unname(user);
+       return None;
+    };
+    let kept =
+@@ -560,7 +700,7 @@ async fn save(user: u64, name: &str) -> Option<String> {
+       Some(original) => original,
+       None => {
+          match known(user).await {
+-            Some((_, global)) => global,
++            Some(known) => known.name,
+             None => {
+                STATE.with_borrow(|state| {
+                   state
+@@ -578,25 +718,29 @@ async fn save(user: u64, name: &str) -> Option<String> {
+          name: name.clone(),
+          original,
+       });
+-      state.edits.save();
++      told(state.edits.save());
+       state.arm();
+    });
+-   refresh(user, Some(name.clone())).await;
+    Some(name)
+ }
+ 
++fn unname(user: u64) -> bool {
++   STATE.with_borrow_mut(|state| {
++      let removed = state.edits.now.remove(&user).is_some();
++      if removed {
++         told(state.edits.save());
++         state.arm();
++      }
++      removed
++   })
++}
++
+ async fn reset(user: u64) -> bool {
+-   let removed = STATE.with_borrow_mut(|state| {
+-      let removed = state.edits.now.remove(&user)?;
+-      state.edits.save();
+-      state.arm();
+-      Some(removed)
+-   });
+-   let Some(removed) = removed else {
+-      return false;
+-   };
+-   refresh(user, removed.original).await;
+-   true
++   let removed = unname(user);
++   if removed {
++      refresh(user).await;
++   }
++   removed
+ }
+ 
+ fn user_of(arguments: &[Argument]) -> Option<u64> {
+@@ -621,7 +765,7 @@ struct EditUsers;
+ 
+ #[sunbird_sdk::plugin(
+    grants: [rewrite, discord_write],
+-   description: "Gives people a name only you see, from the menu on them or /editname",
++   description: "Gives people a name and a picture only you see, from the menu on them or /editname",
+    version: "0.1.0",
+    author: "Bilgi, based on Vencord's EditUsers by V",
+    tags: Hook,
+@@ -630,7 +774,7 @@ impl Plugin for EditUsers {
+    async fn init() -> Result<(), String> {
+       let row = MenuAction {
+          row:         Choice {
+-            label:  "Edit Name".to_owned(),
++            label:  "Edit Name and Picture".to_owned(),
+             icon:   Some(Icon::Mana("Pencil".to_owned())),
+             danger: false,
+          },
+@@ -691,7 +835,7 @@ impl Plugin for EditUsers {
+       settings::define(&[Spec {
+          key:         LIST_KEY.to_owned(),
+          title:       window::TITLE.to_owned(),
+-         description: Some("See, change and undo the names you gave".to_owned()),
++         description: Some("See, change and undo the names and pictures you gave".to_owned()),
+          kind:        SettingKind::Button(Some(Icon::Mana("Pencil".to_owned()))),
+       }]);
+       defer(Hook::Refresh.into(), 0);
+@@ -757,8 +901,8 @@ impl Plugin for EditUsers {
+       STATE.with_borrow_mut(|state| {
+          let named = state
+             .edits
+-            .now
+-            .keys()
++            .people()
++            .iter()
+             .any(|id| text.contains(&format!("\"{id}\"")));
+          if named && let Some(json) = body.json() {
+             state.rewrite(&json);
+@@ -773,24 +917,7 @@ impl Plugin for EditUsers {
+    }
+ 
+    async fn menu_action(_tag: Hook, _child: Option<u32>, _target: MenuTarget, id: u64) {
+-      let edit = STATE.with_borrow(|state| state.edits.now.get(&id).cloned());
+-      let (current, real) = match edit {
+-         Some(edit) => {
+-            let real = match edit.original {
+-               Some(real) => Some(real),
+-               None => known(id).await.map(|(username, _)| username),
+-            };
+-            (Some(edit.name), real)
+-         },
+-         None => {
+-            let real = known(id)
+-               .await
+-               .map(|(username, global)| global.unwrap_or(username));
+-            (None, real)
+-         },
+-      };
+-      let real = real.unwrap_or_else(|| "them".to_owned());
+-      window::edit(Editing::new(id, real, current));
++      window::edit(Editing::of(id).await);
+    }
+ 
+    async fn ui_event(tag: Hook, event: Event, _place: Place) {
+diff --git a/plugins/edit-users/src/window.rs b/plugins/edit-users/src/window.rs
+index 70c57154f001fdb9c04178728b46435464b6b6fe..e514ab7a672a461f8b051d6628f2754c55356a8c 100644
+--- a/plugins/edit-users/src/window.rs
++++ b/plugins/edit-users/src/window.rs
+@@ -1,16 +1,28 @@
+-use std::collections::BTreeMap;
++use std::collections::{
++   BTreeMap,
++   BTreeSet,
++};
+ 
+ use crate::{
++   FromJson,
+    Hook,
++   Known,
++   PICK,
+    STATE,
++   dress,
+    exports::sunbird::plugin::ui_handler::Event,
+-   reset,
+-   save,
++   forget,
++   known,
++   marked,
++   own_avatar,
+    sunbird::plugin::{
++      host::current_user,
+       log::{
+          Level,
+          write,
+       },
++      sounds::import_file,
++      storage,
+       stores::{
+          Cell,
+          sql,
+@@ -41,15 +53,17 @@ use crate::{
+    },
+ };
+ 
+-pub const TITLE: &str = "Your names";
+-const TOLD: &str = "Only you see these names, on this PC";
+-const EMPTY: &str = "No names yet. Right-click someone and pick Edit Name";
+-const ONLY_YOU: &str = "Nicknames in servers and friend nicknames still go first";
++pub const TITLE: &str = "Your names and pictures";
++const TOLD: &str = "Only you see them, on this PC";
++const EMPTY: &str = "Nobody yet. Right-click someone and pick Edit Name and Picture";
++const ONLY_YOU: &str = "Nicknames, and names and pictures in servers, still go first";
++const KINDS: &str = "PNG, JPEG, GIF or WebP";
++const PICTURE: u32 = 80;
+ const HEIGHT: u32 = 480;
+ const AVATAR: u32 = 32;
+ const PEOPLE: &str = "SELECT k, json_extract(CAST(v AS TEXT), '$.username'), json_extract(CAST(v \
+-                      AS TEXT), '$.avatar') FROM users WHERE k IN (SELECT printf('%020d', value) \
+-                      FROM json_each(?1))";
++                      AS TEXT), '$.global_name'), json_extract(CAST(v AS TEXT), '$.avatar') FROM \
++                      users WHERE k IN (SELECT printf('%020d', value) FROM json_each(?1))";
+ 
+ pub struct Window {
+    _page:   Mounted,
+@@ -61,31 +75,71 @@ pub struct Window {
+    editing: Option<Editing>,
+ }
+ 
++#[derive(Clone)]
+ pub struct Editing {
+    user:      u64,
+    real:      String,
++   avatar:    Option<String>,
+    draft:     String,
++   picture:   Option<String>,
++   kept:      Option<String>,
+    named:     bool,
+    from_list: bool,
+ }
+ 
+ impl Editing {
+-   pub fn new(user: u64, real: String, draft: Option<String>) -> Self {
++   pub async fn of(user: u64) -> Self {
++      let (edit, picture) = STATE.with_borrow(|state| {
++         let edits = &state.edits;
++         (
++            edits.now.get(&user).cloned(),
++            edits.pictures.get(&user).cloned(),
++         )
++      });
++      let known = known(user).await;
++      let (username, name, avatar) = known.map_or((None, None, None), |known| {
++         let Known {
++            username,
++            name,
++            avatar,
++         } = known;
++         (Some(username), name, avatar)
++      });
++      let named = edit.is_some();
++      let (draft, original) = edit.map_or((String::new(), name), |edit| (edit.name, edit.original));
+       Self {
+          user,
+-         real,
+-         named: draft.is_some(),
+-         draft: draft.unwrap_or_default(),
++         real: original.or(username).unwrap_or_else(|| "them".to_owned()),
++         avatar,
++         draft,
++         kept: picture.clone(),
++         picture,
++         named,
+          from_list: false,
+       }
+    }
++
++   fn picture(&self) -> String {
++      let hash = self.picture.as_ref().map_or_else(
++         || self.avatar.clone(),
++         |mark| Some(marked(mark, self.avatar.as_deref())),
++      );
++      avatar(self.user, hash.as_deref(), 160)
++   }
++
++   fn drop_draft(&self) {
++      if let Some(draft) = &self.picture
++         && self.kept.as_ref() != Some(draft)
++      {
++         forget(self.user, draft);
++      }
++   }
+ }
+ 
+ struct Person {
+    id:     u64,
+    name:   String,
+    under:  String,
+-   real:   String,
+    avatar: String,
+ }
+ 
+@@ -190,6 +244,44 @@ fn draw_one(editing: &Editing) -> Result<Drawing, UiError> {
+       &Component::Column(stack(Space::Sm, Align::Stretch)),
+       &[],
+    )?;
++   let line = node(
++      Hook::Dialog,
++      &Component::Row(stack(Space::Md, Align::Center)),
++      &[],
++   )?;
++   let picture = Image {
++      url:    editing.picture(),
++      width:  PICTURE,
++      height: PICTURE,
++   };
++   line.insert(
++      &node(Hook::Dialog, &Component::Image(picture), &["round"])?,
++      None,
++   );
++   let beside = node(
++      Hook::Dialog,
++      &Component::Column(stack(Space::Sm, Align::Start)),
++      &[],
++   )?;
++   let buttons = node(
++      Hook::Dialog,
++      &Component::Row(stack(Space::Sm, Align::Center)),
++      &[],
++   )?;
++   buttons.insert(
++      &button(Hook::Picture, "Choose Picture", ButtonStyle::Secondary, &[])?,
++      None,
++   );
++   if editing.picture.is_some() {
++      buttons.insert(
++         &button(Hook::NoPicture, "Remove", ButtonStyle::Ghost, &[])?,
++         None,
++      );
++   }
++   beside.insert(&buttons, None);
++   beside.insert(&text(KINDS, TextStyle::Muted, &["text-sm"])?, None);
++   line.insert(&beside, None);
++   drawn.push(line);
+    let field = Input {
+       initial:     editing.draft.clone(),
+       placeholder: editing.real.clone(),
+@@ -203,15 +295,15 @@ fn draw_one(editing: &Editing) -> Result<Drawing, UiError> {
+    area.insert(&text(ONLY_YOU, TextStyle::Muted, &["text-sm"])?, None);
+    drawn.push(area);
+    let mut ends = Vec::new();
+-   if editing.named {
+-      ends.push(button(Hook::Reset, "Reset Name", ButtonStyle::Danger, &[])?);
++   if editing.named || editing.kept.is_some() {
++      ends.push(button(Hook::Reset, "Reset", ButtonStyle::Danger, &[])?);
+    }
+    ends.push(button(Hook::Save, "Save", ButtonStyle::Primary, &[])?);
+    Ok(Drawing { drawn, ends })
+ }
+ 
+ fn titled(editing: &Editing) -> String {
+-   format!("Your name for {}", editing.real)
++   format!("How you see {}", editing.real)
+ }
+ 
+ fn open(title: &str, told: Option<&str>) -> Result<Window, UiError> {
+@@ -277,7 +369,15 @@ pub fn edit(editing: Editing) {
+       let drawing = draw_one(&editing)?;
+       let kept = STATE.with_borrow_mut(|state| state.window.take());
+       let mut window = match kept {
+-         Some(window) if editing.from_list => window,
++         Some(window)
++            if editing.from_list
++               || window
++                  .editing
++                  .as_ref()
++                  .is_some_and(|open| open.user == editing.user) =>
++         {
++            window
++         },
+          _ => open(&title, None)?,
+       };
+       window.show(&title, drawing);
+@@ -295,7 +395,7 @@ fn text_of(cell: Option<&Cell>) -> Option<String> {
+    }
+ }
+ 
+-fn avatar(user: u64, hash: Option<&str>) -> String {
++fn avatar(user: u64, hash: Option<&str>, size: u32) -> String {
+    hash.map_or_else(
+       || {
+          format!(
+@@ -303,13 +403,21 @@ fn avatar(user: u64, hash: Option<&str>) -> String {
+             (user >> 22) % 6
+          )
+       },
+-      |hash| format!("https://cdn.discordapp.com/avatars/{user}/{hash}.webp?size=64"),
++      |hash| format!("https://cdn.discordapp.com/avatars/{user}/{hash}.webp?size={size}"),
+    )
+ }
+ 
+ async fn people() -> Vec<Person> {
+-   let named = STATE.with_borrow(|state| state.edits.now.clone());
+-   let ids = named.keys().map(u64::to_string).collect::<Vec<_>>();
++   let (named, pictures) = STATE.with_borrow(|state| {
++      let edits = &state.edits;
++      (edits.now.clone(), edits.pictures.clone())
++   });
++   let everyone = named
++      .keys()
++      .chain(pictures.keys())
++      .copied()
++      .collect::<BTreeSet<_>>();
++   let ids = everyone.iter().map(u64::to_string).collect::<Vec<_>>();
+    let known = sql(PEOPLE.to_owned(), vec![format!("[{}]", ids.join(","))])
+       .await
+       .map(|found| found.rows)
+@@ -317,14 +425,17 @@ async fn people() -> Vec<Person> {
+       .into_iter()
+       .filter_map(|row| {
+          let id = text_of(row.first())?.parse::<u64>().ok()?;
+-         Some((id, (text_of(row.get(1)), text_of(row.get(2)))))
++         let own = own_avatar(text_of(row.get(3)));
++         Some((id, (text_of(row.get(1)), text_of(row.get(2)), own)))
+       })
+       .collect::<BTreeMap<_, _>>();
+-   let mut people = named
++   let mut people = everyone
+       .into_iter()
+-      .map(|(id, edit)| {
+-         let (username, hash) = known.get(&id).cloned().unwrap_or_default();
+-         let under = match (&edit.original, &username) {
++      .map(|id| {
++         let (username, global, own) = known.get(&id).cloned().unwrap_or_default();
++         let edit = named.get(&id);
++         let original = edit.map_or(global, |edit| edit.original.clone());
++         let under = match (&original, &username) {
+             (Some(real), Some(username)) if real != username => format!("{real} (@{username})"),
+             (Some(real), _) => real.clone(),
+             (None, Some(username)) => format!("@{username}"),
+@@ -332,10 +443,21 @@ async fn people() -> Vec<Person> {
+          };
+          Person {
+             id,
+-            name: edit.name,
++            name: edit
++               .map(|edit| edit.name.clone())
++               .or(original)
++               .or(username)
++               .unwrap_or_else(|| id.to_string()),
+             under,
+-            real: edit.original.or(username).unwrap_or_else(|| id.to_string()),
+-            avatar: avatar(id, hash.as_deref()),
++            avatar: avatar(
++               id,
++               pictures
++                  .get(&id)
++                  .map(|mark| marked(mark, own.as_deref()))
++                  .or(own)
++                  .as_deref(),
++               64,
++            ),
+          }
+       })
+       .collect::<Vec<_>>();
+@@ -363,7 +485,9 @@ fn draw(people: &[Person]) {
+          None => open(TITLE, Some(TOLD))?,
+       };
+       window.show(&format!("{TITLE}\n{TOLD}"), drawing);
+-      window.editing = None;
++      if let Some(left) = window.editing.take() {
++         left.drop_draft();
++      }
+       window.listed = people.iter().map(|person| person.id).collect();
+       STATE.with_borrow_mut(|state| state.window = Some(window));
+       Ok(())
+@@ -371,7 +495,10 @@ fn draw(people: &[Person]) {
+ }
+ 
+ pub fn close() {
+-   drop(STATE.with_borrow_mut(|state| state.window.take()));
++   let window = STATE.with_borrow_mut(|state| state.window.take());
++   if let Some(left) = window.as_ref().and_then(|window| window.editing.as_ref()) {
++      left.drop_draft();
++   }
+ }
+ 
+ async fn pick(index: u32) {
+@@ -379,18 +506,65 @@ async fn pick(index: u32) {
+       let listed = &state.window.as_ref()?.listed;
+       listed.get(usize::try_from(index).ok()?).copied()
+    });
+-   let person = people()
+-      .await
+-      .into_iter()
+-      .find(|person| Some(person.id) == user);
+-   if let Some(person) = person {
++   if let Some(user) = user {
+       edit(Editing {
+          from_list: true,
+-         ..Editing::new(person.id, person.real, Some(person.name))
++         ..Editing::of(user).await
+       });
+    }
+ }
+ 
++fn with_editing<R>(work: impl FnOnce(&mut Editing) -> R) -> Option<R> {
++   STATE.with_borrow_mut(|state| state.window.as_mut()?.editing.as_mut().map(work))
++}
++
++fn redraw() {
++   if let Some(editing) = with_editing(|editing| editing.clone()) {
++      edit(editing);
++   }
++}
++
++fn set_picture(user: u64, mark: Option<String>) -> bool {
++   with_editing(|editing| {
++      let open = editing.user == user;
++      if open && editing.picture != mark {
++         editing.drop_draft();
++         editing.picture = mark;
++      }
++      open
++   })
++   .unwrap_or(false)
++}
++
++async fn choose() {
++   let Some(user) = with_editing(|editing| editing.user) else {
++      return;
++   };
++   let key = format!("{PICK}{user}");
++   match import_file(key.clone()).await {
++      Ok(true) => {},
++      Ok(false) => return,
++      Err(UiError::NotFoundInThisBuild) => {
++         toast("Own pictures don't work in this Discord version yet");
++         return;
++      },
++      Err(_) => {
++         toast("Couldn't use that picture");
++         return;
++      },
++   }
++   let mark = storage::get(&key).and_then(|text| <String as FromJson>::parse(&text));
++   let Some(mark) = mark else {
++      return;
++   };
++   let kept = STATE.with_borrow(|state| state.edits.pictures.get(&user) == Some(&mark));
++   if set_picture(user, Some(mark.clone())) {
++      redraw();
++   } else if !kept {
++      forget(user, &mark);
++   }
++}
++
+ async fn finish(keep: bool) {
+    let done = STATE.with_borrow_mut(|state| state.window.as_mut()?.editing.take());
+    let Some(editing) = done else {
+@@ -399,10 +573,13 @@ async fn finish(keep: bool) {
+    if !editing.from_list {
+       close();
+    }
+-   if keep {
+-      save(editing.user, &editing.draft).await;
++   if current_user() == Some(editing.user) {
++      editing.drop_draft();
++   } else if keep {
++      dress(editing.user, &editing.draft, editing.picture).await;
+    } else {
+-      reset(editing.user).await;
++      editing.drop_draft();
++      dress(editing.user, "", None).await;
+    }
+    if editing.from_list {
+       back().await;
+@@ -428,6 +605,12 @@ pub async fn event(tag: Hook, event: Event) {
+          typed(text);
+          finish(true).await;
+       },
++      (Hook::Picture, Event::Press) => choose().await,
++      (Hook::NoPicture, Event::Press) => {
++         if with_editing(|editing| editing.user).is_some_and(|user| set_picture(user, None)) {
++            redraw();
++         }
++      },
+       (Hook::Save, Event::Press) => finish(true).await,
+       (Hook::Reset, Event::Press) => finish(false).await,
+       (Hook::Back, Event::Press) => back().await,
+diff --git a/plugins/view-raw/src/lib.rs b/plugins/view-raw/src/lib.rs
+index 45a293d70dade1dd39aa71a8abaaf031972ec9e2..52651e01e08590adb94d5624a7f986a2f9f8df19 100644
+--- a/plugins/view-raw/src/lib.rs
++++ b/plugins/view-raw/src/lib.rs
+@@ -95,6 +95,8 @@ const ICON: &str = "AngleBrackets";
+ const PRIVATE: [&str; 4] = ["email", "phone", "storeCountry", "personalConnectionId"];
+ const OWN: &str = "plumecord_clicked";
+ const GIVEN: &str = "plumecord:private-names";
++const MARK: &str = "plume";
++const NO_AVATAR: &str = "0";
+ const USER: &str = "SELECT CAST(v AS TEXT) FROM users WHERE k = printf('%020d', ?)";
+ const CHANNEL: &str = "SELECT CAST(v AS TEXT) FROM channels WHERE substr(k, 22) = printf('%020d', ?)";
+ const GUILD: &str = "SELECT CAST(v AS TEXT) FROM guilds WHERE k = printf('%020d', ?)";
+@@ -214,6 +216,12 @@ fn written(value: &Json, depth: usize, out: &mut String) {
+    }
+ }
+ 
++fn own_avatar(avatar: &str) -> Option<Option<String>> {
++   let rest = avatar.strip_prefix("a_").unwrap_or(avatar);
++   let (_, own) = rest.strip_prefix(MARK)?.split_once('x')?;
++   Some((own != NO_AVATAR).then(|| own.to_owned()))
++}
++
+ fn unname(value: &Json, given: &BTreeMap<String, Given>) {
+    match value.kind() {
+       Kind::Array => {
+@@ -229,6 +237,10 @@ fn unname(value: &Json, given: &BTreeMap<String, Given>) {
+          {
+             value.set("global_name", &given.real.to_json());
+          }
++         let avatar = value.get("avatar").and_then(|avatar| avatar.text());
++         if let Some(own) = avatar.and_then(|avatar| own_avatar(&avatar)) {
++            value.set("avatar", &own.to_json());
++         }
+          for (_, item) in value.entries() {
+             unname(&item, given);
+          }
+@@ -251,9 +263,10 @@ fn show(kind: &'static str, json: &str, content: String) -> Result<(), &'static
+       return Err("the data does not parse");
+    };
+    value.remove(OWN);
+-   if let Some(given) = storage::get(GIVEN).and_then(|text| BTreeMap::parse(&text)) {
+-      unname(&value, &given);
+-   }
++   let given = storage::get(GIVEN)
++      .and_then(|text| BTreeMap::parse(&text))
++      .unwrap_or_default();
++   unname(&value, &given);
+    if options.strip_sensitive_data {
+       value.remove_deep(&PRIVATE.map(str::to_owned), None);
+    }

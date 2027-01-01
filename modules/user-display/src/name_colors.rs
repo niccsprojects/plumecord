@@ -81,7 +81,7 @@ pub fn settings() -> Vec<Spec> {
         fields::switch(
             STEADY,
             "A color for everyone",
-            "People without a role color get one that stays the same. Off, only the ones you pick",
+            "People without a role color get one that never changes. When off, only those you pick",
             true,
         ),
         fields::button(LIST, TITLE, "The people you picked a color for"),
@@ -403,7 +403,7 @@ fn draw_one(person: &Person, from_list: bool) -> Result<(), UiError> {
     drawn.push(
         Node::create_color_picker(Hook::NamePicker.into(), color).or_else(|_| {
             let field = parts::field(&format!("#{}", hex(color)), "#rrggbb");
-            Node::create(Hook::NamePicker.into(), &field)
+            Node::create(Hook::NamePicker.into(), &field).map(|field| hint(field, &["focus"]))
         })?,
     );
     drawn.push(text(ONLY_YOU, TextStyle::Muted, &["text-sm"])?);

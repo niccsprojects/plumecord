@@ -302,7 +302,7 @@ fn window(device: u64, name: String, default: &str) -> Result<Open, UiError> {
     let heading = parts::text("New device name", TextStyle::Label, None);
     root.insert(&make(Hook::DeviceDialog, heading)?, None);
     let input = make(Hook::DeviceName, parts::field(&name, default))?;
-    parts::mark(&input, "submit");
+    let input = parts::hint(input, &["focus", "submit"]);
     root.insert(&input, None);
     let line = make(
         Hook::DeviceDialog,

@@ -32,7 +32,11 @@ mod server_tools;
 mod sidebar;
 #[path = "../../../modules/sound-studio/tests/harness.rs"]
 mod sound_studio;
+#[path = "../../../modules/status-presence/tests/harness.rs"]
+mod status_presence;
 #[path = "../../../modules/uploads/tests/harness.rs"]
 mod uploads;
 #[path = "../../../modules/user-display/tests/harness.rs"]
 mod user_display;
+#[path = "../../../modules/voice-essentials/tests/harness.rs"]
+mod voice_essentials;

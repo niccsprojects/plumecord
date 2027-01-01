@@ -1,0 +1,3424 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 00:00:00 +0100
+Subject: [PATCH 204/210] Show more in the channel list and the DM list
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/channels.rs        |  85 +++-
+ crates/runtime-desktop/src/dm_rows.rs         | 263 ++++++++++
+ crates/runtime-desktop/src/forum_defaults.rs  | 119 +++++
+ crates/runtime-desktop/src/hidden_channels.rs |  85 +++-
+ crates/runtime-desktop/src/list_rows.rs       | 283 +++++++++++
+ crates/runtime-desktop/src/plain_models.rs    | 108 ++++
+ crates/runtime-desktop/src/plain_names.rs     | 459 +++++++++++++++++
+ crates/runtime-desktop/src/unread_counts.rs   |  95 ++++
+ crates/sigs/src/locate/channel_model.rs       | 195 +++++++
+ crates/sigs/src/locate/channel_names.rs       | 282 ++++++++++
+ crates/sigs/src/locate/dm_line.rs             | 480 ++++++++++++++++++
+ crates/sigs/src/locate/forum_defaults.rs      |  99 ++++
+ crates/sigs/src/locate/list_row.rs            | 306 +++++++++++
+ crates/sigs/src/locate/rows.rs                | 204 +++++++-
+ 14 files changed, 3017 insertions(+), 46 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/dm_rows.rs
+ create mode 100644 crates/runtime-desktop/src/forum_defaults.rs
+ create mode 100644 crates/runtime-desktop/src/list_rows.rs
+ create mode 100644 crates/runtime-desktop/src/plain_models.rs
+ create mode 100644 crates/runtime-desktop/src/plain_names.rs
+ create mode 100644 crates/runtime-desktop/src/unread_counts.rs
+ create mode 100644 crates/sigs/src/locate/channel_model.rs
+ create mode 100644 crates/sigs/src/locate/channel_names.rs
+ create mode 100644 crates/sigs/src/locate/dm_line.rs
+ create mode 100644 crates/sigs/src/locate/forum_defaults.rs
+ create mode 100644 crates/sigs/src/locate/list_row.rs
+
+diff --git a/crates/runtime-desktop/src/channels.rs b/crates/runtime-desktop/src/channels.rs
+index 64a442b466578b28dcd04e04f99823af7f3567d9..54e833363acb6872e94a4501d9a931406193c081 100644
+--- a/crates/runtime-desktop/src/channels.rs
++++ b/crates/runtime-desktop/src/channels.rs
+@@ -211,6 +211,26 @@ unsafe extern "C" fn label_detour(
+    )
+ }
+ 
++pub fn rendered() {
++   RENDERS.fetch_add(1, Ordering::Relaxed);
++}
++
++/// # Safety
++///
++/// `window` and `app` belong to the current UI-thread render, or are null.
++#[cfg_attr(
++   not(any(x86_desktop, target_os = "macos")),
++   expect(unused_variables, reason = "nothing is redrawn on its own there")
++)]
++pub unsafe fn seen(window: *mut c_void, app: *mut c_void) {
++   #[cfg(any(x86_desktop, target_os = "macos"))]
++   // SAFETY: forwarded from the caller.
++   unsafe {
++      redraw::observe_app(app);
++      redraw::capture(Target::Channels, window);
++   }
++}
++
+ /// Wraps the label of the `item` the setter returned with the decorations of
+ /// the channel whose row renders from `frame`.
+ ///
+@@ -219,15 +239,11 @@ unsafe extern "C" fn label_detour(
+ /// `frame` is null or what the row's decoded slots are addressed from, during
+ /// the row's label call.
+ unsafe fn decorate(item: *mut c_void, frame: *const u8) {
+-   RENDERS.fetch_add(1, Ordering::Relaxed);
++   rendered();
+    // SAFETY: the locator verifies the frame slots at the label call.
+    let (window, app) = unsafe { render_args(frame) };
+-   #[cfg(any(x86_desktop, target_os = "macos"))]
+    // SAFETY: the arguments belong to the current UI-thread render.
+-   unsafe {
+-      redraw::observe_app(app);
+-      redraw::capture(Target::Channels, window);
+-   }
++   unsafe { seen(window, app) };
+    // A row whose start slot call didn't run leaves nothing for the next.
+    LEADING.set(None);
+    if item.is_null() || frame.is_null() {
+@@ -266,7 +282,7 @@ unsafe fn decorate(item: *mut c_void, frame: *const u8) {
+          }));
+       } else {
+          // SAFETY: as below, for the same label.
+-         unsafe { wrap(item, &LABEL_SLOT, &[], &[crate::hidden_channels::eye()], window, app) };
++         unsafe { wrap(item, &LABEL_SLOT, [&[], &[crate::hidden_channels::eye()]], None, window, app) };
+       }
+       return;
+    }
+@@ -289,14 +305,22 @@ unsafe fn decorate(item: *mut c_void, frame: *const u8) {
+    } else {
+       pieces.start.splice(0..0, pieces.leading.drain(..));
+    }
+-   if !pieces.start.is_empty() || !pieces.end.is_empty() {
++   if !pieces.start.is_empty() || !pieces.end.is_empty() || pieces.unread.is_some() {
+       drew!("beside a channel");
+       // SAFETY: the setter just stored the label's `AnyElement` at the
+       // decoded slot of the item it returned; window and app belong to this
+       // render.
+       unsafe {
+          gpui::with_tips(channel_id, || {
+-            wrap(item, &LABEL_SLOT, &pieces.start, &pieces.end, window, app);
++            let count = pieces.unread.as_ref().map(|unread| unread.count.as_str());
++            wrap(
++               item,
++               &LABEL_SLOT,
++               [&pieces.start, &pieces.end],
++               count,
++               window,
++               app,
++            );
+          });
+       }
+    }
+@@ -312,8 +336,8 @@ unsafe fn decorate(item: *mut c_void, frame: *const u8) {
+ unsafe fn wrap(
+    item: *mut c_void,
+    slot: &AtomicUsize,
+-   start: &[gpui::Piece],
+-   end: &[gpui::Piece],
++   [start, end]: [&[gpui::Piece]; 2],
++   count: Option<&str>,
+    window: *mut c_void,
+    app: *mut c_void,
+ ) {
+@@ -327,7 +351,13 @@ unsafe fn wrap(
+    };
+    // The row's `App` lets builds whose `img` takes one draw icon images.
+    let _ = std::panic::catch_unwind(|| {
+-      gpui::with_app(app, || gpui::decorate_label(slot, start, end, GAP))
++      gpui::with_app(app, || {
++         #[cfg(windows)]
++         let count = count.and_then(crate::unread_counts::pill);
++         #[cfg(not(windows))]
++         let count = count.and(None);
++         gpui::decorate_label(slot, start, end, count, GAP)
++      })
+    });
+    if gpui::take_animation_drawn() {
+       // SAFETY: window and app belong to this render, or are null.
+@@ -374,8 +404,8 @@ unsafe extern "C" fn start_detour(
+             wrap(
+                item,
+                &START_SLOT,
+-               &leading.pieces,
+-               &[],
++               [&leading.pieces, &[]],
++               None,
+                leading.window,
+                leading.app,
+             );
+@@ -403,17 +433,21 @@ unsafe fn render_args(frame: *const u8) -> (*mut c_void, *mut c_void) {
+ 
+ /// What the channel decorations drew for a channel, by where in its row.
+ #[derive(Default)]
+-struct Pieces {
+-   leading: Vec<gpui::Piece>,
+-   start:   Vec<gpui::Piece>,
+-   end:     Vec<gpui::Piece>,
++pub struct Pieces {
++   pub leading: Vec<gpui::Piece>,
++   pub start:   Vec<gpui::Piece>,
++   pub end:     Vec<gpui::Piece>,
++   pub unread:  Option<crate::accessories::Unread>,
+ }
+ 
+ /// What the channel decorations drew for `channel_id`, queueing them when
+ /// unknown.
+-fn pieces_for(channel_id: u64) -> Option<Pieces> {
++pub fn pieces_for(channel_id: u64) -> Option<Pieces> {
+    let items = CHANNELS.lookup(channel_id)?;
+-   let mut pieces = Pieces::default();
++   let mut pieces = Pieces {
++      unread: items.iter().find_map(|item| item.unread.clone()),
++      ..Pieces::default()
++   };
+    for item in items
+       .iter()
+       .filter(|item| !item.text.is_empty() || !item.icons.is_empty())
+@@ -425,7 +459,16 @@ fn pieces_for(channel_id: u64) -> Option<Pieces> {
+       }
+       .push(item.piece());
+    }
+-   let drawn = !pieces.leading.is_empty() || !pieces.start.is_empty() || !pieces.end.is_empty();
++   #[cfg(windows)]
++   if let Some(unread) = &pieces.unread
++      && !crate::unread_counts::shows(channel_id, unread.muted_too)
++   {
++      pieces.unread = None;
++   }
++   let drawn = !pieces.leading.is_empty()
++      || !pieces.start.is_empty()
++      || !pieces.end.is_empty()
++      || pieces.unread.is_some();
+    drawn.then_some(pieces)
+ }
+ 
+diff --git a/crates/runtime-desktop/src/dm_rows.rs b/crates/runtime-desktop/src/dm_rows.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..fcfd9e5be7a5a2645f4b24392bc4415348a14c83
+--- /dev/null
++++ b/crates/runtime-desktop/src/dm_rows.rs
+@@ -0,0 +1,263 @@
++use std::{
++   cell::RefCell,
++   ffi::c_void,
++   panic::catch_unwind,
++   sync::{
++      OnceLock,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++   },
++};
++
++use phoenix_hook::image::Image;
++use phoenix_sigs::locate::dm_line::{
++   DmLine,
++   Status,
++};
++
++use crate::{
++   accessories::{
++      Line,
++      RenderedAccessory,
++   },
++   gpui::{
++      self,
++      SharedString,
++   },
++   members::{
++      DMS,
++      MIN_SNOWFLAKE,
++      dm_name_hooked,
++   },
++   told::Told,
++};
++
++type RowFn = unsafe extern "C" fn(usize, usize, usize, usize, usize) -> usize;
++type LineFn = unsafe extern "C" fn(*mut SharedString, u8, u32, u8) -> *mut SharedString;
++type StatusFn = unsafe extern "C" fn(usize, usize) -> *const u8;
++
++#[derive(Default)]
++struct Row {
++   line: Option<String>,
++   end:  Vec<RenderedAccessory>,
++   id:   u64,
++}
++
++const NO_CHANNEL: u64 = 0;
++const SHOWN: u64 = 1;
++const LONGEST: usize = 200;
++const PERSON: u8 = 2;
++
++static FOUND: OnceLock<DmLine> = OnceLock::new();
++static DRAW: OnceLock<RowFn> = OnceLock::new();
++static LINE: OnceLock<LineFn> = OnceLock::new();
++static TOLD: Told = Told::new();
++static LINES: AtomicBool = AtomicBool::new(false);
++
++pub const SUBTITLE: &[u8] = b"dm-subtitle";
++
++thread_local! {
++   static ROW: RefCell<Option<Row>> = const { RefCell::new(None) };
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = match crate::located::DM_LINE.get(ix) {
++      Ok(found) => *FOUND.get_or_init(|| found),
++      Err(err) => {
++         log::warn!("dm rows: {err}, they stay as they are");
++         return;
++      },
++   };
++   if !gpui::supports_accessories() {
++      log::warn!("dm rows: nothing to draw in them with, they stay as they are");
++      return;
++   }
++   // SAFETY: the locator read both functions with these arguments off the row,
++   // and each detour waits for the function it stands in for.
++   unsafe {
++      let site = line_detour as *const () as usize;
++      let Some(line) = crate::hook::<LineFn>(image, found.line, site, "dm rows: line hook failed")
++      else {
++         return;
++      };
++      let _ = LINE.set(line);
++      let site = row_detour as *const () as usize;
++      let Some(row) = crate::hook::<RowFn>(image, found.row, site, "dm rows: hook failed") else {
++         return;
++      };
++      let _ = DRAW.set(row);
++   }
++   log::info!(
++      "dm rows: hooked @ {:#x}, their line @ {:#x}",
++      found.row,
++      found.line
++   );
++}
++
++pub fn cuts() -> bool {
++   LINES.load(Ordering::Acquire) && DMS.active()
++}
++
++fn cut(lines: bool) {
++   if LINES.load(Ordering::Acquire) != lines {
++      LINES.store(lines, Ordering::Release);
++      crate::mana_theme::request_apply();
++   }
++}
++
++pub fn ready() -> bool {
++   DRAW.get().is_some() && dm_name_hooked()
++}
++
++unsafe extern "C" fn row_detour(
++   out: usize,
++   first: usize,
++   props: usize,
++   window: usize,
++   cx: usize,
++) -> usize {
++   struct Outer(Option<Row>);
++   impl Drop for Outer {
++      fn drop(&mut self) {
++         ROW.set(self.0.take());
++      }
++   }
++   let orig = *DRAW.wait();
++   let given = FOUND
++      .get()
++      .is_some_and(|found| matches!(found.status, Status::Given));
++   let (view, shown) = if given { (0, first) } else { (first, props) };
++   // SAFETY: what Discord lends to this call.
++   let row = catch_unwind(|| unsafe { drawn(view, shown, cx) })
++      .ok()
++      .flatten();
++   let _outer = Outer(ROW.replace(row));
++   // SAFETY: forwards the row's own arguments. A row with four of them reads no
++   // fifth, which then is a word of its caller's frame.
++   unsafe { orig(out, first, props, window, cx) }
++}
++
++unsafe extern "C" fn line_detour(
++   out: *mut SharedString,
++   group: u8,
++   members: u32,
++   kind: u8,
++) -> *mut SharedString {
++   let ours = ROW.with_borrow_mut(|row| {
++      row.as_mut()
++         .filter(|_| group != 0 || kind == PERSON)?
++         .line
++         .take()
++   });
++   let ours = ours.and_then(|text| catch_unwind(|| SharedString::from_str(&text)).ok());
++   if let Some(line) = ours {
++      // SAFETY: `out` is the room for the row's `Option<SharedString>`, whose
++      // `Some` is the string itself. The row owns it from here on.
++      unsafe { out.write(line) };
++      return out;
++   }
++   // SAFETY: forwards the function's own arguments.
++   unsafe { LINE.wait()(out, group, members, kind) }
++}
++
++/// # Safety
++///
++/// The arguments of a DM row that is about to be drawn.
++unsafe fn drawn(view: usize, props: usize, cx: usize) -> Option<Row> {
++   if !DMS.active() {
++      cut(false);
++      return None;
++   }
++   if props == 0 {
++      return None;
++   }
++   let found = FOUND.get()?;
++   // SAFETY: the row reads its channel from there before anything else.
++   let id =
++      unsafe { std::ptr::with_exposed_provenance::<u64>(props + found.channel).read_unaligned() };
++   if !(MIN_SNOWFLAKE..1 << 63).contains(&id) {
++      if TOLD.first(NO_CHANNEL) {
++         log::warn!("dm rows: one shows no channel, it stays as it is");
++      }
++      return None;
++   }
++   let items = DMS.lookup(id)?;
++   let line = items.iter().find_map(|item| item.line.as_ref());
++   // SAFETY: the caller's.
++   let line = line.filter(|line| !line.spare || !unsafe { has_status(found, view, props, cx) });
++   if line.is_some() {
++      cut(true);
++      if TOLD.first(SHOWN) {
++         log::info!("dm rows: the first one shows a line of ours");
++      }
++   }
++   Some(Row {
++      line: line.map(one_line),
++      end: items
++         .into_iter()
++         .filter(|item| !item.draws_nothing())
++         .collect(),
++      id,
++   })
++}
++
++/// # Safety
++///
++/// The arguments of a DM row that is about to be drawn.
++unsafe fn has_status(found: &DmLine, view: usize, props: usize, cx: usize) -> bool {
++   let (read, owner) = match found.status {
++      Status::Read { .. } if view == 0 || cx == 0 => return true,
++      Status::Read { read, owner } => (read, owner),
++      Status::Given => {
++         // SAFETY: the row takes the activity from there, a pointer or null.
++         return unsafe {
++            std::ptr::with_exposed_provenance::<usize>(props + found.activity).read_unaligned()
++         } != 0;
++      },
++   };
++   // SAFETY: the list reads the same status with the same arguments right
++   // before it draws the row, and the row does once more. It answers with the
++   // status it lends or null, and the activity in it is a pointer or null.
++   unsafe {
++      let read = std::mem::transmute::<usize, StatusFn>(read);
++      let app = std::ptr::with_exposed_provenance::<usize>(cx).read();
++      let status = read(view + owner, app);
++      !status.is_null() && status.add(found.activity).cast::<usize>().read_unaligned() != 0
++   }
++}
++
++fn one_line(line: &Line) -> String {
++   line
++      .text
++      .chars()
++      .take(LONGEST)
++      .map(|char| if char.is_control() { ' ' } else { char })
++      .collect()
++}
++
++fn taken() -> Option<(u64, Vec<RenderedAccessory>)> {
++   ROW.with_borrow_mut(|row| {
++      let row = row.as_mut()?;
++      Some((row.id, std::mem::take(&mut row.end))).filter(|(_, end)| !end.is_empty())
++   })
++}
++
++pub fn end_node(row: *mut c_void) -> *mut c_void {
++   match taken() {
++      Some((_, items)) => crate::headers::append_at_end(row, items),
++      None => row,
++   }
++}
++
++pub fn end(row: *mut c_void) {
++   let Some((id, items)) = taken() else {
++      return;
++   };
++   let pieces = items
++      .iter()
++      .map(RenderedAccessory::piece)
++      .collect::<Vec<_>>();
++   let _ = catch_unwind(|| gpui::with_tips(id, || gpui::append_end(row, &pieces)));
++}
+diff --git a/crates/runtime-desktop/src/forum_defaults.rs b/crates/runtime-desktop/src/forum_defaults.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2423176af8249cf3c57fb60ed74f7a8997afe324
+--- /dev/null
++++ b/crates/runtime-desktop/src/forum_defaults.rs
+@@ -0,0 +1,119 @@
++use std::sync::{
++   LazyLock,
++   Mutex,
++   OnceLock,
++   PoisonError,
++   atomic::{
++      AtomicU8,
++      Ordering,
++   },
++};
++
++use phoenix_hook::image::Image;
++use phoenix_runtime::{
++   ForumDefault,
++   store,
++};
++
++use crate::cache::BoundedCache;
++
++type ViewFn = unsafe extern "C" fn(*mut u8, *const u8, u64, usize) -> *mut u8;
++
++const SORT: usize = 0x18;
++const LAYOUT: usize = 0x1A;
++const AS_IT_IS: u8 = u8::MAX;
++const ACTIVE: u8 = 0;
++const POSTED: u8 = 1;
++const LIST: u8 = 1;
++const GALLERY: u8 = 2;
++
++const MEDIA: u16 = 16;
++const GAME_INVITES: u64 = 1 << 22;
++const MOST: usize = 512;
++
++static VIEW: OnceLock<ViewFn> = OnceLock::new();
++static SORTED: AtomicU8 = AtomicU8::new(AS_IT_IS);
++static LAID_OUT: AtomicU8 = AtomicU8::new(AS_IT_IS);
++static FIXED: LazyLock<Mutex<BoundedCache<bool>>> =
++   LazyLock::new(|| Mutex::new(BoundedCache::new(MOST)));
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let func = match crate::located::FORUM_DEFAULTS.get(ix) {
++      Ok(func) => func,
++      Err(err) => {
++         log::warn!("forum defaults: {err}, forums open as they want");
++         return;
++      },
++   };
++   // SAFETY: runs before Discord's threads. The locator checked that the
++   // function takes the place of a view, the channels and one id, and the
++   // detour passes on all four registers.
++   if let Some(original) =
++      unsafe { crate::hook::<ViewFn>(image, func, view as *const () as usize, "forum defaults") }
++   {
++      let _ = VIEW.set(original);
++      log::info!("forum defaults: hooked @ {func:#x}");
++   }
++}
++
++pub fn ready() -> bool {
++   VIEW.get().is_some()
++}
++
++pub fn hold(held: impl Iterator<Item = ForumDefault>) {
++   let (mut sort, mut layout) = (AS_IT_IS, AS_IT_IS);
++   for wanted in held {
++      match wanted {
++         ForumDefault::Active => sort = ACTIVE,
++         ForumDefault::Posted => sort = POSTED,
++         ForumDefault::List => layout = LIST,
++         ForumDefault::Gallery => layout = GALLERY,
++      }
++   }
++   SORTED.store(sort, Ordering::Release);
++   LAID_OUT.store(layout, Ordering::Release);
++}
++
++fn has_own_view(channel: u64) -> bool {
++   let known = || FIXED.lock().unwrap_or_else(PoisonError::into_inner);
++   if let Some(&fixed) = known().get(channel) {
++      return fixed;
++   }
++   let Some((kind, flags)) = phoenix_runtime::state()
++      .and_then(|state| store::channel_kind_and_flags(&state.files_dir(), channel))
++   else {
++      return true;
++   };
++   let fixed = kind == MEDIA || flags & GAME_INVITES != 0;
++   known().insert(channel, fixed);
++   fixed
++}
++
++unsafe extern "C" fn view(out: *mut u8, channels: *const u8, channel: u64, last: usize) -> *mut u8 {
++   // SAFETY: Discord's own arguments.
++   let made = unsafe { VIEW.wait()(out, channels, channel, last) };
++   let (sort, layout) = (
++      SORTED.load(Ordering::Acquire),
++      LAID_OUT.load(Ordering::Acquire),
++   );
++   if (sort, layout) == (AS_IT_IS, AS_IT_IS) || out.is_null() {
++      return made;
++   }
++   let _ = std::panic::catch_unwind(|| {
++      if has_own_view(channel) {
++         return;
++      }
++      // SAFETY: the original just filled the view at `out`, and the locator
++      // checked that it writes these two bytes. Both hold one of two answers,
++      // and so does what goes in their place.
++      unsafe {
++         if sort != AS_IT_IS && *out.add(SORT) <= POSTED {
++            out.add(SORT).write(sort);
++         }
++         if layout != AS_IT_IS && (LIST..=GALLERY).contains(&*out.add(LAYOUT)) {
++            out.add(LAYOUT).write(layout);
++         }
++      }
++   });
++   made
++}
+diff --git a/crates/runtime-desktop/src/hidden_channels.rs b/crates/runtime-desktop/src/hidden_channels.rs
+index b5d78de9e62afbeeb1f7405240a2f902d0549e1b..fdd35e676897fdaecc2b38d2fdd5c0cc3dc25a99 100644
+--- a/crates/runtime-desktop/src/hidden_channels.rs
++++ b/crates/runtime-desktop/src/hidden_channels.rs
+@@ -124,6 +124,7 @@ const ROW_ICON_PX: f32 = 20.0;
+ const ROW_RADIUS_PX: f32 = 8.0;
+ const ROW_EDGE_PX: f32 = 1.0;
+ const ROW_LEFT_PX: f32 = 8.0;
++const LIST_ROW_RIGHT_PX: f32 = 8.0;
+ const HEADER_PX: f32 = 49.0;
+ const HEADER_ICON_PX: f32 = 24.0;
+ const TEXT_PX: f32 = 16.0;
+@@ -419,6 +420,10 @@ pub fn ready() -> bool {
+       && ctrl_enter::sees_message_boxes()
+ }
+ 
++pub fn sees_rows() -> bool {
++   READY.load(Ordering::Acquire)
++}
++
+ pub fn wanted() -> bool {
+    WANTED.load(Ordering::Acquire) != OFF
+ }
+@@ -809,6 +814,17 @@ unsafe extern "C" fn record_detour(
+    const UNREAD: usize = 0xF;
+    // SAFETY: Discord's own arguments.
+    let made = unsafe { (CALLS.record.wait())(out, state, channel, kind, now) };
++   if !out.is_null() {
++      // SAFETY: the original filled the record at `out`, whose fields the
++      // locator checked.
++      let (mentions, [unread, _, _, muted]) = unsafe {
++         (
++            out.add(MENTIONS).cast::<u32>().read_unaligned(),
++            out.add(UNREAD).cast::<[u8; 4]>().read_unaligned(),
++         )
++      };
++      crate::unread_counts::saw(channel, mentions, unread != 0, muted != 0);
++   }
+    if wanted() && revealed(channel) {
+       // SAFETY: the original filled the record at `out`, whose fields the
+       // locator checked.
+@@ -824,6 +840,17 @@ unsafe extern "C" fn state_detour(out: *mut u8, state: usize, channel: u64, now:
+    const MUTED: [u8; 10] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 0];
+    // SAFETY: Discord's own arguments.
+    let made = unsafe { (CALLS.state.wait())(out, state, channel, now) };
++   if !out.is_null() {
++      // SAFETY: the original filled these ten bytes at `out`, which the
++      // locator checked.
++      let [a, b, c, d, unread, .., muted, _] = unsafe { out.cast::<[u8; 10]>().read() };
++      crate::unread_counts::saw(
++         channel,
++         u32::from_ne_bytes([a, b, c, d]),
++         unread != 0,
++         muted != 0,
++      );
++   }
+    if wanted() && revealed(channel) {
+       // SAFETY: the original filled these ten bytes at `out`, which the
+       // locator checked.
+@@ -839,7 +866,7 @@ fn by_key(workspace: usize, channel: u64) {
+    pressed(channel, window);
+ }
+ 
+-fn shows(channel: u64) -> bool {
++pub fn shows(channel: u64) -> bool {
+    if !wanted() || BROKEN.load(Ordering::Acquire) {
+       return false;
+    }
+@@ -987,6 +1014,10 @@ pub fn eye() -> Piece {
+ /// # Safety
+ ///
+ /// `slot` holds the row's name, an initialized `AnyElement`.
++pub fn dimmed(style: &gpui::Style) {
++   style.float(style.at.opacity, MUTED_NAME);
++}
++
+ pub unsafe fn dim_voice(slot: *mut RawAnyElement) {
+    if !VOICE_ROW.get() {
+       return;
+@@ -995,7 +1026,7 @@ pub unsafe fn dim_voice(slot: *mut RawAnyElement) {
+       return;
+    };
+    gpui::style_div(&mut into, |s| {
+-      s.float(s.at.opacity, MUTED_NAME);
++      dimmed(s);
+       s.length(s.at.min_size[0], gpui_px(0.0));
+    });
+    // SAFETY: forwarded from the caller. When the push refuses, the slot still
+@@ -1009,14 +1040,19 @@ pub unsafe fn dim_voice(slot: *mut RawAnyElement) {
+ /// # Safety
+ ///
+ /// `slot` holds the row's icon, an initialized `AnyElement`.
++fn lock_div() -> Option<RawDiv> {
++   let mut lock = gpui::svg_any(LOCK, zoomed(ROW_ICON_PX), color_to_hsla(icon_color(), None))?;
++   let mut into = gpui::raw_div()?;
++   gpui::style_div(&mut into, |s| s.float(s.at.flex_shrink, 0.0));
++   gpui::push_any(&mut into, &mut lock).then_some(into)
++}
++
++pub fn lock_any() -> Option<RawAnyElement> {
++   lock_div().and_then(gpui::div_any)
++}
++
+ pub unsafe fn lock_icon(slot: *mut RawAnyElement) {
+-   let drawn = || {
+-      let mut lock = gpui::svg_any(LOCK, zoomed(ROW_ICON_PX), color_to_hsla(icon_color(), None))?;
+-      let mut into = gpui::raw_div()?;
+-      gpui::style_div(&mut into, |s| s.float(s.at.flex_shrink, 0.0));
+-      gpui::push_any(&mut into, &mut lock).then_some(into)
+-   };
+-   if let Some(lock) = drawn() {
++   if let Some(lock) = lock_div() {
+       // SAFETY: forwarded from the caller.
+       unsafe { put_in_place(slot, lock) };
+    }
+@@ -1078,22 +1114,37 @@ unsafe extern "C" fn row_detour(
+                gpui::raw_div().map(|nothing| put_in_place(out, nothing))
+             }
+          };
+-         if covered.is_none() && !BROKEN.swap(true, Ordering::AcqRel) {
+-            log::warn!("hidden channels: a row took no cover, they stay hidden");
+-            CHANGE.fetch_add(1, Ordering::AcqRel);
+-            crate::channels::redraw_soon();
++         if covered.is_none() {
++            uncovered();
+          }
+       });
+    }
+    made
+ }
+ 
+-unsafe fn cover(row: *mut RawAnyElement, channel: u64, window: usize) -> Option<()> {
++fn uncovered() {
++   if !BROKEN.swap(true, Ordering::AcqRel) {
++      log::warn!("hidden channels: a row took no cover, they stay hidden");
++      CHANGE.fetch_add(1, Ordering::AcqRel);
++      crate::channels::redraw_soon();
++   }
++}
++
++pub fn list_cover(channel: u64, window: usize) -> Option<RawAnyElement> {
++   let covered = over(channel, window, LIST_ROW_RIGHT_PX).and_then(gpui::div_any);
++   if covered.is_none() {
++      uncovered();
++   }
++   covered
++}
++
++fn over(channel: u64, window: usize, right: f32) -> Option<RawDiv> {
+    let mut over = gpui::raw_div()?;
+    let selected = shows_in(window) && OPEN.load(Ordering::Acquire) == channel;
+    gpui::style_div(&mut over, |s| {
+       s.set(s.at.position, POSITION_ABSOLUTE);
+       s.lengths(&s.at.inset, zoomed(ROW_EDGE_PX));
++      s.length(s.at.inset[1], zoomed(right));
+       s.length(s.at.inset[3], zoomed(ROW_LEFT_PX));
+       s.lengths(&s.at.corner_radii, zoomed(ROW_RADIUS_PX));
+       if selected {
+@@ -1123,7 +1174,11 @@ unsafe fn cover(row: *mut RawAnyElement, channel: u64, window: usize) -> Option<
+          ptr::without_provenance_mut(channel as usize),
+          &ROW_PRESS,
+       );
+-   covers.then_some(())?;
++   covers.then_some(over)
++}
++
++unsafe fn cover(row: *mut RawAnyElement, channel: u64, window: usize) -> Option<()> {
++   let over = over(channel, window, ROW_EDGE_PX)?;
+    let mut outer = gpui::raw_div()?;
+    gpui::style_div(&mut outer, |s| s.length(s.at.size[0], W_FULL));
+    // SAFETY: the caller's initialized element, moved into `outer`. When the
+diff --git a/crates/runtime-desktop/src/list_rows.rs b/crates/runtime-desktop/src/list_rows.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..37d89e1d5601d8cc9fbe23ebd7fb84349499ace8
+--- /dev/null
++++ b/crates/runtime-desktop/src/list_rows.rs
+@@ -0,0 +1,283 @@
++use std::{
++   cell::RefCell,
++   ffi::c_void,
++   mem,
++   ptr,
++   sync::OnceLock,
++};
++
++use phoenix_hook::image::Image;
++use phoenix_sigs::locate::list_row::ListRow;
++
++use crate::{
++   channels::{
++      self,
++      Pieces,
++   },
++   drawn,
++   favorite_media,
++   gpui::{
++      self,
++      DISPLAY_NONE,
++      RawAnyElement,
++   },
++   hidden_channels::{
++      self,
++      RowLook,
++   },
++   inside,
++   members::{
++      CHANNELS,
++      MIN_SNOWFLAKE,
++   },
++};
++
++type DrawFn =
++   unsafe extern "C" fn(*const u8, usize, usize, usize, usize, usize, usize, usize) -> usize;
++type FillFn = unsafe extern "C" fn(*mut u8, usize) -> usize;
++type ChildFn = unsafe extern "C" fn(usize, usize) -> usize;
++
++const WHAT: &str = "newer channel list";
++const VOICE_TYPES: [u16; 2] = [2, 13];
++
++static FOUND: OnceLock<ListRow> = OnceLock::new();
++static DRAW: OnceLock<DrawFn> = OnceLock::new();
++static FILL: OnceLock<FillFn> = OnceLock::new();
++static CHILD: OnceLock<ChildFn> = OnceLock::new();
++
++struct Row {
++   channel: u64,
++   voice:   bool,
++   look:    Option<RowLook>,
++   pieces:  Pieces,
++}
++
++thread_local! {
++   static ROW: RefCell<Option<Row>> = const { RefCell::new(None) };
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = match crate::located::LIST_ROW.get(ix) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("{WHAT}: {err}, nothing is added to its rows");
++         return;
++      },
++   };
++   if !favorite_media::takes_components() || !gpui::supports_accessories() {
++      log::warn!("{WHAT}: nothing can be hung in a row, nothing is added to its rows");
++      return;
++   }
++   let _ = FOUND.set(found);
++   // SAFETY: runs before Discord's threads. The locator read what the three
++   // functions take, and the detours pass all of it on.
++   let hooked = unsafe { hook(image, &found) };
++   if hooked.is_some() {
++      log::info!("{WHAT}: hooked its rows @ {:#x}", found.func);
++   }
++}
++
++unsafe fn hook(image: &Image<'static>, found: &ListRow) -> Option<()> {
++   // SAFETY: forwarded from the caller. The row's own function comes last, as
++   // the other two do nothing without it.
++   unsafe {
++      let child = crate::hook_call::<ChildFn>(image, found.name, name as *const () as usize, WHAT)?;
++      CHILD.set(child).ok()?;
++      let filled = crate::hook::<FillFn>(image, found.fill, fill as *const () as usize, WHAT)?;
++      FILL.set(filled).ok()?;
++      let drawn = crate::hook::<DrawFn>(image, found.func, draw as *const () as usize, WHAT)?;
++      DRAW.set(drawn).ok()
++   }
++}
++
++unsafe fn row(model: *const u8) -> Option<Row> {
++   let found = FOUND.get().filter(|_| !model.is_null())?;
++   // SAFETY: the row Discord lends to this call, which it reads both of itself.
++   let (channel, kind) = unsafe {
++      (
++         model.add(found.id).cast::<u64>().read_unaligned(),
++         found
++            .kind
++            .map(|at| model.add(at).cast::<u16>().read_unaligned()),
++      )
++   };
++   if channel < MIN_SNOWFLAKE {
++      return None;
++   }
++   let look = hidden_channels::row_drawn(channel);
++   if look.is_none() && !CHANNELS.active() {
++      return None;
++   }
++   channels::rendered();
++   Some(Row {
++      channel,
++      voice: kind.is_some_and(|kind| VOICE_TYPES.contains(&kind)),
++      look,
++      pieces: if look.is_none() {
++         channels::pieces_for(channel).unwrap_or_default()
++      } else {
++         Pieces::default()
++      },
++   })
++}
++
++unsafe extern "C" fn draw(
++   model: *const u8,
++   a2: usize,
++   a3: usize,
++   a4: usize,
++   a5: usize,
++   a6: usize,
++   a7: usize,
++   a8: usize,
++) -> usize {
++   // SAFETY: Discord's own argument.
++   let ours = phoenix_runtime::guard!("newer channel list: row", None, unsafe { row(model) });
++   let hidden = ours
++      .as_ref()
++      .filter(|row| row.look.is_some())
++      .map(|row| row.channel);
++   let before = ROW.replace(ours);
++   // SAFETY: Discord's own arguments.
++   let made = unsafe { DRAW.wait()(model, a2, a3, a4, a5, a6, a7, a8) };
++   ROW.set(before);
++   let Some(channel) = hidden else {
++      return made;
++   };
++   if inside::styles_nodes() && !hidden_channels::shows(channel) {
++      return styled(made, |style| {
++         style.set(style.at.display, DISPLAY_NONE);
++      });
++   }
++   // SAFETY: the row this call just made, which its caller gets from here.
++   unsafe {
++      hang(made, "cover", channel, move |window| {
++         hidden_channels::list_cover(channel, window)
++      })
++   }
++}
++
++unsafe extern "C" fn fill(record: *mut u8, mut node: usize) -> usize {
++   let ours = ROW.with_borrow_mut(|row| {
++      row.as_mut().map(|row| {
++         (
++            row.channel,
++            no_icon(row.look),
++            mem::take(&mut row.pieces.leading),
++         )
++      })
++   });
++   if let Some((channel, no_icon, leading)) = ours {
++      // SAFETY: the node Discord hands over to be filled, and its own record
++      // for that, whose field the locator checked.
++      unsafe {
++         if let Some(at) = no_icon
++            && !record.is_null()
++         {
++            record.add(at).write(1);
++            node = hang(node, "lock", channel, |_| hidden_channels::lock_any());
++         }
++         if !leading.is_empty() {
++            node = hang(node, "lead", !channel, move |_| {
++               gpui::beside_name(&leading, None)
++            });
++         }
++      }
++   }
++   // SAFETY: Discord's own arguments, or the node grown by ours.
++   unsafe { FILL.wait()(record, node) }
++}
++
++fn no_icon(look: Option<RowLook>) -> Option<usize> {
++   FOUND.get()?.no_icon.filter(|_| look == Some(RowLook::Lock))
++}
++
++unsafe extern "C" fn name(node: usize, name: usize) -> usize {
++   let child = CHILD.wait();
++   let Some(row) = ROW.take() else {
++      // SAFETY: Discord's own arguments.
++      return unsafe { child(node, name) };
++   };
++   let Row {
++      channel,
++      voice,
++      look,
++      pieces,
++   } = row;
++   let start = pieces.start;
++   // SAFETY: Discord's own node and name. The pieces before and after it are
++   // hung into the node the same way.
++   unsafe {
++      let mut node = node;
++      if !start.is_empty() {
++         node = hang(node, "start", channel.rotate_left(1), move |_| {
++            gpui::beside_name(&start, None)
++         });
++      }
++      let name = if voice && look.is_some() {
++         styled(name, hidden_channels::dimmed)
++      } else {
++         name
++      };
++      node = child(node, name);
++      if look.is_none() {
++         return hang(node, "end", channel, move |_| {
++            let Pieces { end, unread, .. } = channels::pieces_for(channel)?;
++            let count = unread
++               .as_ref()
++               .and_then(|unread| crate::unread_counts::pill(&unread.count));
++            if end.is_empty() && count.is_none() {
++               return None;
++            }
++            drew!("in the newer channel list");
++            gpui::beside_name(&end, count)
++         });
++      }
++      if no_icon(look).is_none() {
++         node = hang(node, "eye", channel, |_| {
++            gpui::beside_name(&[hidden_channels::eye()], None)
++         });
++      }
++      node
++   }
++}
++
++fn styled(node: usize, look: impl FnOnce(&gpui::Style)) -> usize {
++   inside::styled(ptr::with_exposed_provenance_mut(node), look).expose_provenance()
++}
++
++unsafe fn hang(
++   node: usize,
++   place: &str,
++   key: u64,
++   build: impl Fn(usize) -> Option<RawAnyElement> + 'static,
++) -> usize {
++   let draw = move |window: usize, app: usize| {
++      let (view, cx) = (
++         ptr::with_exposed_provenance_mut::<c_void>(window),
++         ptr::with_exposed_provenance_mut::<c_void>(app),
++      );
++      // SAFETY: the window and app GPUI draws this row with.
++      unsafe { channels::seen(view, cx) };
++      let made = gpui::with_tips(key, || gpui::with_app(cx, || build(window)));
++      if gpui::take_animation_drawn() {
++         // SAFETY: as above.
++         unsafe { crate::modal::request_animation_frame(view, cx) };
++      }
++      made.or_else(nothing)
++   };
++   // SAFETY: forwarded from the caller.
++   unsafe {
++      drawn::append_in(
++         node,
++         &format!("plumecord-channel-{place}-{key}"),
++         Box::new(draw),
++      )
++   }
++}
++
++fn nothing() -> Option<RawAnyElement> {
++   let mut gone = gpui::raw_div()?;
++   gpui::style_div(&mut gone, |s| s.set(s.at.display, DISPLAY_NONE));
++   gpui::div_any(gone)
++}
+diff --git a/crates/runtime-desktop/src/plain_models.rs b/crates/runtime-desktop/src/plain_models.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..0e31afedc8c2fb7e7fd17a00dae9c3547c45d00c
+--- /dev/null
++++ b/crates/runtime-desktop/src/plain_models.rs
+@@ -0,0 +1,108 @@
++use std::{
++   cell::Cell,
++   sync::OnceLock,
++};
++
++use phoenix_hook::image::Image;
++
++use crate::{
++   gpui::SharedString,
++   plain_names,
++};
++
++type ModelFn =
++   unsafe extern "C" fn(usize, *const u8, usize, usize, usize, usize, usize, usize) -> usize;
++type TextFn = unsafe extern "C" fn(*mut SharedString, *const u8, usize, usize) -> *mut SharedString;
++
++const WHAT: &str = "plain channel names";
++const NO_TEXT: u8 = 0xFF;
++
++static MODEL: OnceLock<ModelFn> = OnceLock::new();
++static TEXT: OnceLock<TextFn> = OnceLock::new();
++static ID: OnceLock<usize> = OnceLock::new();
++
++thread_local! {
++   static CHANNEL: Cell<Option<u64>> = const { Cell::new(None) };
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = match crate::located::CHANNEL_MODEL.get(ix) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("{WHAT}: {err}, the newer channel list keeps its names");
++         return;
++      },
++   };
++   let _ = ID.set(found.id);
++   // SAFETY: runs before Discord's threads. The locator checked that the call
++   // writes an `Option<SharedString>` made from the text it borrows, and that
++   // the function around it takes the channel's record second and no more than
++   // the detour passes on.
++   unsafe {
++      let Some(original) =
++         crate::hook_call::<TextFn>(image, found.name, text as *const () as usize, WHAT)
++      else {
++         return;
++      };
++      let _ = TEXT.set(original);
++      let Some(original) =
++         crate::hook::<ModelFn>(image, found.func, model as *const () as usize, WHAT)
++      else {
++         return;
++      };
++      let _ = MODEL.set(original);
++   }
++   log::info!("{WHAT}: hooked the newer channel list @ {:#x}", found.name);
++}
++
++unsafe extern "C" fn model(
++   out: usize,
++   record: *const u8,
++   a3: usize,
++   a4: usize,
++   a5: usize,
++   a6: usize,
++   a7: usize,
++   a8: usize,
++) -> usize {
++   let channel = ID
++      .get()
++      .filter(|_| plain_names::wanted() && !record.is_null())
++      // SAFETY: the record Discord lends, which it reads this id of itself.
++      .map(|&id| unsafe { record.add(id).cast::<u64>().read_unaligned() });
++   CHANNEL.set(channel);
++   // SAFETY: Discord's own arguments.
++   let made = unsafe { MODEL.wait()(out, record, a3, a4, a5, a6, a7, a8) };
++   CHANNEL.set(None);
++   made
++}
++
++unsafe extern "C" fn text(
++   out: *mut SharedString,
++   name: *const u8,
++   len: usize,
++   a4: usize,
++) -> *mut SharedString {
++   let plain = CHANNEL.take().and_then(|channel| {
++      std::panic::catch_unwind(|| {
++         // SAFETY: the text Discord lends to this call.
++         let name = unsafe { std::slice::from_raw_parts(name, len) };
++         plain_names::shown(channel, std::str::from_utf8(name).ok()?)
++      })
++      .ok()
++      .flatten()
++   });
++   let Some(plain) = plain else {
++      // SAFETY: Discord's own arguments.
++      return unsafe { TEXT.wait()(out, name, len, a4) };
++   };
++   // SAFETY: the call copies a short text and leaves a longer one to its
++   // caller, which then drops its own name when it gets another here.
++   unsafe {
++      let made = TEXT.wait()(out, plain.as_ptr(), plain.len(), a4);
++      if (*out).tag == NO_TEXT {
++         out.write(SharedString::from_str(&plain));
++      }
++      made
++   }
++}
+diff --git a/crates/runtime-desktop/src/plain_names.rs b/crates/runtime-desktop/src/plain_names.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f167d2f4e3f24d2529f22ad9276b19ca4189e7fe
+--- /dev/null
++++ b/crates/runtime-desktop/src/plain_names.rs
+@@ -0,0 +1,459 @@
++use std::{
++   cell::{
++      Cell,
++      RefCell,
++   },
++   collections::HashMap,
++   sync::{
++      Mutex,
++      MutexGuard,
++      OnceLock,
++      PoisonError,
++      atomic::{
++         AtomicBool,
++         AtomicU32,
++         Ordering,
++      },
++   },
++};
++
++use phoenix_hook::image::Image;
++use phoenix_sigs::locate::channel_names::{
++   CategoryRow,
++   MOST_ROWS,
++};
++use windows::Win32::Globalization::{
++   NormalizationKC,
++   NormalizeString,
++};
++
++use crate::{
++   gpui::SharedString,
++   link_open::drop_shared,
++};
++
++type TextFn = unsafe extern "C" fn(*mut u8, *mut u8, usize, usize) -> *mut u8;
++type RowFn =
++   unsafe extern "C" fn(*const u8, usize, usize, usize, usize, usize, usize, usize) -> usize;
++type NameFn = unsafe extern "C" fn(*mut u8, *const u8, *mut u8, usize) -> *mut u8;
++
++const WHAT: &str = "plain channel names";
++const KEYED: u8 = 5;
++const KEY: usize = 8;
++const COUNTS: usize = 16;
++const LONGEST: usize = 512;
++const ROOM: usize = 4096;
++const MOST: usize = 2048;
++const EMOJI_LOOK: char = '\u{FE0F}';
++const SIGN: char = '\u{FFFC}';
++const NARROW_GAP: char = '\u{200C}';
++
++const SMALL_CAPS: [(char, char); 26] = [
++   ('ᴀ', 'a'),
++   ('ʙ', 'b'),
++   ('ᴄ', 'c'),
++   ('ᴅ', 'd'),
++   ('ᴇ', 'e'),
++   ('ꜰ', 'f'),
++   ('ɢ', 'g'),
++   ('ʜ', 'h'),
++   ('ɪ', 'i'),
++   ('ᴊ', 'j'),
++   ('ᴋ', 'k'),
++   ('ʟ', 'l'),
++   ('ᴍ', 'm'),
++   ('ɴ', 'n'),
++   ('ᴏ', 'o'),
++   ('ᴘ', 'p'),
++   ('ꞯ', 'q'),
++   ('ʀ', 'r'),
++   ('ꜱ', 's'),
++   ('ᴛ', 't'),
++   ('ᴜ', 'u'),
++   ('ᴠ', 'v'),
++   ('ᴡ', 'w'),
++   ('ʏ', 'y'),
++   ('ᴢ', 'z'),
++   ('ᴁ', 'æ'),
++];
++const BESIDE_THEM: [(char, char); 4] = [('ғ', 'f'), ('ǫ', 'q'), ('ѕ', 's'), ('х', 'x')];
++
++static NAME: OnceLock<NameFn> = OnceLock::new();
++static ROWS: [OnceLock<RowFn>; MOST_ROWS] = [const { OnceLock::new() }; MOST_ROWS];
++static TEXTS: [OnceLock<TextFn>; MOST_ROWS] = [const { OnceLock::new() }; MOST_ROWS];
++static ON: AtomicBool = AtomicBool::new(false);
++static SPACED: AtomicBool = AtomicBool::new(false);
++static CHANGE: AtomicU32 = AtomicU32::new(0);
++static KEPT: Mutex<Vec<u64>> = Mutex::new(Vec::new());
++
++#[derive(Default)]
++struct Cleaned {
++   change: u32,
++   names:  HashMap<String, Option<String>>,
++}
++
++thread_local! {
++   static CLEANED: RefCell<Cleaned> = RefCell::default();
++   static CATEGORY: Cell<Option<u64>> = const { Cell::new(None) };
++}
++
++fn kept() -> MutexGuard<'static, Vec<u64>> {
++   KEPT.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = match crate::located::CHANNEL_NAMES.get(ix) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("{WHAT}: {err}, they stay as they are");
++         return;
++      },
++   };
++   let detour = name as *const () as usize;
++   // SAFETY: runs before Discord's threads. The locator checked that the call
++   // takes an element's id and an `Arc<str>` in two words, and the detour
++   // passes on all four words.
++   let Some(original) = (unsafe { crate::hook_call::<NameFn>(image, found.channel, detour, WHAT) })
++   else {
++      return;
++   };
++   let _ = NAME.set(original);
++   let categories = found.category.is_some_and(|site| {
++      // SAFETY: as above. The locator checked that both calls go to the same
++      // function.
++      unsafe { crate::hook_call::<NameFn>(image, site, detour, WHAT) }.is_some()
++   });
++   let rows = found
++      .rows
++      .iter()
++      .zip([
++         (text::<0> as TextFn, row::<0> as RowFn),
++         (text::<1>, row::<1>),
++         (text::<2>, row::<2>),
++         (text::<3>, row::<3>),
++      ])
++      .enumerate()
++      // SAFETY: as above, for the row and the one call in it.
++      .filter(|&(at, (found, detours))| unsafe { hook_row(image, at, *found, detours) })
++      .count();
++   if rows < found.rows.len() || !categories && rows == 0 {
++      log::warn!("{WHAT}: categories keep their names");
++   }
++   log::info!("{WHAT}: hooked the name @ {:#x}", found.channel);
++}
++
++unsafe fn hook_row(
++   image: &Image<'static>,
++   at: usize,
++   found: CategoryRow,
++   (text, row): (TextFn, RowFn),
++) -> bool {
++   // SAFETY: the locator checked that the call takes an element and the place
++   // of a `SharedString` it moves out, and that the row takes no more than the
++   // detour passes on. Both run before Discord's threads.
++   unsafe {
++      let Some(original) = crate::hook_call::<TextFn>(image, found.name, text as usize, WHAT)
++      else {
++         return false;
++      };
++      let _ = TEXTS[at].set(original);
++      let Some(original) = crate::hook::<RowFn>(image, found.func, row as usize, WHAT) else {
++         return false;
++      };
++      let _ = ROWS[at].set(original);
++   }
++   true
++}
++
++pub fn ready() -> bool {
++   NAME.get().is_some()
++}
++
++pub fn wanted() -> bool {
++   ON.load(Ordering::Acquire)
++}
++
++pub fn shown(channel: u64, name: &str) -> Option<String> {
++   if !wanted() || name.len() > LONGEST || kept().binary_search(&channel).is_ok() {
++      return None;
++   }
++   cleaned(name)
++}
++
++pub fn hold(on: bool, spaced: bool, mut left: Vec<u64>) {
++   left.sort_unstable();
++   let moved = {
++      let mut kept = kept();
++      let moved = *kept != left;
++      *kept = left;
++      moved
++   };
++   let respaced = SPACED.swap(spaced, Ordering::AcqRel) != spaced;
++   let switched = ON.swap(on, Ordering::AcqRel) != on;
++   if respaced {
++      CHANGE.fetch_add(1, Ordering::AcqRel);
++   }
++   if switched || on && (respaced || moved) {
++      crate::channels::redraw_soon();
++   }
++}
++
++unsafe extern "C" fn name(out: *mut u8, id: *const u8, text: *mut u8, len: usize) -> *mut u8 {
++   let (text, len) = if ON.load(Ordering::Acquire) {
++      std::panic::catch_unwind(|| {
++         // SAFETY: Discord's own arguments, as the locator read them.
++         unsafe { swapped(id, text, len) }
++      })
++      .ok()
++      .flatten()
++      .unwrap_or((text, len))
++   } else {
++      (text, len)
++   };
++   // SAFETY: Discord's own arguments, or a text of the same kind that takes the
++   // place of the one it gave up.
++   unsafe { NAME.wait()(out, id, text, len) }
++}
++
++unsafe fn swapped(id: *const u8, text: *mut u8, len: usize) -> Option<(*mut u8, usize)> {
++   if id.is_null() || text.is_null() || len > LONGEST {
++      return None;
++   }
++   // SAFETY: the id Discord just wrote, whose tag says that a number follows.
++   let channel = unsafe {
++      if *id != KEYED {
++         return None;
++      }
++      id.add(KEY).cast::<u64>().read_unaligned()
++   };
++   if kept().binary_search(&channel).is_ok() {
++      return None;
++   }
++   // SAFETY: an `Arc<str>` is its two counts and then the text, and this one
++   // holds a count of its own.
++   let shown = unsafe { std::slice::from_raw_parts(text.add(COUNTS), len) };
++   let shown = std::str::from_utf8(shown).ok()?;
++   let dealloc = crate::discord::host_allocator().1?;
++   let plain = cleaned(shown)?;
++   let made = SharedString::from_str(&plain);
++   if made.tag != SharedString::ARC {
++      return None;
++   }
++   // SAFETY: the count Discord took for this call, which no longer gets it.
++   unsafe { drop_shared(&SharedString::arc(text, len), dealloc) };
++   Some((made.ptr.cast_mut(), made.len))
++}
++
++unsafe extern "C" fn row<const AT: usize>(
++   record: *const u8,
++   a2: usize,
++   a3: usize,
++   a4: usize,
++   a5: usize,
++   a6: usize,
++   a7: usize,
++   a8: usize,
++) -> usize {
++   let category = if ON.load(Ordering::Acquire) && !record.is_null() {
++      // SAFETY: the record starts with the category's id, which the locator
++      // checked the row to read.
++      Some(unsafe { record.cast::<u64>().read_unaligned() })
++   } else {
++      None
++   };
++   let outer = CATEGORY.replace(category);
++   // SAFETY: Discord's own arguments.
++   let made = unsafe { ROWS[AT].wait()(record, a2, a3, a4, a5, a6, a7, a8) };
++   CATEGORY.set(outer);
++   made
++}
++
++unsafe extern "C" fn text<const AT: usize>(
++   element: *mut u8,
++   name: *mut u8,
++   a3: usize,
++   a4: usize,
++) -> *mut u8 {
++   if let Some(category) = CATEGORY.get() {
++      let _ = std::panic::catch_unwind(|| {
++         // SAFETY: the name Discord just copied into the row's frame for this
++         // call to take.
++         unsafe { swap(category, name.cast()) }
++      });
++   }
++   // SAFETY: Discord's own arguments, the name being one of its kind either
++   // way.
++   unsafe { TEXTS[AT].wait()(element, name, a3, a4) }
++}
++
++unsafe fn swap(category: u64, name: *mut SharedString) -> Option<()> {
++   if name.is_null() || kept().binary_search(&category).is_ok() {
++      return None;
++   }
++   // SAFETY: a whole `SharedString`, which stays where it is meanwhile.
++   let plain = unsafe {
++      let (text, len) = SharedString::text_at(name.cast())?;
++      if len > LONGEST {
++         return None;
++      }
++      cleaned(std::str::from_utf8(std::slice::from_raw_parts(text, len)).ok()?)?
++   };
++   let dealloc = crate::discord::host_allocator().1?;
++   let made = SharedString::from_str(&plain);
++   // SAFETY: the place holds the old name's own count, given up here, and gets
++   // a name that owns its text.
++   unsafe {
++      let old = name.replace(made);
++      drop_shared(&raw const old, dealloc);
++   }
++   Some(())
++}
++
++fn cleaned(name: &str) -> Option<String> {
++   CLEANED.with_borrow_mut(|cleaned| {
++      let change = CHANGE.load(Ordering::Acquire);
++      if cleaned.change != change || cleaned.names.len() >= MOST {
++         cleaned.change = change;
++         cleaned.names.clear();
++      }
++      if let Some(known) = cleaned.names.get(name) {
++         return known.clone();
++      }
++      let plain = plain(name, SPACED.load(Ordering::Acquire));
++      cleaned.names.insert(name.to_owned(), plain.clone());
++      plain
++   })
++}
++
++fn plain(name: &str, spaced: bool) -> Option<String> {
++   let words = name.contains(char::is_whitespace);
++   let gap = if words { ' ' } else { '-' };
++   let mut made = String::with_capacity(name.len());
++   let mut waits = false;
++   let mut in_word = false;
++   for letter in letters(name).chars() {
++      let keeps = match letter {
++         ' ' | '|' => false,
++         '-' => words,
++         '!'..='~' => true,
++         _ => is_letter(letter) || in_word && belongs_to_letter(letter),
++      };
++      if !keeps {
++         if !draws_nothing(letter) {
++            waits = true;
++            in_word = false;
++         }
++         continue;
++      }
++      in_word = !letter.is_ascii();
++      if std::mem::take(&mut waits) && !made.is_empty() {
++         made.push(gap);
++      }
++      made.push(letter);
++   }
++   let made = made.trim_matches([' ', '-']);
++   if !made.contains(char::is_alphanumeric) {
++      return None;
++   }
++   let made = if spaced && !words {
++      made.replace('-', " ")
++   } else {
++      made.to_owned()
++   };
++   (made != name).then_some(made)
++}
++
++fn letters(name: &str) -> String {
++   if name.is_ascii() {
++      return name.to_owned();
++   }
++   let mut shown = String::with_capacity(name.len());
++   let mut rest = name.chars().peekable();
++   while let Some(letter) = rest.next() {
++      let emoji = !letter.is_ascii() && rest.peek() == Some(&EMOJI_LOOK);
++      let sign = matches!(
++         letter,
++         '\u{2122}' | '\u{2139}' | '\u{3297}' | '\u{3299}' | '\u{1F200}'..='\u{1F2FF}'
++      );
++      shown.push(match letter {
++         _ if emoji || sign => SIGN,
++         '\u{1F150}'..='\u{1F169}' => capital(letter, '\u{1F150}'),
++         '\u{1F170}'..='\u{1F189}' => capital(letter, '\u{1F170}'),
++         '\u{2018}' | '\u{2019}' | '\u{02BC}' => '\'',
++         _ => letter,
++      });
++   }
++   let shown = normalized(&shown).unwrap_or(shown);
++   let small = |letter: char| {
++      SMALL_CAPS
++         .iter()
++         .find(|(fancy, _)| *fancy == letter)
++         .map(|&(_, plain)| plain)
++   };
++   if !shown.contains(|letter| small(letter).is_some()) {
++      return shown;
++   }
++   shown
++      .chars()
++      .map(|letter| {
++         small(letter).unwrap_or_else(|| {
++            BESIDE_THEM
++               .iter()
++               .find(|(fancy, _)| *fancy == letter)
++               .map_or(letter, |&(_, plain)| plain)
++         })
++      })
++      .collect()
++}
++
++fn capital(letter: char, first: char) -> char {
++   u8::try_from(u32::from(letter) - u32::from(first)).map_or(letter, |at| char::from(b'A' + at))
++}
++
++fn normalized(name: &str) -> Option<String> {
++   let wide = name.encode_utf16().collect::<Vec<_>>();
++   let mut room = [0_u16; ROOM];
++   // SAFETY: both buffers live through the call, which is told their lengths.
++   let len = unsafe { NormalizeString(NormalizationKC, &wide, Some(&mut room)) };
++   String::from_utf16(room.get(..usize::try_from(len).ok().filter(|&len| len > 0)?)?).ok()
++}
++
++fn is_letter(letter: char) -> bool {
++   letter.is_alphanumeric()
++      && !matches!(
++         letter,
++         '\u{2460}'..='\u{24FF}' | '\u{2776}'..='\u{2793}' | '\u{1F100}'..='\u{1F1FF}'
++      )
++}
++
++const fn draws_nothing(letter: char) -> bool {
++   matches!(
++      letter,
++      '\u{AD}'
++         | '\u{0300}'..='\u{036F}'
++         | '\u{200B}'..='\u{200F}'
++         | '\u{2060}'
++         | '\u{20D0}'..='\u{20F0}'
++         | '\u{FE00}'..='\u{FE0F}'
++         | '\u{E0000}'..='\u{E01EF}'
++   )
++}
++
++const fn belongs_to_letter(letter: char) -> bool {
++   let ornament = matches!(
++      letter,
++      '\u{0488}'
++         | '\u{0489}'
++         | '\u{06DE}'
++         | '\u{06E9}'
++         | '\u{0F00}'..='\u{0F3D}'
++         | '\u{17D9}'
++         | '\u{17DA}'
++         | '\u{A9C1}'..='\u{A9CD}'
++   );
++   !ornament
++      && matches!(
++         letter,
++         NARROW_GAP | '\u{200D}' | '\u{0300}'..='\u{036F}' | '\u{0483}'..='\u{1CFF}' | '\u{A800}'..='\u{ABFF}'
++      )
++}
+diff --git a/crates/runtime-desktop/src/unread_counts.rs b/crates/runtime-desktop/src/unread_counts.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..33543cbaf954d2a87bfabf2ac53426e71dd776c2
+--- /dev/null
++++ b/crates/runtime-desktop/src/unread_counts.rs
+@@ -0,0 +1,95 @@
++use std::sync::{
++   LazyLock,
++   Mutex,
++   PoisonError,
++   atomic::{
++      AtomicBool,
++      Ordering,
++   },
++};
++
++use crate::{
++   cache::BoundedCache,
++   gpui::{
++      self,
++      RawDiv,
++      zoomed,
++   },
++   modal::theme_color,
++};
++
++const MOST: usize = 4096;
++
++const ALIGN_CENTER: u8 = 4;
++const JUSTIFY_CENTER: u8 = 4;
++const HIGH_PX: f32 = 16.0;
++const SIDE_PX: f32 = 4.0;
++const RADIUS_PX: f32 = 8.0;
++const FONT_PX: f32 = 12.0;
++const WEIGHT: f32 = 600.0;
++const FILL: f32 = 0.15;
++
++#[derive(Clone, Copy)]
++struct Row {
++   mentions: u32,
++   unread:   bool,
++   muted:    bool,
++}
++
++static ROWS: LazyLock<Mutex<BoundedCache<Row>>> =
++   LazyLock::new(|| Mutex::new(BoundedCache::new(MOST)));
++
++static ON: AtomicBool = AtomicBool::new(false);
++
++pub fn set(on: bool) {
++   if ON.swap(on, Ordering::AcqRel) && !on {
++      *ROWS.lock().unwrap_or_else(PoisonError::into_inner) = BoundedCache::new(MOST);
++   }
++}
++
++pub fn ready() -> bool {
++   crate::hidden_channels::sees_rows() && gpui::supports_accessories()
++}
++
++pub fn saw(channel: u64, mentions: u32, unread: bool, muted: bool) {
++   if !ON.load(Ordering::Acquire) {
++      return;
++   }
++   let row = Row {
++      mentions,
++      unread,
++      muted,
++   };
++   ROWS
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .insert(channel, row);
++}
++
++pub fn shows(channel: u64, muted_too: bool) -> bool {
++   ROWS
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .get(channel)
++      .is_some_and(|row| row.unread && row.mentions == 0 && (muted_too || !row.muted))
++}
++
++pub fn pill(count: &str) -> Option<RawDiv> {
++   let fill = theme_color("background-mod-strong", FILL);
++   let color = theme_color("text-default", 1.0);
++   let mut text = gpui::dialog_line(count, color, FONT_PX, Some(WEIGHT))?;
++   gpui::style_div(&mut text, gpui::Style::one_line);
++   let mut body = gpui::flex(gpui::raw_div()?)?;
++   gpui::style_div(&mut body, |s| {
++      s.set(s.at.align_items, ALIGN_CENTER);
++      s.set(s.at.justify_content, JUSTIFY_CENTER);
++      s.solid_background(fill);
++      s.length(s.at.size[1], zoomed(HIGH_PX));
++      s.length(s.at.min_size[0], zoomed(HIGH_PX));
++      s.length(s.at.padding[1], zoomed(SIDE_PX));
++      s.length(s.at.padding[3], zoomed(SIDE_PX));
++      s.lengths(&s.at.corner_radii, zoomed(RADIUS_PX));
++      s.float(s.at.flex_shrink, 0.0);
++   });
++   Some(gpui::push_div(body, text))
++}
+diff --git a/crates/sigs/src/locate/channel_model.rs b/crates/sigs/src/locate/channel_model.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..260a199d47e77aead6b5507941f0f86a6ed908c4
+--- /dev/null
++++ b/crates/sigs/src/locate/channel_model.rs
+@@ -0,0 +1,195 @@
++use std::collections::BTreeSet;
++
++use iced_x86::{
++   Decoder,
++   DecoderOptions,
++   Mnemonic,
++   OpKind,
++   Register,
++};
++
++use super::{
++   channel::{
++      frame_arg,
++      setter_of,
++   },
++   hookable,
++   passes_on,
++   rows,
++   stack_arity,
++};
++use crate::{
++   Found,
++   index::{
++      Func,
++      Index,
++      Isa,
++      Op,
++      Reg,
++      Step,
++      Value,
++      flow,
++   },
++   one,
++};
++
++const ROW: [&[u8]; 2] = [b"row-slop", b"ch-actions-slot"];
++const RBP: Reg = 5;
++const ON_THE_HEAP: u64 = 0x19;
++const NO_TEXT: u8 = 0xFF;
++const COUNTS: isize = 0x10;
++const NAME_TO_ID: isize = 0x10;
++const PASSED: usize = 8;
++const AFTER: usize = 12;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct ChannelModel {
++   pub func: usize,
++   pub name: usize,
++   pub id:   usize,
++}
++
++pub(super) fn row<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
++   if ix.isa != (Isa::X86_64 { win64: true }) {
++      return Err("the newer channel list is found on Windows only".into());
++   }
++   let [slop, slot] = ROW.map(|text| {
++      ix.literal(text)
++         .into_iter()
++         .map(|func| func.start)
++         .collect::<BTreeSet<_>>()
++   });
++   let rows = slop.intersection(&slot).copied().collect::<Vec<_>>();
++   ix.func(one("row of the newer channel list", &rows)?)
++}
++
++pub fn channel_model(ix: &Index<'_>) -> Found<ChannelModel> {
++   let row = row(ix)?;
++   let models = row
++      .callers()
++      .iter()
++      .flat_map(Func::calls)
++      .collect::<BTreeSet<_>>()
++      .into_iter()
++      .filter_map(|func| named(ix, &ix.func(func).ok()?))
++      .collect::<Vec<_>>();
++   let model = one("channel of the newer channel list", &models)?;
++   let func = ix.func(model.func)?;
++   passes_on(ix, &func)?;
++   if stack_arity(ix, &func).is_some_and(|arity| arity > PASSED) {
++      return Err(format!("{func:?} takes more than a hook passes on"));
++   }
++   hookable(ix, model.func)?;
++   Ok(model)
++}
++
++fn named(ix: &Index<'_>, func: &Func<'_>) -> Option<ChannelModel> {
++   let steps = func.steps();
++   let first = steps.iter().position(flow::calls)?;
++   let given = ix.isa.arg(1)?;
++   let (kept, record) = steps[..first]
++      .iter()
++      .enumerate()
++      .find_map(|(at, step)| {
++         match step.op {
++            Op::Move { dst, src } if src == given => Some((at, dst)),
++            _ => None,
++         }
++      })
++      .filter(|&(_, record)| ix.isa.caller_saved() & 1 << record == 0)?;
++   let sites = (first..steps.len())
++      .filter_map(|at| {
++         let name = name_at(ix, &steps, at, record)?;
++         let stays = steps[kept + 1..at]
++            .iter()
++            .all(|step| step.writes & 1 << record == 0);
++         let id = name + NAME_TO_ID;
++         let has_id = steps[..first].iter().any(|step| {
++            matches!(step.op, Op::Load { base, offset, size: 8, .. }
++               if offset == id && (base == given || base == record))
++         });
++         (stays && has_id && rows::hookable(ix, &steps[at])).then_some((steps[at].at, id))
++      })
++      .collect::<Vec<_>>();
++   let &[(name, id)] = &sites[..] else {
++      return None;
++   };
++   Some(ChannelModel {
++      func: func.start,
++      name,
++      id: usize::try_from(id).ok()?,
++   })
++}
++
++fn name_at(ix: &Index<'_>, steps: &[Step], at: usize, record: Reg) -> Option<isize> {
++   if !matches!(steps[at].op, Op::Call(_)) {
++      return None;
++   }
++   let field = |reg| {
++      match steps[setter_of(ix, steps, at, reg)?].op {
++         Op::Load {
++            base,
++            offset,
++            size: 8,
++            ..
++         } if base == record => Some(offset),
++         _ => None,
++      }
++   };
++   let made = frame_arg(ix, steps, at, ix.isa.arg(0)?)?;
++   let Op::Offset {
++      base: text,
++      offset: COUNTS,
++      ..
++   } = steps[setter_of(ix, steps, at, ix.isa.arg(1)?)?].op
++   else {
++      return None;
++   };
++   let Op::Move { src: len, .. } = steps[setter_of(ix, steps, at, ix.isa.arg(2)?)?].op else {
++      return None;
++   };
++   let name = field(text)?;
++   if field(len)? != name + 8 {
++      return None;
++   }
++   let after = steps.get(at + 1..steps.len().min(at + 1 + AFTER))?;
++   let stored = |reg| {
++      after.iter().find_map(|step| {
++         match step.op {
++            Op::Store {
++               value: Value::Reg(value),
++               base: RBP,
++               offset,
++               size: 8,
++            } if value == reg => Some(offset),
++            _ => None,
++         }
++      })
++   };
++   let whole = stored(text)?;
++   let tagged = after.iter().any(|step| {
++      matches!(step.op, Op::Store {
++         value: Value::Imm(ON_THE_HEAP),
++         base: RBP,
++         offset,
++         size: 1,
++      } if offset == whole - 8)
++   });
++   (stored(len)? == whole + 8 && tagged && after.iter().any(|step| asks_for(ix, step, made)))
++      .then_some(name)
++}
++
++fn asks_for(ix: &Index<'_>, step: &Step, slot: isize) -> bool {
++   let Some(code) = ix.image.read(step.at, usize::from(step.len)) else {
++      return false;
++   };
++   let insn = Decoder::new(64, code, DecoderOptions::NONE).decode();
++   insn.mnemonic() == Mnemonic::Cmp
++      && insn.op0_kind() == OpKind::Memory
++      && insn.memory_size().size() == 1
++      && insn.memory_base() == Register::RBP
++      && insn.memory_index() == Register::None
++      && isize::try_from(insn.memory_displacement64().cast_signed()) == Ok(slot)
++      && insn.op1_kind() == OpKind::Immediate8
++      && insn.immediate8() == NO_TEXT
++}
+diff --git a/crates/sigs/src/locate/channel_names.rs b/crates/sigs/src/locate/channel_names.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..263807786e943ddea1e7ace4e6930526258396a4
+--- /dev/null
++++ b/crates/sigs/src/locate/channel_names.rs
+@@ -0,0 +1,282 @@
++use std::collections::BTreeSet;
++
++use super::{
++   channel::{
++      frame_arg,
++      setter_of,
++   },
++   hookable,
++   passes_on,
++   rows,
++   stack_arity,
++};
++use crate::{
++   Found,
++   index::{
++      Func,
++      Index,
++      Isa,
++      Op,
++      Reg,
++      Step,
++      Value,
++      flow,
++   },
++   one,
++};
++
++const CHANNEL: &[u8] = b"ch-name";
++const CATEGORY: &[u8] = b"cat-name";
++const RBP: Reg = 5;
++const TO_CALL: usize = 40;
++const ON_THE_HEAP: u64 = 0x19;
++const COUNTS: isize = 0x10;
++
++const ROW_LABEL: &[u8] = b"CATEGORY_A11Y_LABEL";
++const ROW_BUTTON: &[u8] = b"cat-add-glyph";
++const NAME: isize = 0x10;
++const NAME_LEN: isize = 0x10;
++const SMALL: usize = 0xC0;
++pub const MOST_ROWS: usize = 4;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct CategoryRow {
++   pub func: usize,
++   pub name: usize,
++}
++
++#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct ChannelNames {
++   pub channel:  usize,
++   pub category: Option<usize>,
++   pub rows:     Vec<CategoryRow>,
++}
++
++pub fn channel_names(ix: &Index<'_>, row: usize) -> Found<ChannelNames> {
++   if ix.isa != (Isa::X86_64 { win64: true }) {
++      return Err("the names in the channel list are found on Windows only".into());
++   }
++   let (channel, takes) = name_call(ix, &ix.func(row)?, CHANNEL)?;
++   takes_text(ix, takes)?;
++   let categories = ix
++      .literal(CATEGORY)
++      .into_iter()
++      .filter_map(|func| name_call(ix, &func, CATEGORY).ok())
++      .filter(|&(_, callee)| callee == takes)
++      .map(|(site, _)| site)
++      .collect::<Vec<_>>();
++   Ok(ChannelNames {
++      channel,
++      category: one("name of a category", &categories).ok(),
++      rows: category_rows(ix).unwrap_or_default(),
++   })
++}
++
++pub fn category_rows(ix: &Index<'_>) -> Found<Vec<CategoryRow>> {
++   let with = |text| {
++      ix.literal(text)
++         .into_iter()
++         .map(|func| func.start)
++         .collect::<BTreeSet<_>>()
++   };
++   let rows = with(ROW_LABEL)
++      .intersection(&with(ROW_BUTTON))
++      .map(|&func| category_row(ix, func))
++      .collect::<Found<Vec<_>>>()?;
++   if rows.len() > MOST_ROWS {
++      return Err(format!("{} rows draw a category", rows.len()));
++   }
++   Ok(rows)
++}
++
++fn category_row(ix: &Index<'_>, at: usize) -> Found<CategoryRow> {
++   let func = ix.func(at)?;
++   let steps = func.steps();
++   let first = steps
++      .iter()
++      .position(flow::calls)
++      .ok_or("the row of a category calls nothing")?;
++   let given = ix.isa.arg(0).ok_or("ISA has no first argument register")?;
++   let (kept, record) = steps[..first]
++      .iter()
++      .enumerate()
++      .find_map(|(index, step)| {
++         match step.op {
++            Op::Move { dst, src } if src == given => Some((index, dst)),
++            _ => None,
++         }
++      })
++      .ok_or_else(|| format!("{at:#x} does not keep its category"))?;
++   let has_id = steps[..first].iter().any(|step| {
++      matches!(step.op, Op::Load { base, offset: 0, size: 8, .. } if base == given || base == record)
++   });
++   if !has_id {
++      return Err(format!("{at:#x} does not read the id of its category"));
++   }
++   let (set, name) = steps
++      .iter()
++      .enumerate()
++      .find_map(|(set, step)| {
++         match step.op {
++            Op::Offset {
++               reg,
++               base,
++               offset: NAME,
++            } if base == record => Some((set, reg)),
++            _ => None,
++         }
++      })
++      .ok_or_else(|| format!("{at:#x} does not read the name of its category"))?;
++   let stays = |reg: Reg, from: usize, to: usize| {
++      ix.isa.caller_saved() & 1 << reg == 0
++         && steps
++            .get(from + 1..to)
++            .is_some_and(|between| between.iter().all(|step| step.writes & 1 << reg == 0))
++   };
++   if !stays(record, kept, set) {
++      return Err(format!("{at:#x} loses its category before the name"));
++   }
++   let drawn = steps
++      .iter()
++      .enumerate()
++      .skip(set + 1)
++      .filter(|&(call, step)| {
++         matches!(step.op, Op::Call(callee) if adds_text(ix, callee))
++            && takes_name(ix, &steps, call, name)
++            && stays(name, set, call)
++      })
++      .map(|(_, step)| step.at)
++      .collect::<Vec<_>>();
++   let drawn = one("text of a category", &drawn)?;
++   let site = steps
++      .iter()
++      .find(|step| step.at == drawn)
++      .ok_or("the text of a category has no call")?;
++   if !rows::hookable(ix, site) {
++      return Err(format!("the call at {drawn:#x} cannot be hooked"));
++   }
++   passes_on(ix, &func)?;
++   hookable(ix, at)?;
++   Ok(CategoryRow {
++      func: at,
++      name: drawn,
++   })
++}
++
++fn takes_name(ix: &Index<'_>, steps: &[Step], call: usize, name: Reg) -> bool {
++   let before = steps[..call]
++      .iter()
++      .rposition(flow::calls)
++      .map_or(0, |before| before + 1);
++   let window = &steps[before..call];
++   let reads = window.iter().any(
++      |step| matches!(step.op, Op::Load { base, offset: NAME_LEN, size: 8, .. } if base == name),
++   );
++   let copied = ix.isa.arg(1).is_some_and(|text| {
++      window.iter().any(|step| {
++         matches!(step.op, Op::Store { base, offset: NAME_LEN, size: 8, .. } if base == text)
++      }) && frame_arg(ix, steps, call, text).is_some()
++   });
++   reads && copied
++}
++
++fn adds_text(ix: &Index<'_>, callee: usize) -> bool {
++   let Ok(func) = ix.func(callee) else {
++      return false;
++   };
++   if func.size() > SMALL || func.calls().len() != 2 {
++      return false;
++   }
++   let steps = func.steps();
++   let tags = steps
++      .iter()
++      .filter(|step| {
++         matches!(step.op, Op::Store {
++            value: Value::Imm(1),
++            size: 4,
++            ..
++         })
++      })
++      .count();
++   let reads = ix.isa.arg(1).is_some_and(|text| {
++      steps.iter().take_while(|step| !flow::calls(step)).any(
++         |step| matches!(step.op, Op::Load { base, offset: NAME_LEN, size: 8, .. } if base == text),
++      )
++   });
++   tags == 2 && reads
++}
++
++fn name_call(ix: &Index<'_>, func: &Func<'_>, id: &[u8]) -> Found<(usize, usize)> {
++   let ids = ix.text(id);
++   let steps = func.steps();
++   let named = steps
++      .iter()
++      .enumerate()
++      .filter(|(_, step)| matches!(step.op, Op::Addr { target, .. } if ids.contains(&target)))
++      .map(|(at, _)| at)
++      .collect::<Vec<_>>();
++   let named = one("id of a name in the channel list", &named)?;
++   let at = (named..steps.len().min(named + TO_CALL))
++      .find(|&at| flow::calls(&steps[at]))
++      .ok_or("no call takes the name after its id")?;
++   let Op::Call(callee) = steps[at].op else {
++      return Err(format!(
++         "the name goes to no known function at {:#x}",
++         steps[at].at
++      ));
++   };
++   let slot = |arg| {
++      let set = setter_of(ix, &steps, at, ix.isa.arg(arg)?)?;
++      match steps[set].op {
++         Op::Load {
++            base: RBP,
++            offset,
++            size: 8,
++            ..
++         } if set > named => Some(offset),
++         _ => None,
++      }
++   };
++   let element = ix.isa.arg(1).and_then(|reg| frame_arg(ix, &steps, at, reg));
++   let (text, len) = (slot(2), slot(3));
++   if element.is_none() || text.is_none() || len != text.map(|text| text + 8) {
++      return Err(format!(
++         "the call at {:#x} takes no element and text",
++         steps[at].at
++      ));
++   }
++   if !rows::hookable(ix, &steps[at]) {
++      return Err(format!("the call at {:#x} cannot be hooked", steps[at].at));
++   }
++   Ok((steps[at].at, callee))
++}
++
++fn takes_text(ix: &Index<'_>, callee: usize) -> Found<()> {
++   let func = ix.func(callee)?;
++   if stack_arity(ix, &func).is_some() {
++      return Err(format!(
++         "{callee:#x} takes more than its four registers hold"
++      ));
++   }
++   let steps = func.steps();
++   let text = ix.isa.arg(2).ok_or("ISA has no third argument register")?;
++   let first = steps
++      .iter()
++      .position(flow::calls)
++      .ok_or("the name's element calls nothing")?;
++   let read = steps[..first]
++      .iter()
++      .any(|step| matches!(step.op, Op::Offset { base, offset: COUNTS, .. } if base == text));
++   let kept = steps.iter().any(|step| {
++      matches!(step.op, Op::Store {
++         value: Value::Imm(ON_THE_HEAP),
++         size: 1,
++         ..
++      })
++   });
++   if read && kept {
++      Ok(())
++   } else {
++      Err(format!("{callee:#x} takes the name in another shape"))
++   }
++}
+diff --git a/crates/sigs/src/locate/dm_line.rs b/crates/sigs/src/locate/dm_line.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..7f2aba7312e04bf0f6df0c89391042dd9a7e0885
+--- /dev/null
++++ b/crates/sigs/src/locate/dm_line.rs
+@@ -0,0 +1,480 @@
++use iced_x86::{
++   FlowControl,
++   Instruction,
++   InstructionInfoFactory,
++   Mnemonic,
++   OpAccess,
++   OpKind,
++   Register,
++};
++
++use super::mosaic::{
++   callee,
++   insns,
++   moves,
++   words,
++};
++use crate::{
++   Found,
++   index::{
++      Func,
++      Index,
++      Isa,
++   },
++   one,
++};
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct DmLine {
++   pub row:      usize,
++   pub line:     usize,
++   pub status:   Status,
++   pub channel:  usize,
++   pub activity: usize,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub enum Status {
++   Read { read: usize, owner: usize },
++   Given,
++}
++
++const OFFICIAL: &[u8] = b"SYSTEM_DM_ACTIVITY_TEXT";
++const UPDATES: &[u8] = b"SYSTEM_DM_CHANGELOG_STATUS";
++const FOCUS: &[u8] = b"dm-wave-focus";
++const AVATAR: &[u8] = b"dm-avatar-hover";
++const HEAD: usize = 32;
++const SETUP: usize = 12;
++const NEAR: usize = 10;
++const READ: usize = 32;
++const NONE: u64 = 0xFF;
++const FURTHEST: u64 = 0x400;
++const CX_ARG: u64 = 4;
++const KEPT_OVER_CALLS: [Register; 7] = [
++   Register::RBX,
++   Register::RSI,
++   Register::RDI,
++   Register::R12,
++   Register::R13,
++   Register::R14,
++   Register::R15,
++];
++
++pub fn dm_line(ix: &Index<'_>, row: usize) -> Found<DmLine> {
++   if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
++      return Err("the line in a DM row is only known on Windows".to_owned());
++   }
++   let row = ix.func(row)?;
++   let given = words(ix, row.start, 0).is_ok();
++   if !given {
++      words(ix, row.start, 5)?;
++   }
++   let body = insns(ix, &row);
++   let line = ix
++      .literal(OFFICIAL)
++      .and(&ix.literal(UPDATES))
++      .one("line in a DM row")?;
++   answers_none(ix, &line)?;
++   let site = one("call for the line in a DM row", &ix.call_sites(line.start))?;
++   let asked = body
++      .iter()
++      .position(|insn| insn.ip() == site as u64)
++      .ok_or("the DM row does not ask for its line itself")?;
++   asks(&body[asked.saturating_sub(SETUP)..asked])?;
++
++   let props = kept(&body, Register::RDX).filter(|_| given);
++   let (status, activity) = match props {
++      Some(props) => (Status::Given, activity(ix, &body, asked, props)?),
++      None if given => return Err("the DM row does not keep what it shows".to_owned()),
++      None => status(ix, &row, &body)?,
++   };
++   Ok(DmLine {
++      row: row.start,
++      line: line.start,
++      status,
++      channel: channel(ix, &body, asked, props)?,
++      activity,
++   })
++}
++
++fn answers_none(ix: &Index<'_>, line: &Func<'_>) -> Found<()> {
++   if phoenix_hook::x86::stack_arity(ix.image, line.start)? != 0 {
++      return Err(format!("{line:?} takes more than four arguments"));
++   }
++   let body = insns(ix, line);
++   let out = kept(&body, Register::RCX).ok_or("the line's function keeps no answer")?;
++   let none = body.iter().any(|insn| {
++      insn.mnemonic() == Mnemonic::Mov
++         && insn.op0_kind() == OpKind::Memory
++         && insn.op1_kind() == OpKind::Immediate8
++         && insn.memory_base() == out
++         && insn.memory_displacement64() == 0
++         && insn.immediate(1) == NONE
++   });
++   none
++      .then_some(())
++      .ok_or_else(|| format!("{line:?} never answers with no line"))
++}
++
++fn kept(body: &[Instruction], argument: Register) -> Option<Register> {
++   body
++      .iter()
++      .take(HEAD)
++      .find(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.op0_kind() == OpKind::Register
++            && insn.op1_kind() == OpKind::Register
++            && insn.op1_register() == argument
++      })
++      .map(Instruction::op0_register)
++}
++
++fn asks(before: &[Instruction]) -> Found<()> {
++   let group = before
++      .iter()
++      .any(|insn| insn.mnemonic() == Mnemonic::Sete && insn.op0_register() == Register::DL);
++   let count = before.iter().any(|insn| {
++      insn.mnemonic() == Mnemonic::Mov
++         && insn.op0_register() == Register::R8D
++         && insn.op1_kind() == OpKind::Memory
++   });
++   let kind = before.iter().any(|insn| {
++      insn.op0_kind() == OpKind::Register && insn.op0_register().full_register() == Register::R9
++   });
++   let out = before.iter().any(|insn| {
++      insn.mnemonic() == Mnemonic::Lea
++         && insn.op0_register() == Register::RCX
++         && insn.memory_base() == Register::RBP
++   });
++   (group && count && kind && out)
++      .then_some(())
++      .ok_or_else(|| "the DM row asks for its line in another way".to_owned())
++}
++
++fn loads_text(ix: &Index<'_>, body: &[Instruction], text: &[u8]) -> Found<usize> {
++   let texts = ix.text(text);
++   let loads = body
++      .iter()
++      .enumerate()
++      .filter(|(_, insn)| {
++         insn.mnemonic() == Mnemonic::Lea
++            && insn.is_ip_rel_memory_operand()
++            && texts
++               .iter()
++               .any(|&text| insn.ip_rel_memory_address() == text as u64)
++      })
++      .map(|(at, _)| at)
++      .collect::<Vec<_>>();
++   one("load of a DM row's id", &loads)
++}
++
++fn loads(insn: &Instruction, base: Register) -> bool {
++   insn.mnemonic() == Mnemonic::Mov
++      && insn.op0_kind() == OpKind::Register
++      && insn.op0_register().is_gpr64()
++      && insn.op1_kind() == OpKind::Memory
++      && insn.memory_base() == base
++      && insn.memory_index() == Register::None
++}
++
++fn stores(insn: &Instruction, base: Register) -> bool {
++   insn.mnemonic() == Mnemonic::Mov
++      && insn.op0_kind() == OpKind::Memory
++      && insn.op1_kind() == OpKind::Register
++      && insn.op1_register().is_gpr64()
++      && insn.memory_base() == base
++      && insn.memory_index() == Register::None
++}
++
++fn keeps(body: &[Instruction], until: usize, props: Register) -> bool {
++   KEPT_OVER_CALLS.contains(&props)
++      && body[..until]
++         .iter()
++         .filter(|insn| insn.mnemonic() != Mnemonic::Push && writes(insn, props))
++         .count()
++         == 1
++}
++
++fn activity(ix: &Index<'_>, body: &[Instruction], asked: usize, props: Register) -> Found<usize> {
++   const WORD: u64 = 8;
++   let avatar = loads_text(ix, body, AVATAR)?;
++   let near = &body[avatar..body.len().min(avatar + READ)];
++   if asked > avatar || !keeps(body, avatar + near.len(), props) {
++      return Err("the DM row does not keep what it shows".to_owned());
++   }
++   let taken = near
++      .iter()
++      .enumerate()
++      .filter(|(_, insn)| loads(insn, props))
++      .collect::<Vec<_>>();
++   let [(first, own), (second, assets), (_, rest)] = taken[..] else {
++      return Err(format!(
++         "the DM row takes {} words for its avatar",
++         taken.len()
++      ));
++   };
++   let checked = |at: usize| {
++      let word = near[at].op0_register();
++      near.get(at + 1).is_some_and(|insn| {
++         insn.mnemonic() == Mnemonic::Test
++            && insn.op0_register() == word
++            && insn.op1_register() == word
++      }) && near[at + 2..].iter().take(2).any(|insn| {
++         insn.has_lock_prefix() && insn.mnemonic() == Mnemonic::Inc && insn.memory_base() == word
++      })
++   };
++   let at = own.memory_displacement64();
++   let together =
++      assets.memory_displacement64() == at + WORD && rest.memory_displacement64() == at + 2 * WORD;
++   if !together || !checked(first) || !checked(second) {
++      return Err("the DM row takes its activity in another way".to_owned());
++   }
++   offset(at)
++}
++
++fn channel(
++   ix: &Index<'_>,
++   body: &[Instruction],
++   asked: usize,
++   given: Option<Register>,
++) -> Found<usize> {
++   const ID: u64 = 0x10;
++   let focus = loads_text(ix, body, FOCUS)?;
++   let id = body[focus..]
++      .iter()
++      .take(NEAR)
++      .find(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.op0_kind() == OpKind::Memory
++            && insn.op1_kind() == OpKind::Register
++            && insn.memory_displacement64() == ID
++      })
++      .map(Instruction::op1_register)
++      .ok_or("the DM row's focus id has no number")?;
++   let slot = body[focus.saturating_sub(NEAR)..focus]
++      .iter()
++      .rfind(|insn| insn.op0_kind() == OpKind::Register && insn.op0_register() == id)
++      .filter(|insn| loads(insn, Register::RBP))
++      .map(Instruction::memory_displacement64)
++      .ok_or("the DM row's focus id comes from elsewhere")?;
++   if let Some(props) = given {
++      if !keeps(body, asked, props) {
++         return Err("the DM row does not keep what it shows".to_owned());
++      }
++      let found = body[..asked]
++         .windows(2)
++         .filter(|step| {
++            loads(&step[0], props)
++               && stores(&step[1], Register::RBP)
++               && step[1].memory_displacement64() == slot
++               && step[1].op1_register() == step[0].op0_register()
++         })
++         .map(|step| step[0].memory_displacement64())
++         .collect::<Vec<_>>();
++      return offset(one("channel of a DM row", &found)?);
++   }
++   let props = body
++      .iter()
++      .take(HEAD)
++      .find(|insn| stores(insn, Register::RBP) && insn.op1_register() == Register::R8)
++      .map(Instruction::memory_displacement64)
++      .ok_or("the DM row does not keep what it shows")?;
++   let found = body[..asked]
++      .windows(3)
++      .filter(|step| {
++         loads(&step[0], Register::RBP)
++            && step[0].memory_displacement64() == props
++            && loads(&step[1], step[0].op0_register())
++            && stores(&step[2], Register::RBP)
++            && step[2].memory_displacement64() == slot
++            && step[2].op1_register() == step[1].op0_register()
++      })
++      .map(|step| step[1].memory_displacement64())
++      .collect::<Vec<_>>();
++   offset(one("channel of a DM row", &found)?)
++}
++
++fn offset(at: u64) -> Found<usize> {
++   (at < FURTHEST && at.is_multiple_of(8))
++      .then(|| usize::try_from(at).ok())
++      .flatten()
++      .ok_or_else(|| format!("{at:#x} is no place in a DM row"))
++}
++
++fn fifth_argument(body: &[Instruction]) -> Option<(usize, u64)> {
++   let pushes = body
++      .iter()
++      .take_while(|insn| insn.mnemonic() == Mnemonic::Push)
++      .count();
++   let grows =
++      |insn: &Instruction| insn.mnemonic() == Mnemonic::Sub && insn.op0_register() == Register::RSP;
++   let first = body.get(pushes)?;
++   let (size, lea) = if grows(first) && first.op1_kind() != OpKind::Register {
++      (first.immediate(1), pushes + 1)
++   } else {
++      let probed = first.mnemonic() == Mnemonic::Mov
++         && first.op0_register() == Register::EAX
++         && first.op1_kind() == OpKind::Immediate32
++         && body.get(pushes + 1)?.mnemonic() == Mnemonic::Call
++         && body
++            .get(pushes + 2)
++            .is_some_and(|insn| grows(insn) && insn.op1_register() == Register::RAX);
++      probed.then(|| (first.immediate(1), pushes + 3))?
++   };
++   let frame = body.get(lea).filter(|insn| {
++      insn.mnemonic() == Mnemonic::Lea
++         && insn.op0_register() == Register::RBP
++         && insn.memory_base() == Register::RSP
++         && insn.memory_index() == Register::None
++   })?;
++   let above = 8 * pushes as u64 + size + 8 * (CX_ARG + 1);
++   Some((lea, above.checked_sub(frame.memory_displacement64())?))
++}
++
++const fn changes(access: OpAccess) -> bool {
++   !matches!(
++      access,
++      OpAccess::None | OpAccess::Read | OpAccess::CondRead | OpAccess::NoMemAccess
++   )
++}
++
++fn writes(insn: &Instruction, reg: Register) -> bool {
++   InstructionInfoFactory::new()
++      .info(insn)
++      .used_registers()
++      .iter()
++      .any(|used| used.register().full_register() == reg && changes(used.access()))
++}
++
++fn touches(insn: &Instruction, slot: u64) -> bool {
++   let slot = slot.cast_signed();
++   let lent = insn.mnemonic() == Mnemonic::Lea
++      && insn.memory_base() == Register::RBP
++      && insn.memory_displacement64().cast_signed() == slot;
++   lent
++      || InstructionInfoFactory::new()
++         .info(insn)
++         .used_memory()
++         .iter()
++         .filter(|used| used.base() == Register::RBP && changes(used.access()))
++         .any(|used| {
++            let from = used.displacement().cast_signed();
++            let size = i64::try_from(used.memory_size().size()).unwrap_or(i64::MAX);
++            from < slot + 8 && slot < from.saturating_add(size)
++         })
++}
++
++fn hands_app(body: &[Instruction], at: usize, call: usize) -> Option<()> {
++   let straight = |insn: &Instruction| insn.flow_control() == FlowControl::Next;
++   let (frame, fifth) = fifth_argument(body)?;
++   let load = body[frame + 1..]
++      .iter()
++      .take(HEAD)
++      .take_while(|insn| straight(insn))
++      .position(|insn| loads(insn, Register::RBP) && insn.memory_displacement64() == fifth)
++      .map(|load| frame + 1 + load)?;
++   let read = body
++      .get(load + 1)
++      .filter(|insn| loads(insn, body[load].op0_register()) && insn.memory_displacement64() == 0)?;
++   let app = read.op0_register();
++   let first = load + 2;
++   let returns = body[call + 1..].iter().any(|insn| {
++      insn.op0_kind() == OpKind::NearBranch64
++         && (body[load].ip()..=body[call].ip()).contains(&insn.near_branch_target())
++   });
++   if first > at || returns || !body[at..call].iter().all(straight) {
++      return None;
++   }
++   let given = body[at..call]
++      .iter()
++      .rfind(|insn| writes(insn, Register::RDX))?;
++   if moves(given, Register::RDX, app) {
++      return (KEPT_OVER_CALLS.contains(&app)
++         && !body[first..call].iter().any(|insn| writes(insn, app)))
++      .then_some(());
++   }
++   if !loads(given, Register::RBP) {
++      return None;
++   }
++   let slot = given.memory_displacement64();
++   let mut touched = (first..call).filter(|&step| touches(&body[step], slot));
++   let stored = touched.next()?;
++   let kept = stores(&body[stored], Register::RBP)
++      && body[stored].memory_displacement64() == slot
++      && body[stored].op1_register() == app
++      && body[first..stored]
++         .iter()
++         .all(|insn| straight(insn) && !writes(insn, app));
++   (kept && touched.next().is_none()).then_some(())
++}
++
++fn status(ix: &Index<'_>, row: &Func<'_>, body: &[Instruction]) -> Found<(Status, usize)> {
++   let view = kept(body, Register::RDX).ok_or("the DM row does not keep its view")?;
++   let avatar = loads_text(ix, body, AVATAR)?;
++   let at = body[avatar..]
++      .iter()
++      .position(|insn| {
++         insn.mnemonic() == Mnemonic::Add
++            && insn.op0_register() == view
++            && insn.op1_kind() != OpKind::Register
++      })
++      .map(|at| avatar + at)
++      .ok_or("the DM row reads no status from its view")?;
++   let owner = offset(body[at].immediate(1))?;
++   let call = body[at..]
++      .iter()
++      .take(READ)
++      .position(|insn| insn.mnemonic() == Mnemonic::Call)
++      .map(|call| at + call)
++      .ok_or("the DM row asks nobody for a status")?;
++   let read = callee(&body[call]).ok_or("the DM row reads its status through a pointer")?;
++   if !body[at..call]
++      .iter()
++      .any(|insn| moves(insn, Register::RCX, view))
++   {
++      return Err("the DM row asks for a status in another way".to_owned());
++   }
++   hands_app(body, at, call).ok_or("the DM row does not hand the app to its status")?;
++   if phoenix_hook::x86::stack_arity(ix.image, read)? != 0 {
++      return Err(format!("{read:#x} takes more than four arguments"));
++   }
++   let from = row.callers().one("list of DM rows")?;
++   if !from.calls().contains(&read) {
++      return Err(format!("{from:?} does not read a status before a DM row"));
++   }
++   let after = &body[call + 1..];
++   let found = after
++      .iter()
++      .take(NEAR)
++      .find(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.op0_kind() == OpKind::Register
++            && insn.op1_kind() == OpKind::Register
++            && insn.op1_register() == Register::RAX
++      })
++      .map(Instruction::op0_register)
++      .ok_or("the DM row keeps no status")?;
++   let checked = after.iter().take(NEAR).any(|insn| {
++      insn.mnemonic() == Mnemonic::Test
++         && insn.op0_register() == found
++         && insn.op1_register() == found
++   });
++   if !checked {
++      return Err("the DM row takes its status for given".to_owned());
++   }
++   let activity = after
++      .iter()
++      .take(READ)
++      .enumerate()
++      .find(|(_, insn)| loads(insn, found))
++      .filter(|(at, insn)| {
++         after.get(at + 1).is_some_and(|next| {
++            next.mnemonic() == Mnemonic::Test
++               && next.op0_register() == insn.op0_register()
++               && next.op1_register() == insn.op0_register()
++         })
++      })
++      .map(|(_, insn)| insn.memory_displacement64())
++      .ok_or("a DM row's status names no activity")?;
++   Ok((Status::Read { read, owner }, offset(activity)?))
++}
+diff --git a/crates/sigs/src/locate/forum_defaults.rs b/crates/sigs/src/locate/forum_defaults.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e04fcc6ba6fbf04d18949b5bcb7307e15deee265
+--- /dev/null
++++ b/crates/sigs/src/locate/forum_defaults.rs
+@@ -0,0 +1,99 @@
++use std::collections::BTreeSet;
++
++use super::{
++   hookable,
++   stack_arity,
++};
++use crate::{
++   Found,
++   index::{
++      Func,
++      Index,
++      Isa,
++      Op,
++      Value,
++   },
++   one,
++};
++
++const PAGE: &[u8] = b"forum-page";
++const STEP: usize = 0x200;
++const SMALL: usize = 0x120;
++const VIEW: [isize; 3] = [0x18, 0x19, 0x1A];
++const MATCH_ALL: &[u8] = b"match_al";
++const MEDIA: u64 = 0x10;
++
++pub fn default_view(ix: &Index<'_>) -> Found<usize> {
++   if ix.isa != (Isa::X86_64 { win64: true }) {
++      return Err("the view of a forum is found on Windows only".into());
++   }
++   let small = |func: &Func<'_>, most: usize| {
++      func
++         .calls()
++         .into_iter()
++         .collect::<BTreeSet<_>>()
++         .into_iter()
++         .filter_map(|callee| ix.func(callee).ok())
++         .filter(|callee| callee.size() <= most)
++         .collect::<Vec<_>>()
++   };
++   let found = ix
++      .literal(PAGE)
++      .into_iter()
++      .flat_map(|page| small(&page, STEP))
++      .flat_map(|step| small(&step, SMALL))
++      .filter(|func| fills_view(ix, func))
++      .map(|func| func.start)
++      .collect::<BTreeSet<_>>();
++   let at = one(
++      "view a forum starts with",
++      &found.into_iter().collect::<Vec<_>>(),
++   )?;
++   if stack_arity(ix, &ix.func(at)?).is_some() {
++      return Err(format!("{at:#x} takes more than its four registers hold"));
++   }
++   hookable(ix, at)?;
++   Ok(at)
++}
++
++fn fills_view(ix: &Index<'_>, func: &Func<'_>) -> bool {
++   let calls = func.calls();
++   let [_, tags, layout] = calls[..] else {
++      return false;
++   };
++   let steps = func.steps();
++   let bases = |at: isize| {
++      steps
++         .iter()
++         .filter_map(|step| {
++            match step.op {
++               Op::Store {
++                  value: Value::Reg(_),
++                  base,
++                  offset,
++                  size: 1,
++               } if offset == at => Some(base),
++               _ => None,
++            }
++         })
++         .collect::<BTreeSet<_>>()
++   };
++   let [sort, tag, look] = VIEW.map(bases);
++   sort
++      .iter()
++      .any(|base| tag.contains(base) && look.contains(base))
++      && holds(ix, tags, |value| value.to_le_bytes() == *MATCH_ALL)
++      && holds(ix, layout, |value| value == MEDIA)
++}
++
++fn holds(ix: &Index<'_>, func: usize, wanted: impl Fn(u64) -> bool) -> bool {
++   ix.func(func).is_ok_and(|func| {
++      func.steps().iter().any(|step| {
++         matches!(
++            step.op,
++            Op::Imm { value, .. } | Op::Cmp { value, .. } | Op::CmpMem { value, .. }
++               if wanted(value)
++         )
++      })
++   })
++}
+diff --git a/crates/sigs/src/locate/list_row.rs b/crates/sigs/src/locate/list_row.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d9e86d0b0d51a0aaf3f0da5d07b0f7e69fccde85
+--- /dev/null
++++ b/crates/sigs/src/locate/list_row.rs
+@@ -0,0 +1,306 @@
++use std::collections::BTreeSet;
++
++use super::{
++   channel::setter_of,
++   channel_model,
++   hookable,
++   passes_on,
++   rows,
++};
++use crate::{
++   Found,
++   index::{
++      Func,
++      Index,
++      Op,
++      Reg,
++      Step,
++      Value,
++      flow,
++      op::LogicOp,
++   },
++   one,
++};
++
++const ROW_ID: &[u8] = b"row";
++const RBP: Reg = 5;
++const WORD: u8 = 8;
++const HALF: u8 = 2;
++const CHILDREN: usize = 3;
++const NEAR: usize = 12;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct ListRow {
++   pub func:    usize,
++   pub id:      usize,
++   pub kind:    Option<usize>,
++   pub fill:    usize,
++   pub name:    usize,
++   pub no_icon: Option<usize>,
++}
++
++struct Child {
++   at:       usize,
++   callee:   usize,
++   optional: bool,
++}
++
++pub fn list_row(ix: &Index<'_>) -> Found<ListRow> {
++   let row = channel_model::row(ix)?;
++   let steps = row.steps();
++   let id = id(ix, &steps)?;
++   let fills = row
++      .calls()
++      .into_iter()
++      .collect::<BTreeSet<_>>()
++      .into_iter()
++      .filter_map(|func| {
++         let func = ix.func(func).ok()?;
++         let (name, no_icon) = filled(ix, &func)?;
++         Some((func, name, no_icon))
++      })
++      .collect::<Vec<_>>();
++   let (fill, name, no_icon) = one("step that fills a channel's row", &fills)?;
++   if !fill
++      .callers()
++      .iter()
++      .all(|caller| caller.start == row.start)
++   {
++      return Err(format!("{fill:?} fills more than channel rows"));
++   }
++   for func in [&row, &fill] {
++      passes_on(ix, func)?;
++      hookable(ix, func.start)?;
++   }
++   Ok(ListRow {
++      func: row.start,
++      id,
++      kind: kind(ix, &steps),
++      fill: fill.start,
++      name,
++      no_icon,
++   })
++}
++
++fn id(ix: &Index<'_>, steps: &[Step]) -> Found<usize> {
++   let args = [0, 1, 2, 3].map(|index| ix.isa.arg(index));
++   let [Some(model), Some(text), Some(len), Some(id)] = args else {
++      return Err("a channel's row takes too few registers".into());
++   };
++   let slots = steps
++      .iter()
++      .enumerate()
++      .filter(|(_, step)| matches!(step.op, Op::Call(_)))
++      .filter_map(|(at, _)| {
++         let set = |reg| Some(steps[setter_of(ix, steps, at, reg)?].op);
++         let Op::Addr { target, .. } = set(text)? else {
++            return None;
++         };
++         let named = ix.image.read(target, ROW_ID.len()) == Some(ROW_ID)
++            && matches!(set(len)?, Op::Imm { value, .. } if value == ROW_ID.len() as u64);
++         match set(id)? {
++            Op::Load {
++               base: RBP,
++               offset,
++               size: WORD,
++               ..
++            } if named => Some(offset),
++            _ => None,
++         }
++      })
++      .collect::<BTreeSet<_>>();
++   let first = steps
++      .iter()
++      .position(flow::calls)
++      .ok_or("a channel's row calls nothing")?;
++   let found = steps[..first]
++      .iter()
++      .enumerate()
++      .filter_map(|(at, step)| {
++         let Op::Load {
++            reg,
++            base,
++            offset,
++            size: WORD,
++         } = step.op
++         else {
++            return None;
++         };
++         let kept = steps[at + 1..first].iter().any(|step| {
++            matches!(step.op, Op::Store {
++               value: Value::Reg(value),
++               base: RBP,
++               offset,
++               size: WORD,
++            } if value == reg && slots.contains(&offset))
++         });
++         (base == model && kept).then(|| usize::try_from(offset).ok())?
++      })
++      .collect::<Vec<_>>();
++   one("channel id of a row in the newer list", &found)
++}
++
++fn kind(ix: &Index<'_>, steps: &[Step]) -> Option<usize> {
++   let model = ix.isa.arg(0)?;
++   let first = steps.iter().position(flow::calls)?;
++   let kept = steps[..first].iter().find_map(|step| {
++      match step.op {
++         Op::Move { dst, src } if src == model => Some(dst),
++         _ => None,
++      }
++   })?;
++   let read = steps
++      .iter()
++      .filter_map(|step| {
++         match step.op {
++            Op::Load {
++               base,
++               offset,
++               size: HALF,
++               ..
++            } if base == kept => usize::try_from(offset).ok(),
++            _ => None,
++         }
++      })
++      .collect::<BTreeSet<_>>();
++   let moved = ix.isa.caller_saved() & 1 << kept != 0;
++   (read.len() == 1 && !moved).then(|| read.first().copied())?
++}
++
++fn filled(ix: &Index<'_>, func: &Func<'_>) -> Option<(usize, Option<usize>)> {
++   let steps = func.steps();
++   let (record, child) = (ix.isa.arg(0)?, ix.isa.arg(1)?);
++   let first = steps.iter().position(flow::calls)?;
++   let slot = steps[..first].iter().find_map(|step| {
++      match step.op {
++         Op::Store {
++            value: Value::Reg(reg),
++            base: RBP,
++            offset,
++            size: WORD,
++         } if reg == record => Some(offset),
++         _ => None,
++      }
++   })?;
++   let writes = steps
++      .iter()
++      .filter(|step| matches!(step.op, Op::Store { base: RBP, offset, .. } if offset == slot))
++      .count();
++   let of_record = |at: usize, reg: Reg| {
++      setter_of(ix, &steps, at, reg).is_some_and(|set| {
++         matches!(steps[set].op, Op::Load {
++            base: RBP,
++            offset,
++            size: WORD,
++            ..
++         } if offset == slot)
++      })
++   };
++   let children = steps
++      .iter()
++      .enumerate()
++      .filter_map(|(at, step)| {
++         let Op::Call(callee) = step.op else {
++            return None;
++         };
++         let set = setter_of(ix, &steps, at, child)?;
++         let Op::Load {
++            base, size: WORD, ..
++         } = steps[set].op
++         else {
++            return None;
++         };
++         of_record(set, base).then(|| {
++            Child {
++               at,
++               callee,
++               optional: steps[set..at]
++                  .iter()
++                  .any(|step| matches!(step.op, Op::Branch(_))),
++            }
++         })
++      })
++      .collect::<Vec<_>>();
++   let [name, rest @ ..] = &children[..] else {
++      return None;
++   };
++   let fits = writes == 1
++      && children.len() == CHILDREN
++      && !name.optional
++      && rest
++         .iter()
++         .all(|child| child.optional && child.callee == name.callee)
++      && rows::hookable(ix, &steps[name.at]);
++   fits.then(|| (steps[name.at].at, no_icon(ix, &steps[..name.at], of_record)))
++}
++
++fn no_icon(
++   ix: &Index<'_>,
++   steps: &[Step],
++   of_record: impl Fn(usize, Reg) -> bool,
++) -> Option<usize> {
++   let read = steps
++      .iter()
++      .enumerate()
++      .filter_map(|(at, step)| {
++         match step.op {
++            Op::Load {
++               reg,
++               base,
++               offset,
++               size: 1,
++            } if of_record(at, base) => Some((at, reg, offset)),
++            _ => None,
++         }
++      })
++      .collect::<Vec<_>>();
++   let &[(at, flag, offset)] = &read[..] else {
++      return None;
++   };
++   let turned = matches!(steps.get(at + 1)?.op, Op::Logic {
++      op: LogicOp::Xor,
++      dst,
++      ..
++   } if dst == flag);
++   let rest = steps.get(at + 2..steps.len().min(at + 2 + NEAR))?;
++   let passed = rest.iter().any(|step| {
++      matches!(step.op, Op::Store {
++         value: Value::Reg(value),
++         offset: 0,
++         size: 1,
++         ..
++      } if value == flag)
++   });
++   let icon = steps[at..].iter().find_map(|step| {
++      match step.op {
++         Op::Call(callee) => Some(callee),
++         _ => None,
++      }
++   })?;
++   (turned && passed && asks_first(ix, icon)?).then(|| usize::try_from(offset).ok())?
++}
++
++fn asks_first(ix: &Index<'_>, icon: usize) -> Option<bool> {
++   let given = ix.isa.arg(1)?;
++   let steps = ix.func(icon).ok()?.head(2 * NEAR);
++   let at = steps
++      .iter()
++      .position(|step| matches!(step.op, Op::Branch(_)))?;
++   let Op::CmpMem {
++      base,
++      offset: 0,
++      size: 1,
++      value: 1,
++   } = steps[at.checked_sub(1)?].op
++   else {
++      return Some(false);
++   };
++   Some(steps[..at].iter().any(|step| {
++      matches!(step.op, Op::Load {
++         reg,
++         base: from,
++         offset: 0,
++         size: WORD,
++      } if reg == base && from == given)
++   }))
++}
+diff --git a/crates/sigs/src/locate/rows.rs b/crates/sigs/src/locate/rows.rs
+index a407ea1d3df7d40abb0f7bfd832c954603aa48a6..99da3a78f1f7e340b2bdfb0f6162c7de3e54799e 100644
+--- a/crates/sigs/src/locate/rows.rs
++++ b/crates/sigs/src/locate/rows.rs
+@@ -34,12 +34,15 @@ use crate::{
+       Frame,
+       regs_of,
+    },
++   one,
+ };
+ 
+ const MEMBER_ID: &[u8] = b"member-{}-{}";
+ const NAME_GRADIENT: &[u8] = b"member-role-name-gradient";
+ const DM_NAME_BOX: &[u8] = b"dm-name-bounds";
+ const DM_STATUS: &[u8] = b"dm-status";
++const DM_NAME_TIP: &[u8] = b"dm-name-tip";
++const DM_NAME_HOLDER: &[u8] = b"dm-name-box";
+ const LIST_SLOT: &[u8] = b"member-list-referral";
+ const LIST: &[u8] = b"member-list-aside";
+ /// Discord's text style for member and author names, which `header::name_style`
+@@ -118,6 +121,7 @@ pub enum Recipient {
+    /// The row's props, its second argument. `child` is
+    /// `Div::child::<AnyElement>`, matched by its return to the call.
+    Props { child: usize },
++   Node(Frame),
+ }
+ 
+ /// The member list's other row renderer where [`MemberName::Calls`] rows are
+@@ -175,6 +179,36 @@ pub fn member_row(ix: &Index<'_>) -> Found<MemberRow> {
+    .or_else(|err| name_builder(ix, &anchors).map_err(|_| err))
+ }
+ 
++pub fn member_list_width(ix: &Index<'_>) -> Found<usize> {
++   const SMALL: usize = 0x40;
++   let Isa::X86_64 { .. } = ix.isa else {
++      return Err("the member list's width is located on x86-64 only".to_owned());
++   };
++   let by_density = |func: &Func<'_>| {
++      func.loads().into_iter().any(|table| {
++         let Some(bytes) = ix.image.read(table, 12) else {
++            return false;
++         };
++         let (widths, _) = bytes.as_chunks::<4>();
++         let widths = widths
++            .iter()
++            .map(|width| f32::from_le_bytes(*width))
++            .collect::<Vec<_>>();
++         widths.iter().all(|width| (200.0..=400.0).contains(width)) && widths.is_sorted()
++      })
++   };
++   let mut found = loaders(ix, &ix.text(LIST))
++      .iter()
++      .flat_map(Func::calls)
++      .filter_map(|callee| ix.func(callee).ok())
++      .filter(|func| func.size() <= SMALL && by_density(func))
++      .map(|func| func.start)
++      .collect::<Vec<_>>();
++   found.sort_unstable();
++   found.dedup();
++   one("member list width", &found)
++}
++
+ pub fn member_list_header(ix: &Index<'_>) -> Found<ListHeader> {
+    let Isa::X86_64 { .. } = ix.isa else {
+       return Err("the member list header is located on x86-64 only".to_owned());
+@@ -364,6 +398,60 @@ fn name_builder(ix: &Index<'_>, anchors: &[usize]) -> Found<MemberRow> {
+    })
+ }
+ 
++#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
++pub struct NameTwin {
++   pub builder: usize,
++   pub site:    usize,
++   pub add:     usize,
++}
++
++pub fn name_twins(ix: &Index<'_>, members: &MemberRow) -> Found<Vec<NameTwin>> {
++   let (MemberName::Builder { stack_args, .. }, Some(first)) = (&members.name, ix.isa.arg(0))
++   else {
++      return Err("no function builds the names of members".into());
++   };
++   let registers = (0..16).take_while(|&n| ix.isa.arg(n).is_some()).count();
++   let anchors = ix.text(MEMBER_ID);
++   let rows = loaders(ix, &anchors);
++   let starts = rows.iter().map(|row| row.start).collect::<Vec<_>>();
++   let twins = loaders(ix, &ix.text(NAME_GRADIENT))
++      .into_iter()
++      .filter(|func| func.start != members.func)
++      .filter_map(|func| {
++         let builder = func.start;
++         let &[site] = &func.flat_call_sites()[..] else {
++            return None;
++         };
++         let callers = func.flat_callers();
++         let row = rows
++            .iter()
++            .find(|row| callers.iter().any(|caller| caller.start == row.start))?;
++         let taken = super::stack_arity(ix, &func).map_or(0, |args| args - registers);
++         if taken != *stack_args || !handed_id(ix, row, &anchors, &starts, first).contains(&builder)
++         {
++            return None;
++         }
++         let code = Code::new(ix, row.flat_steps());
++         let built = code.steps.iter().position(|step| step.at == site)?;
++         let add = adds_name(ix.isa, &code, built)?;
++         [built, add]
++            .iter()
++            .all(|&at| hookable(ix, &code.steps[at]))
++            .then(|| {
++               NameTwin {
++                  builder,
++                  site,
++                  add: code.steps[add].at,
++               }
++            })
++      })
++      .collect::<Vec<_>>();
++   if twins.is_empty() {
++      return Err("no other list builds names like the member list".into());
++   }
++   Ok(twins)
++}
++
+ pub fn member_name_color(ix: &Index<'_>, members: &MemberRow) -> Found<usize> {
+    const REACH: usize = 0x100;
+    if !matches!(members.name, MemberName::Builder { .. }) {
+@@ -958,6 +1046,12 @@ pub(super) fn dm_app_accessor(ix: &Index<'_>) -> Option<usize> {
+ /// name to the row, which loads `dm-status` for the presence dot. ELF builds
+ /// inline the box into the row.
+ pub fn dm_row(ix: &Index<'_>) -> Found<DmRow> {
++   let render = dm_render(ix)?;
++   dm_view_row(ix, &render)
++      .or_else(|err| dm_node_row(ix, &render).map_err(|node| format!("{err}, {node}")))
++}
++
++fn dm_view_row(ix: &Index<'_>, render: &DmRender<'_>) -> Found<DmRow> {
+    let isa = ix.isa;
+    let element = isa.slot_arg(1).ok_or("no argument registers")?;
+    let DmRender {
+@@ -966,14 +1060,14 @@ pub fn dm_row(ix: &Index<'_>) -> Found<DmRow> {
+       boxes,
+       status,
+       inlined,
+-   } = dm_render(ix)?;
++   } = render;
+    let code = Code::new(ix, row.flat_steps());
+    let box_steps = name_box.flat_steps();
+    let anchor = code
+       .steps
+       .iter()
+       .position(|step| {
+-         if inlined {
++         if *inlined {
+             loaded(step).is_some_and(|target| boxes.contains(&target))
+          } else {
+             callee(step) == Some(name_box.start)
+@@ -984,7 +1078,7 @@ pub fn dm_row(ix: &Index<'_>) -> Found<DmRow> {
+       .find_map(|at| {
+          let target = callee(&code.steps[at])?;
+          returned_into(ix, &code, anchor, at, code.stack(at, element, 0)?, false)?;
+-         let inner = if inlined {
++         let inner = if *inlined {
+             &code.steps[anchor..at]
+          } else {
+             &box_steps[..]
+@@ -1018,10 +1112,10 @@ pub fn dm_row(ix: &Index<'_>) -> Found<DmRow> {
+          .and_then(|at| option_user(&code.steps, at, base))
+          .ok_or_else(|| format!("DM recipient slots not decoded in {:#x}", row.start))?;
+       let window = isa.slot_arg(2)
+-         .filter(|_| super::gpui::context_app_accessor(ix, &row).is_some())
++         .filter(|_| super::gpui::context_app_accessor(ix, row).is_some())
+          .and_then(|incoming| {
+             super::gpui::argument_spill(ix, &code.steps, call, base, incoming)
+-               .or_else(|| lone_spill(ix, &row, site, incoming))
++               .or_else(|| lone_spill(ix, row, site, incoming))
+          });
+       (some, user, Recipient::Frame(frame), window)
+    } else {
+@@ -1039,6 +1133,98 @@ pub fn dm_row(ix: &Index<'_>) -> Found<DmRow> {
+    })
+ }
+ 
++fn dm_node_row(ix: &Index<'_>, render: &DmRender<'_>) -> Found<DmRow> {
++   let isa = ix.isa;
++   let (Isa::X86_64 { win64: true }, Some(second), Some(window)) = (isa, isa.arg(1), isa.arg(2))
++   else {
++      return Err("a DM row of nodes is only known on Windows".to_owned());
++   };
++   let row = &render.row;
++   super::mosaic::words(ix, row.start, 0)?;
++   let code = Code::new(ix, row.flat_steps());
++   let steps = &code.steps;
++   let id = |text: &[u8]| {
++      let anchors = ix.text(text);
++      let found = (0..steps.len())
++         .filter(|&at| loaded(&steps[at]).is_some_and(|target| anchors.contains(&target)))
++         .collect::<Vec<_>>();
++      one("id around a DM name", &found)
++   };
++   let answers = |from: usize, to: usize| {
++      (from..to)
++         .filter_map(|at| {
++            let (value, base, offset) = store(&steps[at])?;
++            let set = steps[from..at]
++               .iter()
++               .rfind(|step| flow::calls(step) || step.writes & 1 << value != 0)?;
++            (value == isa.ret() && flow::calls(set))
++               .then(|| code.stack(at, base, offset))
++               .flatten()
++         })
++         .collect::<Vec<_>>()
++   };
++   let taking = |from: usize, slots: &[isize]| {
++      (from..steps.len().min(from + CHILD_REACH))
++         .filter(|&at| {
++            callee(&steps[at]).is_some()
++               && matches!(
++                  code.regs[at][usize::from(second)],
++                  Val::Spilled { slot, bias: 0 } if slots.contains(&slot)
++               )
++         })
++         .collect::<Vec<_>>()
++   };
++   let held = id(DM_NAME_HOLDER)?;
++   let tipped = one(
++      "tooltip around a DM name",
++      &taking(held, &answers(id(DM_NAME_TIP)?, held)),
++   )?;
++   let next = (tipped + 1..steps.len())
++      .find(|&at| flow::calls(&steps[at]))
++      .ok_or("nothing follows a DM name")?;
++   let add = one(
++      "call adding a DM name",
++      &taking(next, &answers(tipped, next)),
++   )?;
++   let site = steps[add].at;
++   if !callee(&steps[add]).is_some_and(|target| super::header::is_child_node(ix, target))
++      || !hookable(ix, &steps[add])
++      || !(row.start..row.end).contains(&site)
++   {
++      return Err(format!("{site:#x} adds no DM name to a node"));
++   }
++   let (base, frame) = x86_frame(true);
++   let (some, user) = steps
++      .iter()
++      .position(|step| render.status.contains(&step.at))
++      .and_then(|at| option_user(steps, at, base))
++      .ok_or_else(|| format!("DM recipient slots not decoded in {:#x}", row.start))?;
++   for slot in [some, user] {
++      let at = |found: Option<(Reg, Reg, isize)>| {
++         found.is_some_and(|(_, from, offset)| {
++            from == base && usize::try_from(offset).is_ok_and(|offset| offset == slot)
++         })
++      };
++      let kept = steps.iter().filter(|step| at(store(step))).count() == 1
++         && steps[add..].iter().any(|step| at(load(step)));
++      if !kept {
++         return Err(format!(
++            "the DM row does not keep its recipient in {slot:#x}"
++         ));
++      }
++   }
++   let window =
++      super::gpui::context_app_accessor(ix, row).and_then(|_| lone_spill(ix, row, site, window));
++   Ok(DmRow {
++      func: row.start,
++      site,
++      some,
++      user,
++      recipient: Recipient::Node(frame),
++      window,
++   })
++}
++
+ fn lone_spill(ix: &Index<'_>, func: &Func<'_>, site: usize, incoming: Reg) -> Option<usize> {
+    use iced_x86::{
+       Mnemonic,
+@@ -1148,17 +1334,15 @@ fn option_user(steps: &[Step], anchor: usize, base: Reg) -> Option<(usize, usize
+          .iter()
+          .position(|step| frame_slot(store(step)).is_some_and(|(_, at)| at == user))?;
+       let (user_reg, _) = frame_slot(store(&steps[at]))?;
+-      let (id, from, 8) = load(steps.get(at.checked_sub(1)?)?)? else {
+-         return None;
+-      };
+-      if id != user_reg {
++      let (id, from, offset) = load(steps.get(at.checked_sub(1)?)?)?;
++      if id != user_reg || offset < 8 {
+          return None;
+       }
+       // The tag's load from the props sits just above the id's; 2.0.3 keeps
+       // it in a callee-saved register and spills it to the frame later.
+       let tag_at = (at.saturating_sub(NEAR)..at - 1)
+          .rev()
+-         .find(|&before| matches!(load(&steps[before]), Some((_, base, 0)) if base == from))?;
++         .find(|&before| matches!(load(&steps[before]), Some((_, base, tag)) if base == from && tag == offset - 8))?;
+       let (tag, props, _) = load(&steps[tag_at])?;
+       let kept = steps[tag_at + 1..]
+          .iter()

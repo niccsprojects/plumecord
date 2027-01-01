@@ -70,6 +70,7 @@ fn apply(
     verdict: Verdict,
     mentioned: &[Json],
     title: Option<&str>,
+    card: bool,
 ) {
     let users = mentioned.iter().map(Json::to_text);
     match verdict.mention {
@@ -90,11 +91,14 @@ fn apply(
     if verdict.quiet {
         dms::held_back();
     }
-    if verdict.quiet || title.is_some() {
+    if verdict.quiet || title.is_some() || card {
         let title = title.unwrap_or("null");
         message.set(
             ALERT,
-            &format!(r#"{{"quiet":{},"title":{title}}}"#, verdict.quiet),
+            &format!(
+                r#"{{"quiet":{},"title":{title},"card":{card}}}"#,
+                verdict.quiet
+            ),
         );
     }
 }
@@ -212,5 +216,6 @@ pub fn rewrite(payload: &Payload) {
         verdict,
         &mentioned,
         title.as_deref(),
+        created && on(Toggle::ToastNotifications),
     );
 }

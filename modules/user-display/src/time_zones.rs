@@ -8,17 +8,17 @@ use plumecord_sdk::{Unavailable, written_at};
 use crate::exports::sunbird::plugin::ui_handler::Event as UiEvent;
 use crate::name_colors::{Person, face, people};
 use crate::parts::{self, hint};
-use crate::sunbird::plugin::host::{defer, local_offset, now, sleep};
+use crate::sunbird::plugin::host::{current_user, defer, local_offset, now, sleep};
 use crate::sunbird::plugin::json::{Kind, Value as Json};
 use crate::sunbird::plugin::log::{Level, write};
 use crate::sunbird::plugin::settings::Spec;
 use crate::sunbird::plugin::storage;
-use crate::sunbird::plugin::stores::drawn_message;
+use crate::sunbird::plugin::stores::{Cell as Field, drawn_message, sql};
 use crate::sunbird::plugin::types::Icon;
 use crate::sunbird::plugin::ui::{
-    Action, Align, ButtonStyle, Component, Decorator, Dialog, DialogSize, MenuTarget, Mounted,
-    Node, Piece, ProfileTab, Rendered, Scroll, Space, TextStyle, UiError, add_profile_section,
-    add_profile_tab, decorate, mount, open_dialog, toast,
+    Action, Align, ButtonStyle, Component, Decorator, Dialog, DialogSize, Glyph, GlyphArt,
+    MenuTarget, Mounted, Node, Piece, ProfileTab, Rendered, Scroll, Space, TextStyle, UiError,
+    add_profile_section, add_profile_tab, decorate, mount, open_dialog, toast,
 };
 use crate::{Hook, Toggle, fields, is_on, rows};
 
@@ -32,7 +32,9 @@ const TOLD: &str = "Only you see them, on this PC";
 const ONLY_YOU: &str = "Only you see it, on this PC";
 const EMPTY: &str = "No time zones yet. Right-click someone and pick Time Zone";
 const NOT_OPENED: &str = "Couldn't open the time zones";
+const BESIDE_NAME: &str = "sunbird:beside";
 const LOCAL_TIME: &str = "Local Time";
+const BOTS: &str = "SELECT k FROM users WHERE json_extract(CAST(v AS TEXT), '$.bot') = 1";
 const HEIGHT: u32 = 480;
 const MOST: usize = 50;
 const AT_ONCE: usize = 50;
@@ -165,6 +167,8 @@ thread_local! {
     static TICKING: RefCell<BTreeSet<u64>> = const { RefCell::new(BTreeSet::new()) };
     static WINDOW: RefCell<Option<Window>> = const { RefCell::new(None) };
     static ASKED: Cell<u32> = const { Cell::new(0) };
+    static BOTS_KNOWN: RefCell<BTreeSet<u64>> = const { RefCell::new(BTreeSet::new()) };
+    static LOOKED: RefCell<BTreeSet<u64>> = const { RefCell::new(BTreeSet::new()) };
 }
 
 pub fn settings() -> Vec<Spec> {
@@ -197,6 +201,7 @@ pub fn enable() -> Result<Action, Unavailable> {
         _tab: tab,
         beside: None,
     }));
+    defer(Hook::ZoneBots.into(), 0);
     Ok(row)
 }
 
@@ -205,6 +210,8 @@ pub fn sync() {
         close();
         SHOWN.take();
         ZONES.take();
+        BOTS_KNOWN.take();
+        LOOKED.take();
         return;
     }
     SHOWN.with_borrow_mut(|shown| {
@@ -221,6 +228,44 @@ pub fn sync() {
                 .ok();
         }
     });
+}
+
+pub fn switched() {
+    close();
+    LOOKED.take();
+    if is_on(Toggle::Timezones) {
+        defer(Hook::ZoneBots.into(), 0);
+    }
+}
+
+pub async fn learn_bots(only: u64) {
+    let query = if only == 0 {
+        BOTS.to_owned()
+    } else {
+        format!("{BOTS} AND k = '{only:020}'")
+    };
+    let found = sql(query, Vec::new())
+        .await
+        .inspect_err(|err| write(Level::Warn, &format!("time zones: reading bots: {err}")))
+        .map_or_default(|found| found.rows);
+    BOTS_KNOWN.with_borrow_mut(|bots| {
+        bots.extend(found.iter().filter_map(|row| match row.first()? {
+            Field::Text(key) => key.parse::<u64>().ok(),
+            _ => None,
+        }));
+    });
+}
+
+fn is_bot(user: u64) -> bool {
+    BOTS_KNOWN.with_borrow(|bots| bots.contains(&user))
+}
+
+pub fn fits(user: u64) -> bool {
+    let bot = is_bot(user);
+    if !bot && LOOKED.with_borrow_mut(|looked| looked.insert(user)) {
+        defer(Hook::ZoneBots.into(), user);
+    }
+    !bot || zone_of(user).is_some()
 }
 
 fn warn(what: &str, err: UiError) {
@@ -255,11 +300,12 @@ fn clock(told: &Told, at: i64) -> String {
     format!("{name} {}", told.text)
 }
 
-fn apart(seconds: i64) -> String {
+fn apart(seconds: i64, own: bool) -> String {
     let minutes = seconds.abs() / 60;
     let (hours, rest) = (minutes / 60, minutes % 60);
     let way = if seconds < 0 { "behind" } else { "ahead" };
     match (hours, rest) {
+        (0, 0) if own => "same as this PC".to_owned(),
         (0, 0) => "same as you".to_owned(),
         (0, rest) => format!("{rest} minutes {way}"),
         (1, 0) => format!("1 hour {way}"),
@@ -339,16 +385,21 @@ fn keep(user: u64, zone: Option<&str>) -> bool {
 }
 
 pub fn render(tag: Hook, id: u64) -> Option<Rendered> {
-    let text = if tag == Hook::ZoneCard {
-        on_card(id)?
+    let (text, icons) = if tag == Hook::ZoneCard {
+        (on_card(id)?, Vec::new())
     } else {
-        by_message(id)?
+        let beside = Glyph {
+            art: GlyphArt::Svg(String::new()),
+            color: None,
+            uri: Some(BESIDE_NAME.to_owned()),
+        };
+        (by_message(id)?, vec![beside])
     };
     Some(Rendered {
         pieces: vec![Piece {
             text,
             color: None,
-            icons: Vec::new(),
+            icons,
         }],
         tint: None,
     })
@@ -361,7 +412,7 @@ fn on_card(user: u64) -> Option<String> {
     if TICKING.with_borrow_mut(|ticking| ticking.insert(user)) {
         defer(Hook::ZoneTick.into(), user);
     }
-    let apart = apart(told.offset - here(at));
+    let apart = apart(told.offset - here(at), current_user() == Some(user));
     Some(format!("{}, {apart}", clock(&told, at)))
 }
 
@@ -369,10 +420,19 @@ fn by_message(message: u64) -> Option<String> {
     if zones(|zones| zones.is_empty()) {
         return None;
     }
-    let zone = zone_of(drawn_message(message)?.author()?.id()?)?;
+    let author = drawn_message(message)?.author()?.id()?;
+    let zone = zone_of(author)?;
     let at = seconds(written_at(message));
     let told = told(&zone, at)?;
-    (told.offset != here(at)).then(|| format!("({} their time)", clock(&told, at)))
+    if told.offset == here(at) {
+        return None;
+    }
+    let clock = clock(&told, at);
+    Some(if current_user() == Some(author) {
+        format!("({clock} in {})", city(&zone))
+    } else {
+        format!("({clock} their time)")
+    })
 }
 
 pub async fn tick(user: u64) {
@@ -674,7 +734,7 @@ fn draw_one(person: &Person, from_list: bool) -> Result<(), UiError> {
     let area = create(&parts::column(Space::Md, Align::Stretch))?;
     let search = parts::field("", "Search a city or country");
     let search = Node::create(Hook::ZoneSearch.into(), &search)?;
-    area.insert(&hint(search, &["focus"]), None);
+    area.insert(&hint(search, &["focus", "submit"]), None);
     let list = scroll()?;
     let (rows, ids) = place_rows(person.id, "")?;
     list.insert(&rows, None);
@@ -740,6 +800,11 @@ pub fn close() {
 
 pub async fn pick(user: u64) {
     close();
+    learn_bots(user).await;
+    if !fits(user) {
+        toast("Bots have no time zone");
+        return;
+    }
     one(user, false).await;
 }
 

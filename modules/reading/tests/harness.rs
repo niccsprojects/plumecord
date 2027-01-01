@@ -1,10 +1,14 @@
 use phoenix_runtime::{CodeLook, Tweak};
 use plugin_harness::scenario;
 
-const TOGGLES: [&str; 3] = [
+const TOGGLES: [&str; 7] = [
     "ShikiCodeblocks",
     "DontRoundMyTimestamps",
     "FixCodeblockGap",
+    "MarkdownTables",
+    "MessageColors",
+    "ToneIndicators",
+    "RevealAllSpoilers",
 ];
 
 const fn look(theme: u8, opacity: u8, icons: u8) -> Tweak {
@@ -24,6 +28,10 @@ scenario!(each_toggle_holds_its_switch_and_lets_go, |app| {
         look(0, 100, 1),
         Tweak::WholeRelativeTimes,
         Tweak::NoCodeBlockGap,
+        Tweak::MessageTables,
+        Tweak::ColorCodes,
+        Tweak::ToneTips,
+        Tweak::RevealAllSpoilers,
     ] {
         assert!(held.contains(&switch), "{switch:?}");
     }

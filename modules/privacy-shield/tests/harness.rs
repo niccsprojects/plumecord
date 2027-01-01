@@ -12,7 +12,7 @@ fn show_blocked(app: &App) -> Vec<String> {
     phoenix_runtime::press("privacy-shield", "showBlocked");
     app.elapse(Duration::ZERO);
     let page = app.page();
-    assert_eq!(page.title(), "Blocked by Privacy Shield");
+    assert_eq!(page.title(), "Blocked by Plumecord");
     assert_eq!(page.buttons(), ["Refresh", "Clear"]);
     page.texts().into_iter().map(str::to_owned).collect()
 }

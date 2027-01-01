@@ -43,7 +43,12 @@ thread_local! {
 
 fn settings() -> Vec<Spec> {
     vec![
-        fields::switch(ONLY_SNOW, "Only Snow Halation", "Never the beat", false),
+        fields::switch(
+            ONLY_SNOW,
+            "Only Snow Halation",
+            "Never the other secret ringtone",
+            false,
+        ),
         fields::button(
             CHOOSE,
             "Choose sounds",

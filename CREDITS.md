@@ -47,12 +47,12 @@ Most features in Plumecord started as someone else's plugin, and the engine unde
 | More quick reactions | more-quick-reactions | MLB-11 |
 | New login alerts | session-notifier | andruhan123YT, after Vencord's BetterSessions by amia |
 | New server defaults | new-guild-settings | RedBoardDev |
-| No reply pings | no-reply-mention | amaanq |
+| No ping on your replies | no-reply-mention | amaanq |
 | Notification volume | notification-volume | verstummter |
 | Friend and server counts | server-list-indicators | hadros, after Vencord's ServerListIndicators by Rini |
 | Paste GIFs | gif-paste | Sunbird contributors |
 | Plain profiles | no-profile-themes | amaanq |
-| Private names | edit-users | Bilgi, after Vencord's EditUsers by Vendicated |
+| Private names and pictures | edit-users | Bilgi, after Vencord's EditUsers by Vendicated |
 | Quick delete | quick-delete | UX-ZERO, amaanq |
 | Reverse image search | reverse-image-search | Lil Poop |
 | ReviewDB | reviewdb | mantikafasi |
@@ -117,10 +117,12 @@ Translate's language lists and the player scripts of Better YouTube embeds and Q
 |---|---|---|
 | Character counter | CharacterCounter | thororen, creations |
 | Client theme | ClientTheme | Nuckyz |
+| Always animate | AlwaysAnimate | FieryFlames |
 | Better code blocks | ShikiCodeblocks | Vap0r1ze |
 | Better folders | BetterFolders | juby, AutumnVN, Nuckyz |
 | Better sessions | BetterSessions | amia |
 | Better settings | BetterSettings | Kyuuhachi |
+| Community banners | USRBG | AutumnVN, katlyn, pylix, TheKodeToad |
 | Copy file contents | CopyFileContents | Obsidian, Nuckyz |
 | Copy user URLs | CopyUserURLs | castdrian |
 | Custom commands | CustomCommands | Vendicated, Luna |
@@ -129,9 +131,11 @@ Translate's language lists and the player scripts of Better YouTube embeds and Q
 | Download voice messages | VoiceDownload | puv |
 | Favorite emoji first | FavoriteEmojiFirst | Syncxv, Vendicated |
 | Favorite GIFs first | BetterGifPicker | Samwich |
+| Forum defaults | OverrideForumDefaults | Inbestigator |
 | Full quality images | FixImagesQuality | Nuckyz, Vendicated |
 | Full menu in search results | FullSearchContext | Vendicated, Syncxv |
 | GIF descriptions | BetterGifAltText | Vendicated |
+| Hide games and apps | IgnoreActivities | Nuckyz, Kylie |
 | Hide media | HideMedia | Vendicated, c0nnorgg |
 | Image file names | ImageFilename | Vendicated |
 | Jump to top | JumpToTop | Kaerion |
@@ -147,11 +151,13 @@ Translate's language lists and the player scripts of Better YouTube embeds and Q
 | No image grid | NoMosaic | AutumnVN |
 | No onboarding delay | NoOnboardingDelay | nekohaxx |
 | One ping per DM | OnePingPerDM | ProffDea |
+| Open all spoilers | RevealAllSpoilers | whqwert |
 | Owner crown | ForceOwnerCrown | D3SOX, Nickyux |
 | Paste stickers | StickerPaste | Im_Banana |
 | Permissions viewer | PermissionsViewer | Nuckyz, Vendicated, list of permissions after Sunbird's permissions-viewer by yuax, mantikafasi and nrmu |
 | Pictures in mentions | MentionAvatars | Vendicated, SerStars |
 | Plain link paste | NoMaskedUrlPaste | CatNoir |
+| Profile colors from bios | FakeProfileThemes | Alyxia, Remty, reading of the colors after Sunbird's fake-profile-themes by michei69 and mantikafasi |
 | Platform icons | PlatformIndicators | kemo, sunnie, Nuckyz, Vendicated |
 | Quick mention | QuickMention | kemo |
 | Quick reply | QuickReply | fawn, Vendicated, pylix |
@@ -161,8 +167,10 @@ Translate's language lists and the player scripts of Better YouTube embeds and Q
 | Reply timestamps | ReplyTimestamp | Kyuuhachi |
 | Round status dots | ColorSighted | lewisakura |
 | Search engine | ReplaceGoogleSearch | Moxxie, Ethan |
+| Say who joins | VcNarrator | Vendicated |
 | Secret ringtone | SecretRingToneEnabler | AndrewDLO, FieryFlames, RamziAH |
 | Server info | ServerInfo | Vendicated, Nuckyz |
+| Share the song | SpotifyShareCommands | katlyn |
 | Show all message buttons | ShowAllMessageButtons | Nuckyz |
 | Show likely spammers | iLoveSpam | botato, Nyako |
 | Show hidden channels | ShowHiddenChannels | BigDuck, Average React Enjoyer, D3SOX, Vendicated, Nuckyz, Nickyux, rini |
@@ -171,6 +179,7 @@ Translate's language lists and the player scripts of Better YouTube embeds and Q
 | More avatar zoom | UnlockedAvatarZoom | nakoyasha |
 | Typing tweaks | TypingTweaks | zt, sadan, showing yourself after Equicord by MrDiamond |
 | Upload with one click | BetterUploadButton | fawn, Vendicated |
+| Voice badge on muted servers | MutedServersActivityBadge | NiNoX |
 | Who reacted | WhoReacted | Vendicated, Kanna, newwares, paige, BioTomateDE |
 
 Better code blocks takes the colors of its 60 themes from [tm-themes](https://github.com/shikijs/textmate-grammars-themes), whose notice names the author and licence of each. The language icons are from [Devicon](https://github.com/devicons/devicon), MIT, Copyright (c) 2015 konpa. The app icons of Better sessions are those of Vencord's plugin.
@@ -183,12 +192,17 @@ Clean links uses the list of [ClearURLs Rules](https://github.com/ClearURLs/Rule
 
 | Feature | Plugin | Authors |
 |---|---|---|
+| Activity icons | BetterActivities | D3SOX, Arjix, AutumnVN, thororen |
 | Always trust links | AlwaysTrust | zt, Trwy |
+| Badges in chat | ShowBadgesInChat | Inbestigator, KrystalSkull |
 | Better forwards | BetterForwards | thororen, sadan, nin0dev, VillainsRule, Davri |
 | Better YouTube embeds | BetterYouTubeEmbeds | coolelectronics, lillith, Vendicated, arHSM |
+| Call log | VoiceChannelLog, VoiceJoinMessages | Sqaaakoi, thororen, nyx, Moxxie, fres, Amy |
+| Color codes | MessageColors | Hen |
 | Copy mention | CopyUserMention | Cortex, castdrian |
 | Copy profile colors | CopyProfileColors | Crxa, Cortex, gir0fa |
 | Copy status links | CopyStatusUrls | sadan |
+| Cover words you choose | ContentWarning | camila314 |
 | Custom timestamps | CustomTimestamps | rini, nvhhr, Suffocate, Obsidian |
 | Download all attachments | DownloadAllAttachments | dhopcs, ShaunLWM |
 | Export messages | ExportMessages | veygax, dat_insanity |
@@ -196,24 +210,38 @@ Clean links uses the list of [ClearURLs Rules](https://github.com/ClearURLs/Rule
 | Hide messages | HideMessages | yash |
 | Hide servers | HideServers | bep, Panniku |
 | Jump to | JumpTo | Samwich, thororen |
+| Jump to your last message | LastActive | Crxa |
 | Keep deleted and edited messages, edit diffs | MessageLogger | justjxke, f3tch |
-| Keyword notify | KeywordNotify, parts of Sunbird's keyword-notify | camila314, x3rt, benjas333, faukah, amaanq |
+| Keyword pings | KeywordNotify, parts of Sunbird's keyword-notify | camila314, x3rt, benjas333, faukah, amaanq |
+| Last message in DMs | MessagePeek | prism, justjxke |
 | Link colors | UrlHighlighter | prism |
 | Message click actions | MessageClickActions | Vendicated, keircn, ZcraftElite, omaw |
 | Message log window and ghost pings | MessageLoggerEnhanced | Syncxv, Key |
 | Message tooltips | MessageLinkTooltip | Kyuuhachi |
+| Messages as cards | ToastNotifications | Skully, Ethan, Buzzy |
 | More tags on names | MoreUserTags | Cyn, TheSun, RyanCaoDev, LordElias, AutumnVN, Hen, meowabyte |
 | Name colors | IrcColors, CustomUserColors | Grzesiek11, jamesbt365, mochienya |
+| Noise suppression in the menu | VCPanelSettings | nin0dev |
 | Notification title | NotificationTitle | Kyuuhachi |
 | Open links in apps | OpenInApp | Vendicated, surgedevs |
 | Own folder icons | CustomFolderIcons | sadan |
 | Pin without asking | BypassPinPrompt | thororen |
+| Plain channel names | CleanChannelName | AutumnVN |
 | Plain message links | NormalizeMessageLinks | bb010g |
 | Preview any link | ShowMessageEmbeds | Suffocate |
 | Keep apps out of Discord | NoRPC | Cynosphere |
+| Quote picture | Quoter | Samwich, thororen, neoarz, prism |
+| Recent chats with Ctrl+Tab | RecentDMSwitcher | mmeta |
 | Reply ping control | ReplyPingControl | ant0n, MrDiamond, keircn |
-| Silence users | SilenceUsers | dka |
+| Roles in chat | ShowRolesInChat | lucabeyer |
+| Silence people | SilenceUsers | dka |
+| Status presets | StatusPresets, CustomStatusTimeouts | iamme, Kiri, thororen |
+| Status while you play | AutoDNDWhilePlaying | thororen, Guliveer |
+| Tables | MarkdownTables | kiniyaku |
 | Time zones | Timezones | Aria, creations |
+| Tone indicators | ToneIndicators | justjxke |
+| Unanswered DMs | Ghosted | Vei, sadan, justjxke, i am me |
+| Unread counts | UnreadCountBadge | Joona |
 | Your own sounds | CustomSounds, parts of Sunbird's custom-sounds | ScattrdBlade, TheKodeToad, Bilgi |
 | Zip preview | ZipPreview | justjxke |
 

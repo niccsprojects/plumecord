@@ -1,7 +1,7 @@
 use plumecord_manifest::{Backend, Index, Module, Status, Toggle};
 
 const SHORT: usize = 3;
-const ALSO_CALLED: [(&str, &str); 15] = [
+const ALSO_CALLED: [(&str, &str); 16] = [
     (
         "DesktopThemes",
         "wallpaper engine background dark mode custom css",
@@ -20,6 +20,7 @@ const ALSO_CALLED: [(&str, &str); 15] = [
         "notification sound ringtone mute mp3 soundpack",
     ),
     ("CustomIdle", "afk away timeout"),
+    ("AutoDNDWhilePlaying", "auto dnd gaming busy"),
     ("CollapseChannels", "hide"),
     ("SessionNotifier", "security hacked"),
     ("NewGuildSettings", "mute"),
@@ -43,31 +44,48 @@ fn fold(text: &str) -> String {
 #[derive(Debug)]
 struct Folded {
     text: String,
-    compact: String,
+    fields: Vec<String>,
 }
 
 impl Folded {
     fn of(fields: &[&str]) -> Self {
-        let folded: Vec<String> = fields.iter().map(|field| fold(field)).collect();
+        let fields: Vec<String> = fields.iter().map(|field| fold(field)).collect();
         Self {
-            text: folded.join(" "),
-            compact: folded
-                .iter()
-                .map(|field| field.replace(' ', ""))
-                .collect::<Vec<_>>()
-                .join(" "),
+            text: fields.join(" "),
+            fields,
         }
     }
 
     fn holds(&self, folded: &str) -> bool {
         folded
             .split_whitespace()
-            .all(|word| self.text.contains(word) || self.compact.contains(word))
+            .all(|word| self.text.contains(word) || self.run_together(word))
+    }
+
+    fn run_together(&self, word: &str) -> bool {
+        self.fields.iter().any(|field| {
+            let parts: Vec<&str> = field.split_whitespace().collect();
+            (0..parts.len()).any(|at| spells(&parts[at..], word))
+        })
     }
 
     fn starts(&self, folded: &str) -> bool {
         starts_folded(folded, &self.text)
     }
+}
+
+fn spells(parts: &[&str], mut word: &str) -> bool {
+    const SURE: usize = 2;
+    for (whole, part) in parts.iter().enumerate() {
+        match word.strip_prefix(part) {
+            Some("") => return true,
+            Some(rest) => word = rest,
+            None => {
+                return part.starts_with(word) && (whole >= SURE || word.chars().count() >= SHORT);
+            }
+        }
+    }
+    false
 }
 
 #[must_use]
@@ -130,6 +148,11 @@ impl<'a> Names<'a> {
                 })
                 .collect(),
         )
+    }
+
+    #[must_use]
+    pub fn all(&self) -> Vec<Named<'a>> {
+        self.0.iter().map(|(named, _)| *named).collect()
     }
 
     #[must_use]

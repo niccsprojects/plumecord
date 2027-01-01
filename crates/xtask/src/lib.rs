@@ -391,6 +391,11 @@ pub struct DistArgs {
     pub serial: u64,
     #[arg(long)]
     pub downgrade_from: Vec<Version>,
+    #[arg(
+        long,
+        help = "What is new, one line for each point, shown once after the update"
+    )]
+    pub notes: Option<PathBuf>,
     #[arg(long, help = "Public key file to add to the trusted set")]
     pub add_key: Vec<PathBuf>,
     #[arg(long, help = "Public key file to revoke from the trusted set")]

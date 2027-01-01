@@ -1,0 +1,2782 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 00:00:00 +0100
+Subject: [PATCH 205/210] Switch between recent chats, own keys and messages as
+ cards
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/chat_switcher.rs  | 792 +++++++++++++++++++
+ crates/runtime-desktop/src/gpui/key_field.rs | 182 +++++
+ crates/runtime-desktop/src/gpui_shortcuts.rs |  76 +-
+ crates/runtime-desktop/src/message_alerts.rs |  41 +
+ crates/runtime-desktop/src/message_cards.rs  | 691 ++++++++++++++++
+ crates/runtime-desktop/src/music/pointer.rs  |  35 +-
+ crates/runtime-desktop/src/own_keys.rs       | 220 ++++++
+ crates/runtime-desktop/src/user_settings.rs  | 198 ++++-
+ crates/runtime/src/alerts.rs                 |  59 ++
+ crates/runtime/src/message_alerts.rs         |  89 ++-
+ crates/sigs/src/locate/alerts.rs             |  69 ++
+ 11 files changed, 2439 insertions(+), 13 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/chat_switcher.rs
+ create mode 100644 crates/runtime-desktop/src/gpui/key_field.rs
+ create mode 100644 crates/runtime-desktop/src/message_cards.rs
+ create mode 100644 crates/runtime-desktop/src/own_keys.rs
+
+diff --git a/crates/runtime-desktop/src/chat_switcher.rs b/crates/runtime-desktop/src/chat_switcher.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1230b906b858719fd9e0acfe897ef000e81bde04
+--- /dev/null
++++ b/crates/runtime-desktop/src/chat_switcher.rs
+@@ -0,0 +1,792 @@
++use std::{
++   ffi::c_void,
++   path::Path,
++   sync::{
++      Mutex,
++      MutexGuard,
++      PoisonError,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++   },
++   thread,
++   time::{
++      Duration,
++      Instant,
++   },
++};
++
++use phoenix_runtime::{
++   ChatSwitcher,
++   ShortcutSpec,
++   SwitcherKey,
++   private_names,
++   store::{
++      self,
++      Cell,
++      StoreError,
++   },
++};
++
++use crate::{
++   forward_source::{
++      self,
++      Mark,
++      Named,
++   },
++   gpui::{
++      self,
++      RawAnyElement,
++      RawDiv,
++      RcFnVtbl,
++      gpui_px,
++      zoomed,
++   },
++   jump_links,
++   mana_theme::{
++      color_to_hsla,
++      sunbird_palette,
++   },
++   mention_icons::number,
++   modal,
++   os::{
++      DesktopOs as _,
++      Os,
++   },
++   route,
++};
++
++const ROWS: usize = 8;
++const KEPT: usize = 40;
++const SHOWS_AFTER: Duration = Duration::from_millis(130);
++const POLL: Duration = Duration::from_millis(10);
++const ON_THE_WAY: Duration = Duration::from_secs(3);
++const SEEN_AFTER: Duration = Duration::from_millis(200);
++
++const WIDTH: f32 = 440.0;
++const MOST_WIDE: f32 = 0.9;
++const PADDING: f32 = 8.0;
++const RADIUS: f32 = 12.0;
++const ROW: f32 = 44.0;
++const ROW_PADDING: f32 = 10.0;
++const ROW_RADIUS: f32 = 8.0;
++const ROW_GAP: f32 = 12.0;
++const PICTURE: f32 = 32.0;
++const SERVER_RADIUS: f32 = 10.0;
++const ICON: f32 = 20.0;
++const NAME: [f32; 2] = [16.0, 20.0];
++const PLACE: [f32; 2] = [12.0, 16.0];
++const DOT: f32 = 8.0;
++const BADGE: f32 = 16.0;
++const BADGE_SIDE: f32 = 4.0;
++const MOST_COUNTED: u64 = 99;
++const HINT: &str = "Let go of Ctrl to open, Esc to stay";
++const NO_PICK: &str = "Press again to pick a chat, let go to stay";
++
++const DM: u64 = 1;
++const VOICE: u64 = 2;
++const STAGE: u64 = 13;
++
++const NEWEST: &str = "SELECT substr(c.k, -20) FROM channels c LEFT JOIN read_states r ON r.k = \
++                      substr(c.k, -20) WHERE c.k GLOB '00000000000000000000:*' ORDER BY \
++                      max(coalesce(CAST(json_extract(CAST(r.v AS TEXT), '$.last_message_id') AS \
++                      INTEGER), 0), coalesce(CAST(json_extract(CAST(c.v AS TEXT), \
++                      '$.last_message_id') AS INTEGER), 0)) DESC LIMIT 12";
++
++const WAITING: &str =
++   "SELECT coalesce(json_extract(CAST(r.v AS TEXT), '$.mention_count'), 0), \
++    max(coalesce(CAST(json_extract(CAST(r.v AS TEXT), '$.last_message_id') AS INTEGER), 0), \
++    coalesce(CAST(json_extract(CAST(c.v AS TEXT), '$.last_message_id') AS INTEGER), 0)) > \
++    coalesce(CAST(json_extract(CAST(r.v AS TEXT), '$.ack_message_id') AS INTEGER), 0) FROM \
++    read_states r LEFT JOIN channels c ON c.k = ?1 WHERE r.k = ?2 LIMIT 1";
++
++static PICK: RcFnVtbl = RcFnVtbl::zst(pick_press as *const c_void);
++static BESIDE: RcFnVtbl = RcFnVtbl::zst(beside_press as *const c_void);
++static ON: AtomicBool = AtomicBool::new(false);
++static OPEN: AtomicBool = AtomicBool::new(false);
++static STATE: Mutex<State> = Mutex::new(State {
++   look:   None,
++   recent: Vec::new(),
++   headed: None,
++   open:   None,
++   turn:   0,
++});
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++struct Chat {
++   guild:   Option<u64>,
++   channel: u64,
++}
++
++#[derive(Clone, Copy, Default)]
++struct Waiting {
++   mentions: u64,
++   unread:   bool,
++}
++
++struct Row {
++   chat:    Chat,
++   named:   Named,
++   place:   Option<String>,
++   visited: bool,
++   waiting: Waiting,
++}
++
++struct Open {
++   turn:  u64,
++   steps: i64,
++   rows:  Option<Vec<Row>>,
++   here:  usize,
++   at:    Option<usize>,
++   shown: Option<Instant>,
++}
++
++struct State {
++   look:   Option<ChatSwitcher>,
++   recent: Vec<Chat>,
++   headed: Option<(Chat, Instant)>,
++   open:   Option<Open>,
++   turn:   u64,
++}
++
++#[derive(Clone, Copy)]
++pub struct Pressed {
++   pub ctrl:  bool,
++   pub shift: bool,
++   pub other: bool,
++}
++
++fn state() -> MutexGuard<'static, State> {
++   STATE.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++pub fn ready() -> bool {
++   crate::gpui_shortcuts::ready()
++      && crate::notices::ready()
++      && route::ready()
++      && gpui::svg_ready()
++      && gpui::supports_push_any()
++      && modal::listens_mouse_down()
++}
++
++pub fn hold(look: Option<ChatSwitcher>) {
++   let mut state = state();
++   if state.look == look {
++      return;
++   }
++   state.look = look;
++   ON.store(look.is_some(), Ordering::Release);
++   if look.is_none() {
++      state.recent = Vec::new();
++      state.headed = None;
++      let shown = close(&mut state);
++      drop(state);
++      redraw(shown);
++      return;
++   }
++   drop(state);
++   if let Some(chat) = in_front() {
++      visit(&mut self::state().recent, chat);
++   }
++}
++
++pub fn uses(keys: &ShortcutSpec) -> bool {
++   let Some(look) = state().look else {
++      return false;
++   };
++   let key = match look.key {
++      SwitcherKey::Tab => "tab",
++      SwitcherKey::Q => "q",
++   };
++   keys.ctrl && !keys.alt && &*keys.key == key
++}
++
++pub fn moved(guild: Option<u64>, channel: Option<u64>) {
++   if ON.load(Ordering::Acquire)
++      && let Some(channel) = channel
++   {
++      let mut state = state();
++      if let Some((chat, since)) = state.headed.take()
++         && chat.channel == channel
++      {
++         log::info!(
++            "chat switcher: open after {} ms",
++            since.elapsed().as_millis()
++         );
++      }
++      visit(&mut state.recent, Chat { guild, channel });
++   }
++}
++
++fn visit(recent: &mut Vec<Chat>, chat: Chat) {
++   recent.retain(|other| other.channel != chat.channel);
++   recent.insert(0, chat);
++   recent.truncate(KEPT);
++}
++
++fn in_front() -> Option<Chat> {
++   let here = route::here()?;
++   Some(Chat {
++      guild:   here.guild.and_then(|id| id.parse().ok()),
++      channel: here.channel?.parse().ok()?,
++   })
++}
++
++fn close(state: &mut State) -> bool {
++   OPEN.store(false, Ordering::Release);
++   state.open.take().is_some_and(|open| open.shown.is_some())
++}
++
++fn redraw(shown: bool) {
++   if shown {
++      modal::refresh_overlays();
++   }
++}
++
++pub fn takes_key(key: &[u8], pressed: Pressed, repeats: bool) -> bool {
++   if !ON.load(Ordering::Acquire) {
++      return false;
++   }
++   let mut state = state();
++   let Some(look) = state.look else {
++      return false;
++   };
++   let opens = match look.key {
++      SwitcherKey::Tab => key == b"tab",
++      SwitcherKey::Q => key == b"q",
++   };
++   if state.open.is_none() {
++      if !opens
++         || !pressed.ctrl
++         || pressed.other
++         || repeats
++         || modal::settings_may_cover()
++         || modal::is_open()
++      {
++         return false;
++      }
++      state.turn += 1;
++      let turn = state.turn;
++      state.open = Some(Open {
++         turn,
++         steps: if pressed.shift { -1 } else { 1 },
++         rows: None,
++         here: 0,
++         at: None,
++         shown: None,
++      });
++      OPEN.store(true, Ordering::Release);
++      drop(state);
++      let started = thread::Builder::new()
++         .name("plumecord-switcher".to_owned())
++         .spawn(move || {
++            phoenix_runtime::guard!("chat switcher", (), follow(turn, look));
++         });
++      if let Err(err) = started {
++         log::warn!("chat switcher: no thread: {err}");
++         close(&mut self::state());
++      }
++      return true;
++   }
++   let step = match key {
++      b"tab" => Some(if pressed.shift { -1 } else { 1 }),
++      b"down" => Some(1),
++      b"up" => Some(-1),
++      _ if opens => Some(if pressed.shift { -1 } else { 1 }),
++      _ => None,
++   };
++   if let Some(step) = step {
++      let shown = state.open.as_mut().is_some_and(|open| {
++         open.step(step);
++         open.shown.is_some()
++      });
++      drop(state);
++      redraw(shown);
++      return true;
++   }
++   let chosen = (key == b"enter")
++      .then(|| state.open.as_ref().and_then(Open::chosen))
++      .flatten();
++   let shown = close(&mut state);
++   drop(state);
++   redraw(shown);
++   if let Some(chat) = chosen {
++      go(chat);
++   }
++   key == b"enter" || key == b"escape"
++}
++
++impl Open {
++   fn fill(&mut self, rows: Vec<Row>, here: usize) {
++      let visited = visited(&rows);
++      let steps = if here > 0 || self.steps < 0 {
++         self.steps
++      } else {
++         self.steps - 1
++      };
++      self.at = (visited > here && self.steps != 0).then(|| turned(0, steps, visited));
++      self.here = here;
++      self.rows = Some(rows);
++   }
++
++   fn step(&mut self, step: i64) {
++      let Some(rows) = &self.rows else {
++         self.steps += step;
++         return;
++      };
++      let seen = self
++         .shown
++         .is_some_and(|since| since.elapsed() >= SEEN_AFTER);
++      let count = if seen { rows.len() } else { visited(rows) };
++      self.at = match self.at {
++         Some(at) => Some(turned(at, step, count.max(at + 1))),
++         None if count <= self.here => None,
++         None if step < 0 => Some(count - 1),
++         None => Some(self.here),
++      };
++   }
++
++   fn chosen(&self) -> Option<Chat> {
++      Some(self.rows.as_ref()?.get(self.at?)?.chat)
++   }
++}
++
++fn visited(rows: &[Row]) -> usize {
++   rows.iter().take_while(|row| row.visited).count()
++}
++
++fn turned(at: usize, step: i64, count: usize) -> usize {
++   let (Ok(at), Ok(count)) = (i64::try_from(at), i64::try_from(count)) else {
++      return 0;
++   };
++   if count == 0 {
++      return 0;
++   }
++   usize::try_from((at + step).rem_euclid(count)).unwrap_or(0)
++}
++
++fn follow(turn: u64, look: ChatSwitcher) {
++   let since = Instant::now();
++   let rows = match rows(look) {
++      Ok(rows) => rows,
++      Err(err) => {
++         log::warn!("chat switcher: {err}");
++         Vec::new()
++      },
++   };
++   {
++      let mut state = state();
++      let here = state.here();
++      let Some(open) = state.open.as_mut().filter(|open| open.turn == turn) else {
++         return;
++      };
++      let starts_here = rows
++         .first()
++         .is_some_and(|row| here.is_some_and(|here| here.channel == row.chat.channel));
++      let here = usize::from(starts_here);
++      if rows.len() <= here {
++         close(&mut state);
++         return;
++      }
++      open.fill(rows, here);
++      drop(state);
++   }
++   loop {
++      let held = jump_links::in_front().then(Os::keys_held).flatten();
++      let mut state = state();
++      let Some(open) = state.open.as_mut().filter(|open| open.turn == turn) else {
++         return;
++      };
++      let Some(held) = held else {
++         let shown = close(&mut state);
++         drop(state);
++         redraw(shown);
++         return;
++      };
++      if !held.ctrl {
++         let chosen = open.chosen();
++         let shown = close(&mut state);
++         drop(state);
++         redraw(shown);
++         if let Some(chat) = chosen {
++            go(chat);
++         }
++         return;
++      }
++      let shows = open.shown.is_none() && since.elapsed() >= SHOWS_AFTER;
++      if shows {
++         open.shown = Some(Instant::now());
++      }
++      drop(state);
++      redraw(shows);
++      thread::sleep(POLL);
++   }
++}
++
++impl State {
++   fn here(&self) -> Option<Chat> {
++      self
++         .headed
++         .filter(|(_, since)| since.elapsed() < ON_THE_WAY)
++         .map(|(chat, _)| chat)
++         .or_else(in_front)
++   }
++}
++
++fn go(chat: Chat) {
++   {
++      let mut state = state();
++      if state.here() == Some(chat) {
++         return;
++      }
++      state.headed = Some((chat, Instant::now()));
++      visit(&mut state.recent, chat);
++   }
++   let server = chat
++      .guild
++      .map_or_else(|| "@me".to_owned(), |server| server.to_string());
++   jump_links::go(&format!(
++      "https://discord.com/channels/{server}/{}",
++      chat.channel
++   ));
++}
++
++fn rows(look: ChatSwitcher) -> Result<Vec<Row>, StoreError> {
++   let files = phoenix_runtime::state()
++      .ok_or(StoreError::NotStarted)?
++      .files_dir();
++   let database = store::database(&files)?;
++   let mut chats = state().recent.clone();
++   let opened = chats.len();
++   for row in store::query(&database, NEWEST, &[])?.rows {
++      let Some(channel) = row.first().and_then(id) else {
++         continue;
++      };
++      if chats.iter().all(|chat| chat.channel != channel) {
++         chats.push(Chat {
++            guild: None,
++            channel,
++         });
++      }
++   }
++   let own = private_names::given();
++   let mut rows = Vec::new();
++   for (index, chat) in chats.into_iter().enumerate() {
++      if look.dms_only && chat.guild.is_some() || crate::dm_order::hides(chat.channel) {
++         continue;
++      }
++      if let Some(row) = row(&database, chat, index < opened, &own)? {
++         rows.push(row);
++      }
++      if rows.len() == ROWS {
++         break;
++      }
++   }
++   Ok(rows)
++}
++
++fn id(cell: &Cell) -> Option<u64> {
++   number(cell).or_else(|| cell.text()?.parse().ok())
++}
++
++fn row(
++   database: &Path,
++   chat: Chat,
++   visited: bool,
++   own: &std::collections::BTreeMap<u64, String>,
++) -> Result<Option<Row>, StoreError> {
++   let Some(found) = forward_source::chat(database, chat.guild, chat.channel)? else {
++      return Ok(None);
++   };
++   if matches!(found.kind, VOICE | STAGE) {
++      return Ok(None);
++   }
++   let mut named = found.named;
++   if found.kind == DM
++      && let Some(name) = found.other.and_then(|person| own.get(&person))
++   {
++      named.name.clone_from(name);
++   }
++   let mut place = None;
++   if let Some(guild) = chat.guild {
++      let Some(server) = forward_source::server_named(database, guild)? else {
++         return Ok(None);
++      };
++      place = Some(server.name);
++      named.mark = server.mark;
++   }
++   Ok(Some(Row {
++      chat,
++      named,
++      place,
++      visited,
++      waiting: waiting(database, chat)?,
++   }))
++}
++
++fn waiting(database: &Path, chat: Chat) -> Result<Waiting, StoreError> {
++   let channel = format!("{:020}", chat.channel);
++   let key = format!("{:020}:{channel}", chat.guild.unwrap_or(0));
++   let found = store::query(database, WAITING, &[key, channel])?;
++   Ok(found.rows.first().map_or_else(Waiting::default, |row| {
++      Waiting {
++         mentions: row.first().and_then(number).unwrap_or(0),
++         unread:   row.get(1).and_then(number) == Some(1),
++      }
++   }))
++}
++
++unsafe fn pick_press(
++   data: *const u8,
++   event: *mut u8,
++   phase: u8,
++   hitbox: *const c_void,
++   window: *const c_void,
++   app: *mut u8,
++) {
++   phoenix_runtime::guard!("chat switcher: press", (), {
++      if phase == modal::PHASE_BUBBLE
++         && crate::double_click::primary_press(event.cast())
++         && modal::hovered(hitbox, window)
++      {
++         // SAFETY: GPUI hands a mouse listener its live app.
++         unsafe { modal::stop_propagation(app) };
++         let mut state = state();
++         let chosen = state
++            .open
++            .as_ref()
++            .and_then(|open| Some(open.rows.as_ref()?.get(data.addr().checked_sub(1)?)?.chat));
++         let shown = close(&mut state);
++         drop(state);
++         redraw(shown);
++         if let Some(chat) = chosen {
++            go(chat);
++         }
++      }
++   });
++}
++
++unsafe fn beside_press(
++   _data: *const u8,
++   _event: *mut u8,
++   phase: u8,
++   hitbox: *const c_void,
++   window: *const c_void,
++   app: *mut u8,
++) {
++   phoenix_runtime::guard!("chat switcher: beside", (), {
++      if phase == modal::PHASE_BUBBLE && modal::hovered(hitbox, window) {
++         // SAFETY: GPUI hands a mouse listener its live app.
++         unsafe { modal::stop_propagation(app) };
++         let shown = close(&mut state());
++         redraw(shown);
++      }
++   });
++}
++
++pub fn build() -> Option<RawDiv> {
++   const FLEX: u8 = 1;
++   const CENTER: u8 = 4;
++   if !OPEN.load(Ordering::Acquire) {
++      return None;
++   }
++   let state = state();
++   let open = state.open.as_ref().filter(|open| open.shown.is_some())?;
++   let rows = open.rows.as_ref()?;
++   let palette = sunbird_palette();
++   let muted = color_to_hsla(palette.text_muted, None);
++   let mut card = gpui::dialog_stack(0.0)?;
++   gpui::style_div(&mut card, |s| {
++      s.length(s.at.size[0], zoomed(WIDTH));
++      s.length(s.at.max_size[0], gpui::fraction(MOST_WIDE));
++      s.lengths(&s.at.padding, zoomed(PADDING));
++      s.lengths(&s.at.corner_radii, zoomed(RADIUS));
++      s.lengths(&s.at.border_widths, gpui_px(1.0));
++      s.hsla(s.at.border_color, color_to_hsla(palette.border, None));
++      s.solid_background(color_to_hsla(palette.bg_toast, None));
++   });
++   for (index, row) in rows.iter().enumerate() {
++      card = gpui::push_div(card, line(index, row, Some(index) == open.at)?);
++   }
++   let words = if open.at.is_some() { HINT } else { NO_PICK };
++   let mut hint = one_line(words, PLACE, None, muted)?;
++   gpui::style_div(&mut hint, |s| {
++      s.length(s.at.padding[0], zoomed(8.0));
++      s.length(s.at.padding[1], zoomed(ROW_PADDING));
++      s.length(s.at.padding[2], zoomed(4.0));
++      s.length(s.at.padding[3], zoomed(ROW_PADDING));
++   });
++   card = gpui::push_div(card, hint);
++   drop(state);
++   modal::swallow_presses(&mut card);
++   let mut over = gpui::raw_div()?;
++   gpui::style_div(&mut over, |s| {
++      s.set(s.at.position, gpui::POSITION_ABSOLUTE);
++      s.lengths(&s.at.inset, gpui_px(0.0));
++      s.lengths(&s.at.size, gpui::W_FULL);
++      s.set(s.at.display, FLEX);
++      s.set(s.at.align_items, CENTER);
++      s.set(s.at.justify_content, CENTER);
++   });
++   modal::cover(&mut over);
++   modal::listen_mouse_down(&mut over, std::ptr::dangling_mut(), &BESIDE);
++   Some(gpui::push_div(over, card))
++}
++
++fn line(index: usize, row: &Row, chosen: bool) -> Option<RawDiv> {
++   let palette = sunbird_palette();
++   let muted = color_to_hsla(palette.text_muted, None);
++   let strong = color_to_hsla(palette.strong, None);
++   let mut line = gpui::dialog_row(ROW_GAP, false)?;
++   gpui::style_div(&mut line, |s| {
++      s.length(s.at.size[1], zoomed(ROW));
++      s.length(s.at.padding[1], zoomed(ROW_PADDING));
++      s.length(s.at.padding[3], zoomed(ROW_PADDING));
++      s.lengths(&s.at.corner_radii, zoomed(ROW_RADIUS));
++      s.set(s.at.mouse_cursor, gpui::CURSOR_POINTING_HAND);
++      if chosen {
++         s.solid_background(forward_source::token(
++            "interactive-background-selected",
++            color_to_hsla(palette.icon_over, None),
++         ));
++      }
++   });
++   if !chosen {
++      gpui::hover_background(
++         &mut line,
++         &format!("plumecord-switcher-{index}"),
++         color_to_hsla(palette.row_over, None),
++      );
++   }
++   modal::listen_mouse_down(
++      &mut line,
++      std::ptr::without_provenance_mut(index + 1),
++      &PICK,
++   );
++   let mut picture = picture(&row.named.mark, muted, strong)?;
++   if !gpui::push_any(&mut line, &mut picture) {
++      return None;
++   }
++   let mut words = gpui::dialog_stack(0.0)?;
++   gpui::style_div(&mut words, |s| {
++      s.length(s.at.min_size[0], gpui_px(0.0));
++      s.float(s.at.flex_shrink, 1.0);
++      if let Some(field) = s.at.flex_grow {
++         s.float(field, 1.0);
++      }
++   });
++   let waits = row.waiting.unread || row.waiting.mentions > 0;
++   let ink = if chosen || waits {
++      strong
++   } else {
++      color_to_hsla(palette.text, None)
++   };
++   let weight = if waits { 600.0 } else { 500.0 };
++   words = gpui::push_div(words, one_line(&row.named.name, NAME, Some(weight), ink)?);
++   if let Some(place) = &row.place {
++      words = gpui::push_div(words, one_line(place, PLACE, None, muted)?);
++   }
++   line = gpui::push_div(line, words);
++   if waits {
++      line = gpui::push_div(line, unread(row.waiting.mentions, strong)?);
++   }
++   Some(line)
++}
++
++fn unread(mentions: u64, strong: [f32; 4]) -> Option<RawDiv> {
++   const FLEX: u8 = 1;
++   const CENTER: u8 = 4;
++   const WHITE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
++   let mut mark = gpui::raw_div()?;
++   if mentions == 0 {
++      gpui::style_div(&mut mark, |s| {
++         s.lengths(&s.at.size, zoomed(DOT));
++         s.lengths(&s.at.corner_radii, zoomed(DOT / 2.0));
++         s.float(s.at.flex_shrink, 0.0);
++         s.solid_background(strong);
++      });
++      return Some(mark);
++   }
++   let count = if mentions > MOST_COUNTED {
++      format!("{MOST_COUNTED}+")
++   } else {
++      mentions.to_string()
++   };
++   gpui::style_div(&mut mark, |s| {
++      s.length(s.at.size[1], zoomed(BADGE));
++      s.length(s.at.min_size[0], zoomed(BADGE));
++      s.length(s.at.padding[1], zoomed(BADGE_SIDE));
++      s.length(s.at.padding[3], zoomed(BADGE_SIDE));
++      s.lengths(&s.at.corner_radii, zoomed(BADGE / 2.0));
++      s.float(s.at.flex_shrink, 0.0);
++      s.set(s.at.display, FLEX);
++      s.set(s.at.align_items, CENTER);
++      s.set(s.at.justify_content, CENTER);
++      s.solid_background(forward_source::token(
++         "status-danger",
++         color_to_hsla(sunbird_palette().danger, None),
++      ));
++   });
++   Some(gpui::push_div(
++      mark,
++      one_line(&count, PLACE, Some(600.0), WHITE)?,
++   ))
++}
++
++fn one_line(
++   text: &str,
++   [size, height]: [f32; 2],
++   weight: Option<f32>,
++   color: [f32; 4],
++) -> Option<RawDiv> {
++   let mut div = gpui::raw_div()?;
++   gpui::style_div(&mut div, |s| {
++      s.length(s.at.font_size, zoomed(size));
++      s.length(s.at.line_height, zoomed(height));
++      s.hsla(s.at.text_color, color);
++      s.length(s.at.min_size[0], gpui_px(0.0));
++      s.one_line();
++      if let Some((field, weight)) = s.at.font_weight.zip(weight) {
++         s.float(field, weight);
++      }
++   });
++   let mut text = gpui::str_to_any(text)?;
++   gpui::push_any(&mut div, &mut text).then_some(div)
++}
++
++fn picture(mark: &Mark, muted: [f32; 4], strong: [f32; 4]) -> Option<RawAnyElement> {
++   const FLEX: u8 = 1;
++   const CENTER: u8 = 4;
++   let (mut inside, round) = match mark {
++      Mark::Picture { address, round } => {
++         let radius = if *round { PICTURE / 2.0 } else { SERVER_RADIUS };
++         let address = address.replace("size=40", "size=80");
++         if let Some(image) = gpui::dialog_image(&address, PICTURE, PICTURE, radius) {
++            return Some(image);
++         }
++         (gpui::svg_any("icons/At.svg", zoomed(ICON), muted)?, *round)
++      },
++      Mark::Icon(path) => (gpui::svg_any(path, zoomed(ICON), muted)?, true),
++      Mark::Letters(letters) => {
++         let letters: String = letters.chars().take(3).collect();
++         let words = one_line(&letters, PLACE, Some(600.0), strong)?;
++         (gpui::div_any(words)?, false)
++      },
++   };
++   let mut tile = gpui::raw_div()?;
++   gpui::style_div(&mut tile, |s| {
++      s.lengths(&s.at.size, zoomed(PICTURE));
++      s.float(s.at.flex_shrink, 0.0);
++      s.set(s.at.display, FLEX);
++      s.set(s.at.align_items, CENTER);
++      s.set(s.at.justify_content, CENTER);
++      let radius = if round { PICTURE / 2.0 } else { SERVER_RADIUS };
++      s.lengths(&s.at.corner_radii, zoomed(radius));
++      s.solid_background(color_to_hsla(sunbird_palette().field, None));
++   });
++   if !gpui::push_any(&mut tile, &mut inside) {
++      return None;
++   }
++   gpui::div_any(tile)
++}
+diff --git a/crates/runtime-desktop/src/gpui/key_field.rs b/crates/runtime-desktop/src/gpui/key_field.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3b99bbcf0eeb334ed7866af1e714abb2f633d3c2
+--- /dev/null
++++ b/crates/runtime-desktop/src/gpui/key_field.rs
+@@ -0,0 +1,182 @@
++use std::{
++   sync::{
++      Arc,
++      Mutex,
++      MutexGuard,
++      PoisonError,
++      atomic::{
++         AtomicBool,
++         AtomicU64,
++         Ordering,
++      },
++   },
++   time::Duration,
++};
++
++use phoenix_runtime::{
++   Chosen,
++   Control,
++   KeyAction,
++   Setting,
++   ShortcutSpec,
++};
++
++use super::{
++   Action,
++   BtnSize,
++   BtnVariant,
++   Builder,
++   ROW_TEXT_PX,
++   RawDiv,
++};
++use crate::modal::OnPress;
++
++const PLUGIN: &str = "command-palette";
++const PREFIX: &str = "keys-";
++const BUTTON_GAP: f32 = 8.0;
++const ASKS: &str = "Press Ctrl or Alt with another key, Esc stops";
++const WITHOUT: &str = "Hold Ctrl or Alt with it";
++const ODD: &str = "That key doesn't work here";
++
++const WAITS: Duration = Duration::from_secs(10);
++
++static TURN: AtomicU64 = AtomicU64::new(0);
++static LISTENS: AtomicBool = AtomicBool::new(false);
++static STATE: Mutex<State> = Mutex::new(State {
++   listens: None,
++   refused: None,
++});
++
++struct State {
++   listens: Option<KeyAction>,
++   refused: Option<(KeyAction, String)>,
++}
++
++fn state() -> MutexGuard<'static, State> {
++   STATE.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++fn listen(action: Option<KeyAction>, refused: Option<(KeyAction, String)>) {
++   let turn = TURN.fetch_add(1, Ordering::AcqRel) + 1;
++   *state() = State {
++      listens: action,
++      refused,
++   };
++   LISTENS.store(action.is_some(), Ordering::Release);
++   crate::settings::refresh();
++   if action.is_some() {
++      std::thread::spawn(move || {
++         std::thread::sleep(WAITS);
++         if TURN.load(Ordering::Acquire) == turn {
++            listen(None, None);
++         }
++      });
++   }
++}
++
++fn save(action: KeyAction, keys: String) {
++   let key = format!("{PREFIX}{}", action.name());
++   phoenix_runtime::off_thread::later(move || {
++      phoenix_runtime::set_setting(PLUGIN, &key, Chosen::Text(keys));
++      crate::settings::refresh();
++   });
++}
++
++pub fn listens() -> bool {
++   LISTENS.load(Ordering::Acquire)
++}
++
++pub fn takes_key(keys: &ShortcutSpec, platform: bool) -> bool {
++   if !listens() {
++      return false;
++   }
++   let Some(action) = state().listens else {
++      return false;
++   };
++   if !crate::modal::settings_may_cover() {
++      listen(None, None);
++      return false;
++   }
++   if &*keys.key == "escape" {
++      listen(None, None);
++      return true;
++   }
++   if platform || !(keys.ctrl || keys.alt) {
++      listen(None, Some((action, WITHOUT.to_owned())));
++      return false;
++   }
++   let refused = if ShortcutSpec::parse(&keys.label()).as_ref() == Some(keys) {
++      crate::own_keys::problem(keys, action)
++   } else {
++      Some(ODD.to_owned())
++   };
++   if let Some(why) = refused {
++      listen(Some(action), Some((action, why)));
++   } else {
++      listen(None, None);
++      save(action, keys.label());
++   }
++   true
++}
++
++pub(super) fn block(b: &Builder, plugin: &str, setting: &Setting) -> Option<RawDiv> {
++   let Control::Text(value) = &setting.control else {
++      return None;
++   };
++   if plugin != PLUGIN {
++      return None;
++   }
++   let action = KeyAction::named(setting.key.strip_prefix(PREFIX)?)?;
++   let (listens, refused) = {
++      let state = state();
++      let refused = state
++         .refused
++         .as_ref()
++         .filter(|(at, _)| *at == action)
++         .map(|(_, why)| why.clone());
++      (state.listens == Some(action), refused)
++   };
++   let keys = ShortcutSpec::parse(value);
++   let mut text = b.v_stack(4.0);
++   text = b.push_div(text, b.row_title(&setting.title)?);
++   if let Some(why) = refused {
++      text = b.push_div(text, b.text_line(&why, b.theme.danger, ROW_TEXT_PX)?);
++   } else if listens {
++      text = b.push_div(text, b.text_line(ASKS, b.theme.muted, ROW_TEXT_PX)?);
++   }
++   let id = format!("plumecord-keys-{}", action.name());
++   let mut buttons = b.h_row(BUTTON_GAP, false);
++   if keys.is_some() && !listens {
++      let clear: OnPress = Arc::new(move || {
++         listen(None, None);
++         save(action, String::new());
++      });
++      buttons = b.push_button(
++         buttons,
++         &format!("{id}-clear"),
++         "Remove",
++         BtnVariant::Secondary,
++         BtnSize::Medium,
++         Action::Press(clear),
++      );
++   }
++   let label = if listens {
++      "Press keys".to_owned()
++   } else {
++      keys.map_or_else(|| "Set keys".to_owned(), |keys| keys.label())
++   };
++   let turn: OnPress = Arc::new(move || listen((!listens).then_some(action), None));
++   buttons = b.push_button(
++      buttons,
++      &id,
++      &label,
++      if listens {
++         BtnVariant::Primary
++      } else {
++         BtnVariant::Secondary
++      },
++      BtnSize::Medium,
++      Action::Press(turn),
++   );
++   Some(b.setting_row(text, buttons))
++}
+diff --git a/crates/runtime-desktop/src/gpui_shortcuts.rs b/crates/runtime-desktop/src/gpui_shortcuts.rs
+index d99ea5ce5e1f04ed2289f6439b666313732255d8..56e41e4fad9ae96f29352130e2bf8e071219445b 100644
+--- a/crates/runtime-desktop/src/gpui_shortcuts.rs
++++ b/crates/runtime-desktop/src/gpui_shortcuts.rs
+@@ -10,6 +10,7 @@ use std::{
+       PoisonError,
+       atomic::{
+          AtomicU8,
++         AtomicU64,
+          Ordering,
+       },
+    },
+@@ -28,6 +29,7 @@ static ORIGINAL: OnceLock<Dispatch> = OnceLock::new();
+ static DROP_EVENT: OnceLock<DropEvent> = OnceLock::new();
+ static KEY_DOWN: OnceLock<KeyDown> = OnceLock::new();
+ static AFTER: Mutex<&[&[u8; 1]]> = Mutex::new(&[]);
++static PRESSED: AtomicU64 = AtomicU64::new(0);
+ static CAME: AtomicU8 = AtomicU8::new(WAITS);
+ const WAITS: u8 = 0;
+ const IGNORED: u8 = 1;
+@@ -165,6 +167,11 @@ pub fn escape_after_input(then: fn(usize), about: usize) {
+    }
+ }
+ 
++#[cfg(windows)]
++pub fn wake() {
++   nudge::post();
++}
++
+ #[cfg(windows)]
+ mod nudge {
+    const WM_MOUSEMOVE: u32 = 0x0200;
+@@ -180,7 +187,10 @@ mod nudge {
+    pub fn post() {
+       // SAFETY: only reads which window of this thread is active.
+       let window = match unsafe { GetActiveWindow() } {
+-         0 => crate::glass::main_window(),
++         0 => match crate::glass::main_window() {
++            0 => crate::os::Os::front_window(),
++            main => main,
++         },
+          active => active,
+       };
+       let mut at = [0; 2];
+@@ -203,6 +213,16 @@ mod nudge {
+    }
+ }
+ 
++#[cfg(windows)]
++pub fn waits() -> bool {
++   CAME.load(Ordering::Acquire) == WAITS
++}
++
++#[cfg(windows)]
++pub fn forget_waiting() {
++   *AFTER.lock().unwrap_or_else(PoisonError::into_inner) = &[];
++}
++
+ pub fn came_of_it() -> &'static str {
+    match CAME.load(Ordering::Acquire) {
+       WAITS => "its shortcut still waits for an input",
+@@ -250,6 +270,11 @@ unsafe fn backspace_input(window: *const c_void, event: *const u8, layout: &KeyD
+    }
+ }
+ 
++pub fn pressed_within(ms: u64) -> bool {
++   let at = PRESSED.load(Ordering::Relaxed);
++   at != 0 && crate::gpui::now_ms().saturating_sub(at) < ms
++}
++
+ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool, bool) {
+    let original = *ORIGINAL.wait();
+    let layout = KEY_DOWN.wait();
+@@ -286,6 +311,7 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
+    });
+    // SAFETY: the locator validated the live PlatformInput tag and key-down fields.
+    if !event.is_null() && unsafe { event.cast::<u32>().read_unaligned() } == layout.tag {
++      PRESSED.store(crate::gpui::now_ms().max(1), Ordering::Relaxed);
+       // SAFETY: key-down owns the string and five modifier bytes at these offsets.
+       let (ptr, len, control, alt, shift, platform, held) = unsafe {
+          (
+@@ -308,6 +334,47 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
+       };
+       let bare = !ctrl && alt == 0 && shift == 0 && !extra_modifier;
+       #[cfg(windows)]
++      if !ptr.is_null()
++         && (crate::gpui::key_field::listens() || crate::own_keys::wants_any())
++         && phoenix_runtime::guard!("shortcuts: own keys", false, {
++            // SAFETY: the key string owns len live bytes until the event is dropped.
++            let key = unsafe { std::slice::from_raw_parts(ptr, len) };
++            std::str::from_utf8(key).is_ok_and(|key| {
++               let keys = phoenix_runtime::ShortcutSpec {
++                  key: key.to_ascii_lowercase().into(),
++                  ctrl,
++                  shift: shift != 0,
++                  alt: alt != 0,
++               };
++               crate::gpui::key_field::takes_key(&keys, extra_modifier)
++                  || !extra_modifier && !alt_gr() && crate::own_keys::takes(&keys, held != 0)
++            })
++         })
++      {
++         // SAFETY: this call takes ownership of the same input the original would drop.
++         unsafe { (DROP_EVENT.wait())(event) };
++         return (false, true);
++      }
++      #[cfg(windows)]
++      if !ptr.is_null()
++         && phoenix_runtime::guard!("shortcuts: chat switcher", false, {
++            crate::chat_switcher::takes_key(
++               // SAFETY: the key string owns len live bytes until the event is dropped.
++               unsafe { std::slice::from_raw_parts(ptr, len) },
++               crate::chat_switcher::Pressed {
++                  ctrl,
++                  shift: shift != 0,
++                  other: alt != 0 || extra_modifier,
++               },
++               held != 0,
++            )
++         })
++      {
++         // SAFETY: this call takes ownership of the same input the original would drop.
++         unsafe { (DROP_EVENT.wait())(event) };
++         return (false, true);
++      }
++      #[cfg(windows)]
+       if !ptr.is_null()
+          && phoenix_runtime::guard!("shortcuts: over the chat", false, unsafe {
+             // SAFETY: the key string owns len live bytes until the event is
+@@ -459,6 +526,13 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
+       unsafe { escape(window, app) };
+       then(about);
+    }
++   #[cfg(windows)]
++   if !outer {
++      // SAFETY: this dispatcher's window and app stay live until it returns.
++      phoenix_runtime::guard!("shortcuts: cards", (), unsafe {
++         crate::cards::input_done(window, app);
++      });
++   }
+    crate::double_click::pane::run_queued(window, app.cast());
+    result
+ }
+diff --git a/crates/runtime-desktop/src/message_alerts.rs b/crates/runtime-desktop/src/message_alerts.rs
+index 7e7fb13d06829ce7e49166ad66e2d9268a6f910c..ae5d6d3f93cbc93506cbe18e4ff3739e639703ee 100644
+--- a/crates/runtime-desktop/src/message_alerts.rs
++++ b/crates/runtime-desktop/src/message_alerts.rs
+@@ -13,6 +13,7 @@ use std::{
+ 
+ use phoenix_hook::image::Image;
+ use phoenix_runtime::message_alerts;
++use phoenix_sigs::locate::alerts::Cards;
+ 
+ type AlertFn = unsafe extern "C" fn(*mut u8, u64, u64, usize, usize, usize) -> *mut u8;
+ type SoundFn = unsafe extern "C" fn(*mut u8, *const u8, usize, usize) -> *mut u8;
+@@ -25,6 +26,7 @@ const NONE: usize = usize::MAX;
+ static ALERT: OnceLock<AlertFn> = OnceLock::new();
+ static SOUND: OnceLock<SoundFn> = OnceLock::new();
+ static TITLE: OnceLock<TitleFn> = OnceLock::new();
++static CARDS: OnceLock<Cards> = OnceLock::new();
+ static SOUND_AT: AtomicUsize = AtomicUsize::new(0);
+ static QUIET: AtomicBool = AtomicBool::new(false);
+ static TITLED: AtomicBool = AtomicBool::new(false);
+@@ -97,6 +99,12 @@ fn install_sound(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    if let Some(original) = original {
+       let _ = SOUND.set(original);
+       log::info!("message alerts: hooked the sound @ {:#x}", found.site);
++      match crate::located::MESSAGE_CARDS.get(ix) {
++         Ok(cards) => {
++            let _ = CARDS.set(cards);
++         },
++         Err(err) => log::warn!("message alerts: {err}, no messages as cards"),
++      }
+    }
+ }
+ 
+@@ -116,6 +124,11 @@ pub fn sound_ready() -> bool {
+    SOUND.get().is_some()
+ }
+ 
++#[cfg(windows)]
++pub fn cards_ready() -> bool {
++   sound_ready() && CARDS.get().is_some()
++}
++
+ pub fn title_ready() -> bool {
+    TITLE.get().is_some()
+ }
+@@ -150,6 +163,9 @@ unsafe extern "C" fn sound(
+    let original = *SOUND.wait();
+    let quiet = QUIET.load(Ordering::Acquire) && MESSAGE.get().is_some_and(message_alerts::quiet);
+    if !quiet {
++      #[cfg(windows)]
++      // SAFETY: the outcome of this very call.
++      let by_windows = if unsafe { carded(outcome) } { 0 } else { by_windows };
+       // SAFETY: forwards the call's own arguments.
+       return unsafe { original(out, outcome, by_windows, app) };
+    }
+@@ -162,6 +178,31 @@ unsafe extern "C" fn sound(
+    unsafe { original(out, silent.as_ptr().cast(), by_windows, app) }
+ }
+ 
++/// # Safety
++///
++/// `outcome` is the live outcome the alert made and reads again later.
++#[cfg(windows)]
++unsafe fn carded(outcome: *const u8) -> bool {
++   const YES: u8 = 1;
++   let (Some(cards), Some(message)) = (CARDS.get(), MESSAGE.get()) else {
++      return false;
++   };
++   // SAFETY: the locator read both flags off the alert's own reads of this
++   // outcome, which lies in its frame.
++   let notified = unsafe { outcome.add(cards.notified).read() } == YES;
++   let shown = notified
++      && crate::message_cards::wanted()
++      && phoenix_runtime::guard!("message alerts: card", false, {
++         crate::message_cards::show(message)
++      });
++   if shown {
++      // SAFETY: as above. The alert owns the outcome in its frame and reads the
++      // flag from there after this call.
++      unsafe { outcome.cast_mut().add(cards.post).write(0) };
++   }
++   shown
++}
++
+ unsafe extern "C" fn title(out: *mut u8, ptr: *const u8, len: usize) -> *mut u8 {
+    let original = *TITLE.wait();
+    let titled = TITLED
+diff --git a/crates/runtime-desktop/src/message_cards.rs b/crates/runtime-desktop/src/message_cards.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f90f9049a1dae17ce7637a427973226afbe21ca4
+--- /dev/null
++++ b/crates/runtime-desktop/src/message_cards.rs
+@@ -0,0 +1,691 @@
++use std::{
++   ffi::c_void,
++   path::Path,
++   sync::{
++      Condvar,
++      Mutex,
++      MutexGuard,
++      Once,
++      PoisonError,
++      atomic::{
++         AtomicBool,
++         AtomicU64,
++         Ordering,
++      },
++   },
++   thread,
++   time::{
++      Duration,
++      Instant,
++   },
++};
++
++use phoenix_runtime::{
++   MessageCards,
++   alerts,
++   markup::{
++      self,
++      Clock,
++      Server,
++   },
++   message_alerts::{
++      self,
++      Card,
++   },
++   private_names,
++   store,
++};
++
++use crate::{
++   forward_source,
++   gpui::{
++      self,
++      RawDiv,
++      RcFnVtbl,
++      gpui_px,
++      zoomed,
++   },
++   jump_links,
++   mana_theme::{
++      color_to_hsla,
++      sunbird_palette,
++   },
++   mention_icons,
++   modal,
++   music::pointer,
++};
++
++const MOST: usize = 3;
++const WIDTH: f32 = 400.0;
++const MOST_WIDE: f32 = 0.9;
++const PADDING: f32 = 12.0;
++const RADIUS: f32 = 10.0;
++const BETWEEN: f32 = 8.0;
++const SIDE: f32 = 16.0;
++const TOP: f32 = 52.0;
++const BOTTOM: f32 = 88.0;
++const PICTURE: f32 = 40.0;
++const PICTURE_GAP: f32 = 12.0;
++const CROSS: f32 = 16.0;
++const NAME: [f32; 2] = [14.0, 18.0];
++const PLACE: [f32; 2] = [12.0, 16.0];
++const TEXT: [f32; 2] = [14.0, 18.0];
++const LINES: u16 = 2;
++const LOOKS: Duration = Duration::from_millis(250);
++const LONGEST: usize = 240;
++const HIDDEN: &str = "New message";
++const SPOILER: &str = "(spoiler)";
++const SPOILER_MARK: &str = "||";
++
++const NICKNAME: &str =
++   "SELECT json_extract(CAST(v AS TEXT), '$.nickname') FROM relationships WHERE k = ? LIMIT 1";
++
++static OPEN: RcFnVtbl = RcFnVtbl::zst(open_press as *const c_void);
++static CLOSE: RcFnVtbl = RcFnVtbl::zst(close_press as *const c_void);
++static MOVE: RcFnVtbl = RcFnVtbl::zst(on_move as *const c_void);
++static ON: AtomicBool = AtomicBool::new(false);
++static ANY: AtomicBool = AtomicBool::new(false);
++static NEXT: AtomicU64 = AtomicU64::new(1);
++static WAKE: Condvar = Condvar::new();
++static STATE: Mutex<State> = Mutex::new(State {
++   look:  None,
++   cards: Vec::new(),
++   under: None,
++});
++
++struct State {
++   look:  Option<MessageCards>,
++   cards: Vec<Shown>,
++   under: Option<[f32; 4]>,
++}
++
++impl State {
++   fn start_over(&mut self) {
++      if let Some(look) = self.look {
++         let until = Instant::now() + Duration::from_secs(look.seconds.into());
++         for card in &mut self.cards {
++            card.until = until;
++         }
++      }
++   }
++}
++
++#[derive(Clone)]
++struct Shown {
++   id:      u64,
++   channel: u64,
++   link:    String,
++   picture: Option<String>,
++   name:    String,
++   place:   Option<String>,
++   text:    Option<String>,
++   until:   Instant,
++}
++
++fn state() -> MutexGuard<'static, State> {
++   STATE.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++pub fn ready() -> bool {
++   crate::message_alerts::cards_ready()
++      && crate::notices::ready()
++      && gpui::img_ready()
++      && gpui::svg_ready()
++      && gpui::supports_push_any()
++      && modal::listens_mouse_down()
++}
++
++pub fn wanted() -> bool {
++   ON.load(Ordering::Acquire)
++}
++
++pub fn hold(look: Option<MessageCards>) {
++   let mut state = state();
++   if state.look == look {
++      return;
++   }
++   state.look = look;
++   ON.store(look.is_some(), Ordering::Release);
++   let gone = look.is_none() && !state.cards.is_empty();
++   if gone {
++      state.cards.clear();
++      state.under = None;
++      ANY.store(false, Ordering::Release);
++   }
++   drop(state);
++   if gone || ANY.load(Ordering::Acquire) {
++      modal::refresh_overlays();
++   }
++}
++
++pub fn show(message: u64) -> bool {
++   let front = crate::over_chat::front_of_ours();
++   if front.is_none()
++      || front != Some(crate::glass::main_window())
++      || message_alerts::quiet(message)
++   {
++      return false;
++   }
++   let Some(card) = message_alerts::card(message) else {
++      return false;
++   };
++   thread::Builder::new()
++      .name("plumecord-card".to_owned())
++      .spawn(move || {
++         phoenix_runtime::guard!("message cards", (), put(message, &card));
++      })
++      .inspect_err(|err| log::warn!("message cards: no thread: {err}"))
++      .is_ok()
++}
++
++fn put(message: u64, card: &Card) {
++   static EXPIRES: Once = Once::new();
++   let mut shown = if alerts::may_stream() {
++      Shown {
++         id:      0,
++         channel: card.channel,
++         link:    String::new(),
++         picture: None,
++         name:    HIDDEN.to_owned(),
++         place:   None,
++         text:    None,
++         until:   Instant::now(),
++      }
++   } else {
++      filled(card)
++   };
++   shown.id = NEXT.fetch_add(1, Ordering::Relaxed);
++   shown.link = jump_links::link(card.guild, card.channel, message);
++   let mut state = state();
++   let Some(look) = state.look else {
++      return;
++   };
++   shown.until = Instant::now() + Duration::from_secs(look.seconds.into());
++   state.cards.retain(|other| other.channel != shown.channel);
++   state.cards.push(shown);
++   let extra = state.cards.len().saturating_sub(MOST);
++   state.cards.drain(..extra);
++   ANY.store(true, Ordering::Release);
++   drop(state);
++   EXPIRES.call_once(|| {
++      let started = thread::Builder::new()
++         .name("plumecord-cards".to_owned())
++         .spawn(expire);
++      if let Err(err) = started {
++         log::warn!("message cards: cards stay until closed: {err}");
++      }
++   });
++   WAKE.notify_one();
++   modal::refresh_overlays();
++}
++
++fn filled(card: &Card) -> Shown {
++   let database =
++      phoenix_runtime::state().and_then(|state| store::database(&state.files_dir()).ok());
++   let database = database.as_deref();
++   let name = private_names::given()
++      .remove(&card.author)
++      .or_else(|| {
++         card
++            .guild
++            .is_none()
++            .then(|| nickname(database?, card.author))
++            .flatten()
++      })
++      .unwrap_or_else(|| card.name.clone());
++   Shown {
++      id: 0,
++      channel: card.channel,
++      link: String::new(),
++      picture: mention_icons::avatar(card.author, card.avatar.as_deref(), None)
++         .map(|address| address.replace("size=40", "size=80")),
++      name,
++      place: database.and_then(|database| place(database, card)),
++      text: text(card),
++      until: Instant::now(),
++   }
++}
++
++fn nickname(database: &Path, user: u64) -> Option<String> {
++   store::query(database, NICKNAME, &[format!("{user:020}")])
++      .ok()?
++      .rows
++      .first()?
++      .first()?
++      .text()
++      .filter(|name| !name.is_empty())
++      .map(str::to_owned)
++}
++
++fn place(database: &Path, card: &Card) -> Option<String> {
++   const GROUP: u64 = 3;
++   let chat = forward_source::chat(database, card.guild, card.channel).ok()??;
++   match card.guild {
++      Some(guild) => {
++         let server = forward_source::server_named(database, guild).ok()??;
++         Some(format!("#{}, {}", chat.named.name, server.name))
++      },
++      None => (chat.kind == GROUP).then_some(chat.named.name),
++   }
++}
++
++fn covered(content: &str) -> String {
++   const MARKS: [char; 5] = ['*', '_', '~', '[', '\n'];
++   if content.contains(MARKS) && !one_block(content) {
++      return all_covered(content);
++   }
++   let mut shown = String::with_capacity(content.len());
++   let mut at = 0;
++   while let Some(next) = content[at..].find(['`', '|']).map(|next| at + next) {
++      let run = run_at(content, next);
++      let clear = stands_free(&content[..next]);
++      let end = if content[next..].starts_with('`') {
++         code_after(content, next + run, run).filter(|_| clear)
++      } else if run == 1 {
++         Some(next + run)
++      } else {
++         spoiler_after(content, next + run).filter(|_| clear && run == SPOILER_MARK.len())
++      };
++      shown.push_str(&content[at..next]);
++      let Some(end) = end else {
++         shown.push_str(&all_covered(&content[next..]));
++         return shown;
++      };
++      if run > 1 && content[next..].starts_with('|') {
++         shown.push_str(SPOILER);
++      } else {
++         shown.push_str(&content[next..end]);
++      }
++      at = end;
++   }
++   shown.push_str(&content[at..]);
++   shown
++}
++
++fn one_block(content: &str) -> bool {
++   let ticks = run_at(content, 0);
++   content.starts_with("```") && code_after(content, ticks, ticks) == Some(content.len())
++}
++
++fn all_covered(content: &str) -> String {
++   let between = content.split_once(SPOILER_MARK).and_then(|(before, hidden)| {
++      let (_, after) = hidden.rsplit_once(SPOILER_MARK)?;
++      Some((before, after))
++   });
++   between.map_or_else(
++      || content.to_owned(),
++      |(before, after)| format!("{before}{SPOILER}{after}"),
++   )
++}
++
++fn stands_free(before: &str) -> bool {
++   let word = before
++      .rsplit(char::is_whitespace)
++      .next()
++      .unwrap_or_default();
++   let in_link = before
++      .rfind("](")
++      .is_some_and(|open| !before[open..].contains(')'));
++   !(in_link || word.contains("://") || word.contains(['\\', '<']))
++}
++
++fn run_at(content: &str, at: usize) -> usize {
++   let bytes = &content.as_bytes()[at..];
++   bytes.iter().take_while(|&&byte| byte == bytes[0]).count()
++}
++
++fn code_after(content: &str, from: usize, ticks: usize) -> Option<usize> {
++   const BLOCK: usize = 3;
++   let end = from + content[from..].find('`')?;
++   let code = &content[from..end];
++   let sure = ticks <= BLOCK
++      && run_at(content, end) == ticks
++      && !code.trim().is_empty()
++      && !code.contains("](")
++      && (ticks == BLOCK || !code.contains('\n'));
++   sure.then_some(end + ticks)
++}
++
++fn spoiler_after(content: &str, from: usize) -> Option<usize> {
++   let end = from + content[from..].find(SPOILER_MARK)?;
++   let mut inside = &content[from..end];
++   while let Some(open) = inside.find('`') {
++      let ticks = run_at(inside, open);
++      let rest = &inside[open + ticks..];
++      let close = rest
++         .find('`')
++         .filter(|&close| run_at(rest, close) == ticks)?;
++      inside = &rest[close + ticks..];
++   }
++   let sure = run_at(content, end) == SPOILER_MARK.len() && !content[..end].ends_with('\\');
++   sure.then_some(end + SPOILER_MARK.len())
++}
++
++fn text(card: &Card) -> Option<String> {
++   let parsed = markup::parse(&covered(&card.content));
++   let server = card.guild.map_or(Server::Direct, Server::In);
++   let names = markup::names_for(&parsed, 0, server);
++   let plain = markup::plain(&parsed, &names, &Clock::local(), crate::markup::now());
++   let line = plain.split_whitespace().collect::<Vec<_>>().join(" ");
++   if line.is_empty() {
++      return card.extra.map(str::to_owned);
++   }
++   let mut short: String = line.chars().take(LONGEST).collect();
++   if short.len() < line.len() {
++      short.push('…');
++   }
++   Some(short)
++}
++
++fn expire() {
++   let mut state = state();
++   loop {
++      let now = Instant::now();
++      if let Some(place) = state.under
++         && state.cards.iter().any(|card| card.until <= now)
++      {
++         let tells = alerts::may_stream() && state.cards.iter().any(|card| card.name != HIDDEN);
++         if tells {
++            state.under = None;
++         } else if points_in(place) {
++            state = WAKE
++               .wait_timeout(state, LOOKS)
++               .unwrap_or_else(PoisonError::into_inner)
++               .0;
++         } else {
++            state.under = None;
++            state.start_over();
++         }
++         continue;
++      }
++      let before = state.cards.len();
++      state.cards.retain(|card| card.until > now);
++      if state.cards.len() != before {
++         ANY.store(!state.cards.is_empty(), Ordering::Release);
++         drop(state);
++         modal::refresh_overlays();
++         state = self::state();
++         continue;
++      }
++      let next = state.cards.iter().map(|card| card.until).min();
++      state = match next {
++         Some(until) => {
++            WAKE
++               .wait_timeout(state, until.saturating_duration_since(now))
++               .unwrap_or_else(PoisonError::into_inner)
++               .0
++         },
++         None => WAKE.wait(state).unwrap_or_else(PoisonError::into_inner),
++      };
++   }
++}
++
++fn inside([left, top, width, height]: [f32; 4], [x, y]: [f32; 2]) -> bool {
++   (left..left + width).contains(&x) && (top..top + height).contains(&y)
++}
++
++fn points_in(place: [f32; 4]) -> bool {
++   phoenix_ui_desktop::pointer_in_window().is_some_and(|at| inside(place, at.into()))
++}
++
++unsafe fn on_move(
++   _data: *const u8,
++   event: *const u8,
++   phase: u8,
++   hitbox: *const u8,
++   _window: *const c_void,
++   _app: *mut u8,
++) {
++   phoenix_runtime::guard!("message cards: pointer", (), {
++      if phase != modal::PHASE_CAPTURE {
++         return;
++      }
++      // SAFETY: the live event and hitbox GPUI hands this listener.
++      let (at, place) = unsafe { (pointer::moved(event), pointer::hitbox_at(hitbox)) };
++      let under = place.zip(at).filter(|&(place, at)| inside(place, at));
++      let mut state = state();
++      let before = std::mem::replace(&mut state.under, under.map(|(place, _)| place));
++      if before.is_some() && under.is_none() {
++         state.start_over();
++         drop(state);
++         WAKE.notify_one();
++      }
++   });
++}
++
++fn drop_where(gone: impl Fn(&Shown) -> bool) -> Option<Shown> {
++   if !ANY.load(Ordering::Acquire) {
++      return None;
++   }
++   let mut state = state();
++   let at = state.cards.iter().position(gone)?;
++   let card = state.cards.remove(at);
++   if state.under.take().is_some() {
++      state.start_over();
++   }
++   ANY.store(!state.cards.is_empty(), Ordering::Release);
++   drop(state);
++   modal::refresh_overlays();
++   Some(card)
++}
++
++pub fn moved(channel: Option<u64>) {
++   if let Some(channel) = channel {
++      drop_where(|card| card.channel == channel);
++   }
++}
++
++unsafe fn open_press(
++   data: *const u8,
++   event: *mut u8,
++   phase: u8,
++   hitbox: *const c_void,
++   window: *const c_void,
++   app: *mut u8,
++) {
++   phoenix_runtime::guard!("message cards: open", (), {
++      if phase == modal::PHASE_BUBBLE
++         && crate::double_click::primary_press(event.cast())
++         && modal::hovered(hitbox, window)
++      {
++         // SAFETY: GPUI hands a mouse listener its live app.
++         unsafe { modal::stop_propagation(app) };
++         let id = data.addr() as u64;
++         if let Some(card) = drop_where(|card| card.id == id) {
++            jump_links::go(&card.link);
++         }
++      }
++   });
++}
++
++unsafe fn close_press(
++   data: *const u8,
++   _event: *mut u8,
++   phase: u8,
++   hitbox: *const c_void,
++   window: *const c_void,
++   app: *mut u8,
++) {
++   phoenix_runtime::guard!("message cards: close", (), {
++      if phase == modal::PHASE_BUBBLE && modal::hovered(hitbox, window) {
++         // SAFETY: GPUI hands a mouse listener its live app.
++         unsafe { modal::stop_propagation(app) };
++         let id = data.addr() as u64;
++         drop_where(|card| card.id == id);
++      }
++   });
++}
++
++pub fn build() -> Option<RawDiv> {
++   if !ANY.load(Ordering::Acquire) {
++      return None;
++   }
++   let (look, mut cards) = {
++      let state = state();
++      (state.look?, state.cards.clone())
++   };
++   if cards.is_empty() {
++      return None;
++   }
++   if look.top {
++      cards.reverse();
++   }
++   let mut stack = gpui::dialog_stack(BETWEEN)?;
++   gpui::style_div(&mut stack, |s| {
++      let [top, right, bottom, left] = s.at.inset;
++      s.set(s.at.position, gpui::POSITION_ABSOLUTE);
++      if look.top {
++         s.length(top, zoomed(TOP));
++      } else {
++         s.length(bottom, zoomed(BOTTOM));
++      }
++      s.length(if look.left { left } else { right }, zoomed(SIDE));
++      s.length(s.at.size[0], zoomed(WIDTH));
++      s.length(s.at.max_size[0], gpui::fraction(MOST_WIDE));
++   });
++   pointer::listen_moves(&mut stack, &MOVE);
++   for (slot, card) in cards.iter().enumerate() {
++      stack = gpui::push_div(stack, drawn(slot, card)?);
++   }
++   Some(stack)
++}
++
++fn drawn(slot: usize, card: &Shown) -> Option<RawDiv> {
++   const ALIGN_START: u8 = 2;
++   let palette = sunbird_palette();
++   let muted = color_to_hsla(palette.text_muted, None);
++   let id = std::ptr::without_provenance_mut(usize::try_from(card.id).ok()?);
++   let mut row = gpui::dialog_row(PICTURE_GAP, false)?;
++   gpui::style_div(&mut row, |s| {
++      s.set(s.at.align_items, ALIGN_START);
++      s.lengths(&s.at.padding, zoomed(PADDING));
++      s.lengths(&s.at.corner_radii, zoomed(RADIUS));
++      s.lengths(&s.at.border_widths, gpui_px(1.0));
++      s.hsla(s.at.border_color, color_to_hsla(palette.border, None));
++      s.solid_background(color_to_hsla(palette.bg_toast, None));
++      s.set(s.at.mouse_cursor, gpui::CURSOR_POINTING_HAND);
++   });
++   modal::cover(&mut row);
++   modal::listen_mouse_down(&mut row, id, &OPEN);
++   let picture = card
++      .picture
++      .as_ref()
++      .and_then(|address| gpui::dialog_image(address, PICTURE, PICTURE, PICTURE / 2.0));
++   if let Some(mut picture) = picture {
++      gpui::push_any(&mut row, &mut picture);
++   }
++   let mut words = gpui::dialog_stack(0.0)?;
++   gpui::style_div(&mut words, |s| {
++      s.length(s.at.min_size[0], gpui_px(0.0));
++      s.float(s.at.flex_shrink, 1.0);
++      if let Some(field) = s.at.flex_grow {
++         s.float(field, 1.0);
++      }
++   });
++   let strong = color_to_hsla(palette.strong, None);
++   words = gpui::push_div(words, line(&card.name, NAME, Some(600.0), strong, true)?);
++   if let Some(place) = &card.place {
++      words = gpui::push_div(words, line(place, PLACE, None, muted, true)?);
++   }
++   if let Some(text) = &card.text {
++      let mut body = line(text, TEXT, None, color_to_hsla(palette.text, None), false)?;
++      gpui::style_div(&mut body, |s| {
++         s.length(s.at.margin[0], zoomed(2.0));
++         s.length(s.at.max_size[1], zoomed(TEXT[1] * f32::from(LINES)));
++         s.most_lines(LINES);
++      });
++      words = gpui::push_div(words, body);
++   }
++   row = gpui::push_div(row, words);
++   let mut cross = gpui::raw_div()?;
++   let mut glyph = gpui::svg_any("icons/XSmall.svg", zoomed(CROSS), muted)?;
++   if !gpui::push_any(&mut cross, &mut glyph) {
++      return None;
++   }
++   gpui::style_div(&mut cross, |s| {
++      s.lengths(&s.at.padding, zoomed(4.0));
++      s.lengths(&s.at.corner_radii, zoomed(4.0));
++      s.float(s.at.flex_shrink, 0.0);
++      s.set(s.at.mouse_cursor, gpui::CURSOR_POINTING_HAND);
++   });
++   gpui::light_icon(&mut cross, &format!("plumecord-card-{slot}-close"));
++   modal::listen_mouse_down(&mut cross, id, &CLOSE);
++   Some(gpui::push_div(row, cross))
++}
++
++fn line(
++   text: &str,
++   [size, height]: [f32; 2],
++   weight: Option<f32>,
++   color: [f32; 4],
++   single: bool,
++) -> Option<RawDiv> {
++   let mut div = gpui::raw_div()?;
++   gpui::style_div(&mut div, |s| {
++      s.length(s.at.font_size, zoomed(size));
++      s.length(s.at.line_height, zoomed(height));
++      s.hsla(s.at.text_color, color);
++      s.length(s.at.min_size[0], gpui_px(0.0));
++      if single {
++         s.one_line();
++      }
++      if let Some((field, weight)) = s.at.font_weight.zip(weight) {
++         s.float(field, weight);
++      }
++   });
++   let mut text = gpui::str_to_any(text)?;
++   gpui::push_any(&mut div, &mut text).then_some(div)
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   #[test]
++   fn only_text_that_is_surely_code_keeps_its_bars() {
++      for open in [
++         "`if (a || b || c)` and so on",
++         "see ``a || b || c``",
++         "```rust\na || b || c\n```",
++         "a || b",
++         "a | b | c",
++      ] {
++         assert_eq!(covered(open), open);
++      }
++      for (content, shown) in [
++         ("a ||one|| b ||two|| c", "a (spoiler) b (spoiler) c"),
++         ("`a || b` ||one||", "`a || b` (spoiler)"),
++         ("||one `a || b` two||", "(spoiler)"),
++         ("||one\n```\na || b\n```\ntwo|| c", "(spoiler) c"),
++         ("||||one||||", "(spoiler)"),
++         ("a \\||| one ||two||", "a \\(spoiler)"),
++         ("a \\` ||one|| ` b", "a \\` (spoiler) ` b"),
++         ("a ` b\nc ` ||one|| `", "a ` b\nc ` (spoiler) `"),
++         ("x ``a` ||one|| `b", "x ``a` (spoiler) `b"),
++         (
++            "[a ` b](https://a.net) ||one|| `",
++            "[a ` b](https://a.net) (spoiler) `",
++         ),
++         (
++            "[a](https://a.net 'x ` y') ||one|| `",
++            "[a](https://a.net 'x ` y') (spoiler) `",
++         ),
++         ("||one \\|| two|| b", "(spoiler) b"),
++         ("https://a.net/` ||one|| `", "https://a.net/` (spoiler) `"),
++         ("https://a.net/||b ||one||", "https://a.net/(spoiler)"),
++         ("<a:/||> ||one||", "<a:/(spoiler)"),
++         ("<b@||> ||one||", "<b@(spoiler)"),
++         ("`a || b ||one||", "`a (spoiler)"),
++         ("**a ` b** ||one|| `", "**a ` b** (spoiler) `"),
++         ("~~a ` b~~ ||one|| `", "~~a ` b~~ (spoiler) `"),
++         ("> ```\n||one||\n```", "> ```\n(spoiler)\n```"),
++         ("# a ```\n||one||\n```", "# a ```\n(spoiler)\n```"),
++         ("**a || b** ||one||", "**a (spoiler)"),
++         ("> a || b\n||one||", "> a (spoiler)"),
++         ("[a||b](https://a.net) ||one||", "[a(spoiler)"),
++         ("```\na\n``` b ```\n||one||\n```", "```\na\n``` b ```\n(spoiler)\n```"),
++      ] {
++         assert_eq!(covered(content), shown, "{content}");
++      }
++   }
++}
+diff --git a/crates/runtime-desktop/src/music/pointer.rs b/crates/runtime-desktop/src/music/pointer.rs
+index 62579a869eca010358895e0036ca3c20995f4694..24917777223f765b25f30e123854fadb706b6219 100644
+--- a/crates/runtime-desktop/src/music/pointer.rs
++++ b/crates/runtime-desktop/src/music/pointer.rs
+@@ -86,6 +86,7 @@ pub enum Part {
+    Seek,
+    Level,
+    Words,
++   Line,
+ }
+ 
+ #[derive(Clone, Copy)]
+@@ -220,8 +221,9 @@ pub fn left(scale: f32) {
+ }
+ 
+ impl Part {
+-   const ALL: [Self; 12] = [
++   const ALL: [Self; 13] = [
+       Self::Words,
++      Self::Line,
+       Self::Previous,
+       Self::Toggle,
+       Self::Next,
+@@ -289,13 +291,34 @@ pub fn listen(card: &mut RawDiv) {
+ }
+ 
+ pub fn listen_moves(card: &mut RawDiv, vtbl: &'static RcFnVtbl) {
++   if let Some(interactivity) = modal::interactivity(card) {
++      // SAFETY: the card owns this live `Interactivity`.
++      unsafe { listen_moves_at(interactivity, vtbl) };
++   }
++}
++
++/// # Safety
++///
++/// `hitbox` is the live hitbox a listener of [`listen_moves`] was handed.
++pub unsafe fn hitbox_at(hitbox: *const u8) -> Option<[f32; 4]> {
++   let moves = FOUND.get()?.moves?;
++   // SAFETY: the caller's hitbox, read where the locator decoded it.
++   Some(unsafe {
++      hitbox
++         .add(moves.hitbox_bounds)
++         .cast::<[f32; 4]>()
++         .read_unaligned()
++   })
++}
++
++/// # Safety
++///
++/// `interactivity` is a live `Div`'s, on the UI thread.
++pub unsafe fn listen_moves_at(interactivity: *mut u8, vtbl: &'static RcFnVtbl) {
+    let Some(moves) = FOUND.get().and_then(|found| found.moves) else {
+       return;
+    };
+-   let Some(interactivity) = modal::interactivity(card) else {
+-      return;
+-   };
+-   // SAFETY: the card's live `Interactivity`, whose mouse-move listeners and
++   // SAFETY: the caller's `Interactivity`, whose mouse-move listeners and
+    // their push the locator found. The listener holds nothing.
+    unsafe {
+       gpui::push_listener(
+@@ -418,7 +441,7 @@ pub fn act(token: usize) {
+       Some(Part::Fold) => return turn(false),
+       Some(Part::List) => return menu::open_list(),
+       Some(Part::Mute) => return ask(Ask::Mute),
+-      Some(Part::Words) => return lyrics::toggle(),
++      Some(Part::Words | Part::Line) => return lyrics::toggle(),
+       Some(Part::Seek | Part::Level) | None => return,
+    };
+    if let Some(player) = state(|state| state.player().map(|player| player.id)) {
+diff --git a/crates/runtime-desktop/src/own_keys.rs b/crates/runtime-desktop/src/own_keys.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..09691ed8975b3d8fe388ded55d3c7d3a443a5327
+--- /dev/null
++++ b/crates/runtime-desktop/src/own_keys.rs
+@@ -0,0 +1,220 @@
++use std::{
++   ffi::c_void,
++   sync::{
++      Mutex,
++      MutexGuard,
++      PoisonError,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++   },
++};
++
++use phoenix_runtime::{
++   KeyAction,
++   ShortcutSpec,
++};
++use plumecord_media::Press;
++
++use crate::{
++   gpui,
++   modal,
++   music,
++   redraw,
++   settings,
++   shortcuts,
++   sidebar,
++   streamer_mode,
++};
++
++const COLLAPSE: &str = "Ctrl+Shift+B";
++
++const DISCORD: &[&str] = &[
++   "Alt+Down",
++   "Alt+Up",
++   "Alt+Left",
++   "Alt+Right",
++   "Alt+Shift+Down",
++   "Alt+Shift+Up",
++   "Alt+R",
++   "Alt+Enter",
++   "Alt+F4",
++   "Alt+Space",
++   "Alt+Tab",
++   "Ctrl+Alt+Down",
++   "Ctrl+Alt+Up",
++   "Ctrl+Alt+Left",
++   "Ctrl+Alt+Right",
++   "Ctrl+Alt+Shift+Down",
++   "Ctrl+Alt+Shift+Up",
++   "Ctrl+Alt+Shift+W",
++   "Ctrl+Alt+Shift+N",
++   "Ctrl+Alt+Shift+V",
++   "Ctrl+Alt+Shift+B",
++   "Ctrl+Alt+I",
++   "Ctrl+Tab",
++   "Ctrl+Shift+Tab",
++   "Ctrl+[",
++   "Ctrl+]",
++   "Ctrl+Shift+[",
++   "Ctrl+Shift+]",
++   "Ctrl+'",
++   "Ctrl+Shift+'",
++   "Ctrl+/",
++   "Ctrl+Shift+/",
++   "Ctrl+,",
++   "Ctrl+-",
++   "Ctrl+=",
++   "Ctrl+0",
++   "Ctrl+Shift+Up",
++   "Ctrl+Shift+Down",
++   "Ctrl+Enter",
++   "Ctrl+Escape",
++   "Ctrl+Backspace",
++   "Ctrl+Delete",
++   "Ctrl+Left",
++   "Ctrl+Right",
++   "Ctrl+Up",
++   "Ctrl+Down",
++   "Ctrl+Home",
++   "Ctrl+End",
++   "Ctrl+Shift+Left",
++   "Ctrl+Shift+Right",
++   "Ctrl+Shift+Home",
++   "Ctrl+Shift+End",
++   "Ctrl+Shift+Escape",
++];
++const WITH_CTRL: &str = "abcdefgikprstuvwxyz";
++const WITH_CTRL_SHIFT: &str = "abcdefhilmnptuvz";
++
++static HELD: Mutex<Vec<(KeyAction, ShortcutSpec)>> = Mutex::new(Vec::new());
++static LIST_AWAY: AtomicBool = AtomicBool::new(false);
++
++fn held() -> MutexGuard<'static, Vec<(KeyAction, ShortcutSpec)>> {
++   HELD.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++pub fn ready(action: KeyAction) -> bool {
++   crate::gpui_shortcuts::ready()
++      && match action {
++         KeyAction::Channels => sidebar::ready(),
++         KeyAction::Streamer => {
++            crate::demand::STREAMER_MODE.ask();
++            streamer_mode::ready()
++         },
++         KeyAction::Theme => crate::mana_theme::is_supported(),
++         KeyAction::Lyrics
++         | KeyAction::Play
++         | KeyAction::Next
++         | KeyAction::Previous
++         | KeyAction::Settings => true,
++      }
++}
++
++pub fn hold(keys: Vec<(KeyAction, ShortcutSpec)>) {
++   let channels = keys
++      .iter()
++      .any(|(action, _)| *action == KeyAction::Channels);
++   *held() = keys;
++   if !channels && LIST_AWAY.swap(false, Ordering::AcqRel) {
++      sidebar::collapse(false);
++   }
++}
++
++pub fn takes(keys: &ShortcutSpec, repeats: bool) -> bool {
++   let Some(action) = held()
++      .iter()
++      .find(|(_, held)| held == keys)
++      .map(|(action, _)| *action)
++   else {
++      return false;
++   };
++   if !repeats {
++      redraw::with_app(Box::new(move |app| {
++         phoenix_runtime::guard!("own keys", (), run(action, app));
++      }));
++   }
++   true
++}
++
++pub fn wants_any() -> bool {
++   !held().is_empty()
++}
++
++fn run(action: KeyAction, app: *mut c_void) {
++   log::info!("own keys: {action:?}");
++   match action {
++      KeyAction::Lyrics | KeyAction::Play | KeyAction::Next | KeyAction::Previous
++         if !music::runs() =>
++      {
++         phoenix_ui_desktop::toast("Turn on Music panel first");
++      },
++      KeyAction::Lyrics => music::lyrics::toggle(),
++      KeyAction::Play => play(Press::Toggle),
++      KeyAction::Next => play(Press::Next),
++      KeyAction::Previous => play(Press::Previous),
++      KeyAction::Channels => fold(),
++      KeyAction::Theme => gpui::themes::pick_next(),
++      KeyAction::Streamer => {
++         if let Some(on) = streamer_mode::flip(app) {
++            phoenix_ui_desktop::toast(if on {
++               "Streamer mode is on"
++            } else {
++               "Streamer mode is off"
++            });
++         }
++      },
++      KeyAction::Settings => {
++         if !modal::settings_may_cover() {
++            settings::open_from_outside();
++         }
++      },
++   }
++}
++
++fn play(press: Press) {
++   if !music::press(press) {
++      phoenix_ui_desktop::toast("No music is playing");
++   }
++}
++
++fn fold() {
++   let theirs = ShortcutSpec::parse(COLLAPSE).is_some_and(|keys| shortcuts::send(&keys));
++   if !theirs {
++      let away = !LIST_AWAY.load(Ordering::Acquire);
++      if sidebar::collapse(away) {
++         LIST_AWAY.store(away, Ordering::Release);
++      }
++   }
++}
++
++fn discords(keys: &ShortcutSpec) -> bool {
++   let single = {
++      let mut letters = keys.key.chars();
++      letters.next().filter(|_| letters.next().is_none())
++   };
++   let listed = |letters: &str| single.is_some_and(|key| letters.contains(key));
++   let digit = single.is_some_and(|key| key.is_ascii_digit());
++   match (keys.ctrl, keys.alt, keys.shift) {
++      (true, false, false) if digit || listed(WITH_CTRL) => return true,
++      (true, false, true) if digit || listed(WITH_CTRL_SHIFT) => return true,
++      (false, true, false) if single.is_some_and(|key| ('1'..='5').contains(&key)) => return true,
++      _ => {},
++   }
++   DISCORD
++      .iter()
++      .filter_map(|taken| ShortcutSpec::parse(taken))
++      .any(|taken| taken == *keys)
++}
++
++pub fn problem(keys: &ShortcutSpec, action: KeyAction) -> Option<String> {
++   let label = keys.label();
++   let other = held()
++      .iter()
++      .any(|(other, held)| *other != action && held == keys);
++   if other || shortcuts::holds(keys) || crate::chat_switcher::uses(keys) {
++      return Some(format!("{label} already does something else in Plumecord"));
++   }
++   discords(keys).then(|| format!("{label} already does something in Discord"))
++}
+diff --git a/crates/runtime-desktop/src/user_settings.rs b/crates/runtime-desktop/src/user_settings.rs
+index a980801a4f44a8d1b6bd9efbdece0883da494478..647502394f50ca8a0e1ad578949edb2a4fb0e032 100644
+--- a/crates/runtime-desktop/src/user_settings.rs
++++ b/crates/runtime-desktop/src/user_settings.rs
+@@ -3,11 +3,14 @@
+ //! account's switches on and off locally instead of sending a raw
+ //! settings-proto request.
+ 
++#[cfg(windows)] use std::cell::Cell;
+ use std::{
+    ffi::c_void,
++   ptr,
+    sync::OnceLock,
+ };
+ 
++#[cfg(windows)] use phoenix_hook::image::Image;
+ use phoenix_runtime::discord::DiscordError;
+ 
+ /// `status.show_current_game`'s dotted key in Discord's settings handler.
+@@ -16,6 +19,10 @@ pub const GAME_ACTIVITY: &str = "status.show_current_game";
+ /// The tagged value Discord's settings handler takes for a bool setting.
+ const BOOL_TAG: u64 = 0x8000_0000_0000_0001;
+ 
++const TEXT_TAG: u64 = 0x8000_0000_0000_0003;
++#[cfg(windows)]
++const STATUS: &str = "status.status";
++
+ /// The handler's return buffer, a `Result` Discord writes in its first word.
+ /// Its error enum uses discriminants 0..=0x20, so `Ok(())` is the niche value
+ /// `0xFFFFFFFF`.
+@@ -28,6 +35,14 @@ struct BoolValue {
+    value: u64,
+ }
+ 
++#[repr(C)]
++struct TextValue {
++   tag:      u64,
++   capacity: usize,
++   text:     *const u8,
++   len:      usize,
++}
++
+ /// The located setter, callable x86-style through an arm64 `sret` thunk.
+ static SETTER: OnceLock<usize> = OnceLock::new();
+ 
+@@ -36,10 +51,101 @@ type SetFn = unsafe extern "C" fn(
+    client: *const c_void,
+    key: *const u8,
+    key_len: usize,
+-   value: *const BoolValue,
++   value: *const c_void,
+ ) -> *mut u8;
+ 
++type SetStatusFn = unsafe extern "C" fn(
++   client: *const c_void,
++   text: *const RawText,
++   emoji_name: *const RawText,
++   has_emoji: u64,
++   emoji: u64,
++   ends: u64,
++   end_ms: u64,
++);
++
++#[repr(C)]
++struct RawText {
++   cap: usize,
++   ptr: *mut u8,
++   len: usize,
++}
++
++const NO_TEXT: usize = usize::MAX;
++
++static STATUS_SETTER: OnceLock<SetStatusFn> = OnceLock::new();
++
++impl RawText {
++   const NONE: Self = Self {
++      cap: NO_TEXT,
++      ptr: ptr::dangling_mut(),
++      len: 0,
++   };
++
++   fn of(text: &str) -> Option<Self> {
++      let ptr = if text.is_empty() {
++         ptr::dangling_mut()
++      } else {
++         crate::gpui::host_alloc(text.len(), 1).filter(|ptr| !ptr.is_null())?
++      };
++      // SAFETY: `ptr` is fresh from Discord's allocator with room for the
++      // text, or nothing is copied.
++      unsafe { ptr::copy_nonoverlapping(text.as_ptr(), ptr, text.len()) };
++      Some(Self {
++         cap: text.len(),
++         ptr,
++         len: text.len(),
++      })
++   }
++}
++
++#[cfg(windows)]
++fn install_status(ix: &crate::located::LazyIndex<'_>) {
++   match crate::located::CUSTOM_STATUS.get(ix) {
++      Ok(func) => {
++         // SAFETY: the locator checked how this function takes its arguments.
++         let _ = STATUS_SETTER.set(unsafe { std::mem::transmute::<usize, SetStatusFn>(func) });
++      },
++      Err(err) => log::warn!("custom status: {err}, status presets are off"),
++   }
++}
++
++pub fn custom_status_ready() -> bool {
++   STATUS_SETTER.get().is_some()
++}
++
++#[cfg(windows)]
++pub fn set_custom_status(status: &phoenix_runtime::CustomStatus) -> Result<(), DiscordError> {
++   const WHAT: &str = "Discord's custom status setter";
++   let missing = || DiscordError::NotInBuild { what: WHAT };
++   let setter = *STATUS_SETTER.get().ok_or_else(missing)?;
++   let handle = crate::clients::for_front().ok_or(DiscordError::NoSession)?;
++   let text = RawText::of(&status.text).ok_or_else(missing)?;
++   let emoji_name = match &status.emoji_name {
++      Some(name) => RawText::of(name).ok_or_else(missing)?,
++      None => RawText::NONE,
++   };
++   // SAFETY: `setter` is what Discord's own status window calls to save, with
++   // these arguments in this order. `handle` is a client `Arc` kept alive by
++   // `clients`. Both texts come from Discord's allocator and move into the
++   // call, which frees them, so nothing here drops them.
++   unsafe {
++      setter(
++         (&raw const handle).cast(),
++         &raw const text,
++         &raw const emoji_name,
++         u64::from(status.emoji_id.is_some()),
++         status.emoji_id.unwrap_or_default(),
++         u64::from(status.expires_at_ms.is_some()),
++         status.expires_at_ms.unwrap_or_default(),
++      );
++   }
++   Ok(())
++}
++
+ pub fn install(ix: &crate::located::LazyIndex<'_>) {
++   #[cfg(windows)]
++   install_status(ix);
+    match crate::located::USER_SETTINGS_SET.get(ix) {
+       Ok(func) => {
+          match crate::sret_wrap(func) {
+@@ -53,18 +159,100 @@ pub fn install(ix: &crate::located::LazyIndex<'_>) {
+    }
+ }
+ 
++#[cfg(windows)]
++type PickFn = unsafe extern "C" fn(*mut u8, *const usize, usize, usize, usize, usize) -> *mut u8;
++
++#[cfg(windows)]
++static PICK: OnceLock<PickFn> = OnceLock::new();
++
++#[cfg(windows)]
++thread_local! {
++   static OURS: Cell<bool> = const { Cell::new(false) };
++}
++
++#[cfg(windows)]
++pub fn see_picks(image: &Image<'static>, pick: usize) -> bool {
++   // SAFETY: runs before Discord's threads. The locator checked that the
++   // function writes a result to its return slot and takes five arguments
++   // after it, two of them on the stack.
++   let hooked =
++      unsafe { crate::hook::<PickFn>(image, pick, picked as *const () as usize, "status picks") };
++   hooked.is_some_and(|original| PICK.set(original).is_ok())
++}
++
++#[cfg(windows)]
++unsafe extern "C" fn picked(
++   out: *mut u8,
++   client: *const usize,
++   status: usize,
++   ends: usize,
++   after: usize,
++   last: usize,
++) -> *mut u8 {
++   let original = PICK.wait();
++   if !OURS.get() {
++      phoenix_runtime::guard!("status picks", (), {
++         // SAFETY: Discord passes its live one-word client handle.
++         let client = unsafe { *client };
++         if crate::clients::for_front().is_none_or(|front| front == client) {
++            phoenix_runtime::playing::picked();
++         }
++      });
++   }
++   // SAFETY: Discord's own arguments.
++   unsafe { original(out, client, status, ends, after, last) }
++}
++
+ /// Turns switch `key` on or off for the account in front through Discord's
+ /// own settings update, which validates the setting, updates local state and
+ /// schedules Discord's settings save. A key that names no switch is refused.
+ pub fn set_switch(key: &str, on: bool) -> Result<(), DiscordError> {
+-   let setter = *SETTER.get().ok_or(DiscordError::NotInBuild {
+-      what: "Discord's user settings setter",
+-   })?;
+    let handle = crate::clients::for_front().ok_or(DiscordError::NoSession)?;
+    let value = BoolValue {
+       tag:   BOOL_TAG,
+       value: u64::from(on),
+    };
++   // SAFETY: `value` is a bool setting as the handler reads it.
++   unsafe { set_value(handle, key, (&raw const value).cast()) }
++}
++
++#[cfg(windows)]
++pub fn sets_status() -> bool {
++   SETTER.get().is_some()
++}
++
++#[cfg(windows)]
++pub fn set_status(
++   account: u64,
++   status: phoenix_runtime::playing::Status,
++) -> Result<(), DiscordError> {
++   let handle = crate::clients::for_front().ok_or(DiscordError::NoSession)?;
++   if !crate::clients::signs_in(handle, account) {
++      return Err(DiscordError::NoFrontAccount);
++   }
++   let word = status.word();
++   let value = TextValue {
++      tag:      TEXT_TAG,
++      capacity: 0,
++      text:     word.as_ptr(),
++      len:      word.len(),
++   };
++   OURS.set(true);
++   // SAFETY: `value` is a text setting as the handler reads it, borrowed for
++   // the call. Its text is one of the words the handler knows.
++   let done = unsafe { set_value(handle, STATUS, (&raw const value).cast()) };
++   OURS.set(false);
++   done
++}
++
++/// # Safety
++///
++/// `handle` is a client `clients` keeps and `value` a tagged setting value the
++/// handler reads and leaves alone.
++unsafe fn set_value(handle: usize, key: &str, value: *const c_void) -> Result<(), DiscordError> {
++   let setter = *SETTER.get().ok_or(DiscordError::NotInBuild {
++      what: "Discord's user settings setter",
++   })?;
+    let mut out = [0u8; RESULT_SIZE];
+    // SAFETY: `setter` is the located `ops/settings.rs` handler, wrapped as
+    // x86-style sret on arm64; `handle` is one of the client `Arc`s kept alive
+@@ -76,7 +264,7 @@ pub fn set_switch(key: &str, on: bool) -> Result<(), DiscordError> {
+          (&raw const handle).cast(),
+          key.as_ptr(),
+          key.len(),
+-         &raw const value,
++         value,
+       )
+    };
+    let status = u32::from_ne_bytes([out[0], out[1], out[2], out[3]]);
+diff --git a/crates/runtime/src/alerts.rs b/crates/runtime/src/alerts.rs
+index b3be2410c5bbd4a6dc1246635ea9344772fdbb90..b588e3b895653f342008e0e5eba3027e3c31c314 100644
+--- a/crates/runtime/src/alerts.rs
++++ b/crates/runtime/src/alerts.rs
+@@ -37,6 +37,28 @@ impl Default for Notifications {
+ struct StreamerMode {
+    enabled:               bool,
+    disable_notifications: bool,
++   disable_sounds:        bool,
++}
++
++#[derive(Default, Deserialize)]
++#[serde(default)]
++struct VoiceDevices {
++   #[serde(alias = "outputDevice", alias = "output")]
++   output_device: Option<String>,
++}
++
++#[derive(Default, Deserialize)]
++#[serde(default)]
++struct VoiceMode {
++   noise_cancellation: Option<bool>,
++   noise_suppression:  Option<bool>,
++   input_profile:      Option<String>,
++}
++
++#[derive(Clone, Copy)]
++pub struct Noise {
++   pub mode:   Option<u8>,
++   pub custom: bool,
+ }
+ 
+ #[must_use]
+@@ -52,6 +74,43 @@ pub fn may_stream() -> bool {
+    streaming().unwrap_or(true)
+ }
+ 
++#[must_use]
++pub fn sounds_off() -> bool {
++   crate::state()
++      .zip(crate::account::current_user())
++      .and_then(|(state, user)| streamer_mode(&state.files_dir(), &user.to_string()))
++      .is_some_and(|streaming| streaming.enabled && streaming.disable_sounds)
++}
++
++#[must_use]
++pub fn output_device() -> Option<String> {
++   let file = roaming(&crate::state()?.files_dir())?.join("roaming_prefs.json");
++   pref::<VoiceDevices>(&file, "desktop.voice.devices")?
++      .output_device
++      .filter(|device| !device.is_empty() && device != "default")
++}
++
++#[must_use]
++pub fn noise() -> Option<Noise> {
++   const KRISP: u8 = 0;
++   const STANDARD: u8 = 1;
++   const NONE: u8 = 2;
++
++   let file = roaming(&crate::state()?.files_dir())?.join("roaming_prefs.json");
++   let voice = pref::<VoiceMode>(&file, "desktop.voice")?;
++   let profile = voice.input_profile.as_deref();
++   let mode = match (profile, voice.noise_cancellation, voice.noise_suppression) {
++      (Some("voice-isolation"), ..) | (Some("custom"), Some(true), _) => Some(KRISP),
++      (Some("studio"), ..) | (Some("custom"), Some(false), Some(false)) => Some(NONE),
++      (Some("custom"), Some(false), Some(true)) => Some(STANDARD),
++      _ => None,
++   };
++   Some(Noise {
++      mode,
++      custom: profile == Some("custom"),
++   })
++}
++
+ pub(crate) fn streaming() -> Option<bool> {
+    let (state, user) = crate::state().zip(crate::account::current_user())?;
+    streamer_mode(&state.files_dir(), &user.to_string()).map(|streaming| streaming.enabled)
+diff --git a/crates/runtime/src/message_alerts.rs b/crates/runtime/src/message_alerts.rs
+index eefaa0ebbc5ae494c7725faa88b2bff32edff474..e8d8a8e26fb9e4409329d99a0e210248c585b83e 100644
+--- a/crates/runtime/src/message_alerts.rs
++++ b/crates/runtime/src/message_alerts.rs
+@@ -18,6 +18,9 @@ const WAITING: usize = 256;
+ struct Alert {
+    quiet: bool,
+    title: Option<Title>,
++   card:  bool,
++   #[serde(skip)]
++   shown: Option<Card>,
+ }
+ 
+ #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+@@ -29,6 +32,76 @@ struct Title {
+    thread: bool,
+ }
+ 
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Card {
++   pub channel: u64,
++   pub guild:   Option<u64>,
++   pub author:  u64,
++   pub name:    String,
++   pub avatar:  Option<String>,
++   pub content: String,
++   pub extra:   Option<&'static str>,
++}
++
++impl Card {
++   fn of(message: &Json) -> Option<Self> {
++      const WRITTEN: [u64; 4] = [0, 19, 20, 23];
++      if !WRITTEN.contains(&message.get("type")?.as_u64()?) {
++         return None;
++      }
++      let number = |json: &Json, key: &str| json.get(key)?.as_str()?.parse::<u64>().ok();
++      let text = |json: &Json, key: &str| {
++         json
++            .get(key)
++            .and_then(Json::as_str)
++            .filter(|text| !text.is_empty())
++            .map(str::to_owned)
++      };
++      let author = message.get("author")?;
++      Some(Self {
++         channel: number(message, "channel_id")?,
++         guild:   number(message, "guild_id"),
++         author:  number(author, "id")?,
++         name:    message
++            .get("member")
++            .and_then(|member| text(member, "nick"))
++            .or_else(|| text(author, "global_name"))
++            .or_else(|| text(author, "username"))?,
++         avatar:  text(author, "avatar"),
++         content: text(message, "content").unwrap_or_default(),
++         extra:   extra(message),
++      })
++   }
++}
++
++fn extra(message: &Json) -> Option<&'static str> {
++   const VOICE: u64 = 1 << 13;
++   let first = |key: &str| message.get(key)?.as_array()?.first();
++   if message.get("flags").and_then(Json::as_u64).unwrap_or(0) & VOICE != 0 {
++      return Some("Sent a voice message");
++   }
++   if let Some(file) = first("attachments") {
++      let sort = file.get("content_type").and_then(Json::as_str).unwrap_or("");
++      return Some(if sort.starts_with("image/") {
++         "Sent a picture"
++      } else if sort.starts_with("video/") {
++         "Sent a video"
++      } else {
++         "Sent a file"
++      });
++   }
++   if first("sticker_items").is_some() {
++      return Some("Sent a sticker");
++   }
++   if message.get("poll").is_some_and(Json::is_object) {
++      return Some("Started a poll");
++   }
++   if first("message_snapshots").is_some() {
++      return Some("Forwarded a message");
++   }
++   first("embeds").map(|_| "Sent an embed")
++}
++
+ const ISOLATE: char = '\u{2068}';
+ const POP: char = '\u{2069}';
+ 
+@@ -92,15 +165,19 @@ pub(crate) fn take(message: &mut Json) {
+       .get("id")
+       .and_then(Json::as_str)
+       .and_then(|id| id.parse().ok());
+-   let (Some(id), Ok(wish)) = (id, serde_json::from_value::<Alert>(wish)) else {
++   let (Some(id), Ok(mut wish)) = (id, serde_json::from_value::<Alert>(wish)) else {
+       return;
+    };
++   wish.shown = wish.card.then(|| Card::of(message)).flatten();
+    let mut alerts = alerts();
+    if let Some((_, known)) = alerts.iter_mut().find(|(known, _)| *known == id) {
+       known.quiet |= wish.quiet;
+       if wish.title.is_some() {
+          known.title = wish.title;
+       }
++      if wish.shown.is_some() {
++         known.shown = wish.shown;
++      }
+       return;
+    }
+    if alerts.len() == WAITING {
+@@ -116,6 +193,16 @@ pub fn quiet(message: u64) -> bool {
+       .any(|(known, alert)| *known == message && alert.quiet)
+ }
+ 
++#[must_use]
++pub fn card(message: u64) -> Option<Card> {
++   alerts()
++      .iter()
++      .find(|(known, _)| *known == message)?
++      .1
++      .shown
++      .clone()
++}
++
+ #[must_use]
+ pub fn title(message: u64, discord: &str) -> Option<String> {
+    titled(message, discord).filter(|_| !crate::alerts::may_stream())
+diff --git a/crates/sigs/src/locate/alerts.rs b/crates/sigs/src/locate/alerts.rs
+index b23b97ac0c0151301d74bb3df7d960405ddf279a..2316a80481823b96172a0a54f3326b382406a108 100644
+--- a/crates/sigs/src/locate/alerts.rs
++++ b/crates/sigs/src/locate/alerts.rs
+@@ -33,6 +33,75 @@ pub struct Title {
+    pub site:  usize,
+ }
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct Cards {
++   pub post:     usize,
++   pub notified: usize,
++}
++
++pub fn cards(ix: &Index<'_>) -> Found<Cards> {
++   const FLAGS: std::ops::Range<usize> = 0x20..0x40;
++   const APART: usize = 2;
++   let site = sound(ix)?.site;
++   let alert = alert(ix)?;
++   let body = insns(ix, &alert);
++   let at = body
++      .iter()
++      .position(|insn| usize::try_from(insn.ip()) == Ok(site))
++      .ok_or("the message alert does not step onto its sound")?;
++   let outcome = body[..at]
++      .iter()
++      .rev()
++      .take_while(|insn| !is_call(insn))
++      .find(|insn| sets(insn, Register::RDX))
++      .filter(|insn| {
++         insn.mnemonic() == Mnemonic::Lea
++            && insn.memory_base() == Register::RBP
++            && insn.memory_index() == Register::None
++      })
++      .map(Instruction::memory_displacement64)
++      .ok_or("the message alert keeps its outcome elsewhere")?;
++   let flag = |insn: &Instruction| {
++      (insn.mnemonic() == Mnemonic::Cmp
++         && insn.op0_kind() == OpKind::Memory
++         && insn.memory_base() == Register::RBP
++         && insn.memory_index() == Register::None
++         && insn.op1_kind() == OpKind::Immediate8
++         && insn.immediate8() == 0)
++         .then(|| insn.memory_displacement64().checked_sub(outcome))
++         .flatten()
++         .and_then(|field| usize::try_from(field).ok())
++         .filter(|field| FLAGS.contains(field))
++   };
++   let after = &body[at + 1..];
++   let first = after
++      .iter()
++      .position(|insn| flag(insn).is_some())
++      .ok_or("the message alert asks its outcome nothing")?;
++   let [asks, leaves, again, goes, ..] = &after[first..] else {
++      return Err("the message alert ends early".to_owned());
++   };
++   let fits = !after[..first].iter().any(is_call)
++      && leaves.mnemonic() == Mnemonic::Je
++      && goes.mnemonic() == Mnemonic::Jne
++      && leaves.near_branch64() == goes.near_branch64();
++   let (Some(notified), Some(post)) = (flag(asks), flag(again)) else {
++      return Err("the message alert asks its outcome for other flags".to_owned());
++   };
++   let posts = body
++      .iter()
++      .position(|insn| insn.ip() == leaves.near_branch64())
++      .and_then(|at| body.get(at..at + 2))
++      .is_some_and(|posts| flag(&posts[0]) == Some(post) && posts[1].mnemonic() == Mnemonic::Je);
++   if fits && posts && notified == post + APART {
++      Ok(Cards { post, notified })
++   } else {
++      Err(format!(
++         "the message alert reads its flags in another way, {post:#x} and {notified:#x}"
++      ))
++   }
++}
++
+ pub fn sound(ix: &Index<'_>) -> Found<Sound> {
+    let alert = alert(ix)?;
+    let playing = ix.literal(PLAYING).one("notification sound")?.start;

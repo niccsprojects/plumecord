@@ -56,6 +56,7 @@ fn dist_refuses_without_pinned_keys() {
         version: Version::parse("0.1.0-alpha.1").unwrap(),
         serial: 1,
         downgrade_from: Vec::new(),
+        notes: None,
         add_key: Vec::new(),
         revoke_key: Vec::new(),
         discord_build: Vec::new(),

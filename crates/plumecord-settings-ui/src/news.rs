@@ -41,7 +41,7 @@ impl Known {
             };
         };
         let mut new: BTreeSet<String> = shipped.difference(&before.features).cloned().collect();
-        if before.version == version {
+        if before.version == version || new.is_empty() {
             new.extend(before.new.intersection(&shipped).cloned());
         }
         Self {

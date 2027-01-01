@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 
 use plumecord_sdk::{Status, Switchboard, Unavailable};
-use sunbird::plugin::settings::{Spec, Value, get as setting};
+use sunbird::plugin::settings::{Kind, Spec, Value, get as setting};
 use sunbird::plugin::tweaks::{Held as Switch, take};
 
 include!(concat!(env!("OUT_DIR"), "/module.rs"));
@@ -18,6 +18,7 @@ const ICON_CHOICES: [(&str, &str); 3] = [
     ("colored", "In their own colors"),
 ];
 const PLAIN_ICONS: usize = 1;
+const WORDS: &str = "coveredWords";
 const TIMES: [(&str, &str, &str, &str); 8] = [
     (
         "cozyFormat",
@@ -136,6 +137,12 @@ fn settings() -> Vec<Spec> {
             100.0,
         ),
     ];
+    specs.push(Spec {
+        key: WORDS.to_owned(),
+        title: "Words to cover".to_owned(),
+        description: Some("One word or phrase per line. spider* covers spiders too".to_owned()),
+        kind: Kind::Multiline(String::new()),
+    });
     specs.extend(
         TIMES.map(|(key, title, description, default)| {
             fields::text(key, title, description, default)
@@ -157,6 +164,11 @@ fn name(toggle: Toggle) -> String {
         Toggle::CustomTimestamps => format!("message-times-{}", times()),
         Toggle::DontRoundMyTimestamps => "whole-relative-times".to_owned(),
         Toggle::FixCodeblockGap => "no-code-block-gap".to_owned(),
+        Toggle::MarkdownTables => "message-tables".to_owned(),
+        Toggle::MessageColors => "color-codes".to_owned(),
+        Toggle::ToneIndicators => "tone-tips".to_owned(),
+        Toggle::RevealAllSpoilers => "reveal-all-spoilers".to_owned(),
+        Toggle::ContentWarning => format!("cover-words-{}", fields::text_of(WORDS)),
     }
 }
 
@@ -174,6 +186,21 @@ const fn missing(toggle: Toggle) -> &'static str {
         Toggle::FixCodeblockGap => {
             "code blocks were not found in this Discord version, so the gap stays"
         }
+        Toggle::MarkdownTables => {
+            "tables were not found in this Discord version, so they stay as text"
+        }
+        Toggle::MessageColors => {
+            "the text of messages was not found in this Discord version, so color codes stay plain"
+        }
+        Toggle::ToneIndicators => {
+            "the text of messages was not found in this Discord version, so tags get no tooltip"
+        }
+        Toggle::RevealAllSpoilers => {
+            "spoilers were not found in this Discord version, so they open one by one"
+        }
+        Toggle::ContentWarning => {
+            "the text of messages was not found in this Discord version, so no words get covered"
+        }
     }
 }
 
@@ -187,7 +214,11 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
 fn sync() -> Status {
     SWITCHBOARD.with_borrow_mut(|switchboard| {
         let status = switchboard.sync(host::wanted, enable);
-        for toggle in [Toggle::ShikiCodeblocks, Toggle::CustomTimestamps] {
+        for toggle in [
+            Toggle::ShikiCodeblocks,
+            Toggle::CustomTimestamps,
+            Toggle::ContentWarning,
+        ] {
             let Some(held) = switchboard.held(toggle) else {
                 continue;
             };

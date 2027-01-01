@@ -365,7 +365,7 @@ fn draw_add(keyword: &Keyword, part: Part) -> Option<Drawing> {
         Hook::PlaceSearch,
         &parts::field("", "Search servers, or paste an ID"),
     )?;
-    area.insert(&hint(search, &["focus"]), None);
+    area.insert(&hint(search, &["focus", "submit"]), None);
     let list = hint(scroll()?, &["row"]);
     area.insert(&list, None);
     let title = if part == Part::AddOnly {
@@ -676,6 +676,13 @@ fn offered(at: u32) -> Option<u64> {
     })
 }
 
+fn only_offer(typed: &str) -> Option<u64> {
+    EDITOR.with_borrow(|editor| match editor.as_ref()?.offered.as_slice() {
+        [only] if !typed.trim().is_empty() => Some(*only),
+        _ => None,
+    })
+}
+
 async fn add_keyword() {
     let added = EDITOR.with_borrow_mut(|editor| {
         let editor = editor.as_mut()?;
@@ -712,7 +719,8 @@ pub async fn event(tag: Hook, event: UiEvent) {
             (Hook::Back, UiEvent::Press) => back().await,
             (Hook::PlaceSearch, UiEvent::Input(typed)) => offer(&typed),
             (Hook::PlaceSearch, UiEvent::Submit(typed)) => {
-                if let Some(id) = pasted_id(&typed) {
+                offer(&typed);
+                if let Some(id) = only_offer(&typed) {
                     add(id).await;
                 }
             }

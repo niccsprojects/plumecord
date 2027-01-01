@@ -75,7 +75,7 @@ pub fn settings() -> Vec<Spec> {
         fields::text(
             SILENCED,
             "User IDs to silence",
-            "Separated by commas. You can also right click a person",
+            "Separated by commas. You can also right-click a person",
             "",
         ),
         fields::button(
@@ -92,7 +92,7 @@ pub fn settings() -> Vec<Spec> {
         fields::text(
             ALLOWED,
             "Always ping me for replies from",
-            "User IDs, separated by commas. You can also right click a person",
+            "User IDs, separated by commas. You can also right-click a person",
             "",
         ),
         fields::text(

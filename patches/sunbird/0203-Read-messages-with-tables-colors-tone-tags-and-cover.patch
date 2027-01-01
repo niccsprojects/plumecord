@@ -1,0 +1,3800 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 00:00:00 +0100
+Subject: [PATCH 203/210] Read messages with tables, colors, tone tags and
+ covered words
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/code_blocks.rs    | 125 ++--
+ crates/runtime-desktop/src/covers.rs         | 197 ++++++
+ crates/runtime-desktop/src/forward_source.rs |  57 +-
+ crates/runtime-desktop/src/jump_links.rs     |  67 ++
+ crates/runtime-desktop/src/link_look.rs      |  54 +-
+ crates/runtime-desktop/src/spoilers.rs       | 203 ++++++
+ crates/runtime-desktop/src/tables.rs         | 669 +++++++++++++++++++
+ crates/runtime-desktop/src/text_marks.rs     | 577 ++++++++++++++++
+ crates/runtime/src/covered.rs                | 193 ++++++
+ crates/sigs/src/locate/code_block.rs         | 390 +++++++++--
+ crates/sigs/src/locate/covers.rs             | 203 ++++++
+ crates/sigs/src/locate/links.rs              | 154 ++++-
+ crates/sigs/src/locate/spoilers.rs           | 127 ++++
+ crates/sigs/src/locate/tables.rs             | 354 ++++++++++
+ 14 files changed, 3254 insertions(+), 116 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/covers.rs
+ create mode 100644 crates/runtime-desktop/src/spoilers.rs
+ create mode 100644 crates/runtime-desktop/src/tables.rs
+ create mode 100644 crates/runtime-desktop/src/text_marks.rs
+ create mode 100644 crates/runtime/src/covered.rs
+ create mode 100644 crates/sigs/src/locate/covers.rs
+ create mode 100644 crates/sigs/src/locate/spoilers.rs
+ create mode 100644 crates/sigs/src/locate/tables.rs
+
+diff --git a/crates/runtime-desktop/src/code_blocks.rs b/crates/runtime-desktop/src/code_blocks.rs
+index 23716ccdb23407ddf8762ce648a0c3f28533df1f..33df8e0b781d00c71cc6e3843517b81a49c7cec7 100644
+--- a/crates/runtime-desktop/src/code_blocks.rs
++++ b/crates/runtime-desktop/src/code_blocks.rs
+@@ -79,10 +79,12 @@ type ViewFn =
+    unsafe extern "C" fn(*const u8, usize, *const u8, usize, usize, usize, usize, usize) -> usize;
+ type BoxFn = unsafe extern "C" fn(*const u8, usize, *const u8) -> usize;
+ type CopyFn = unsafe extern "C" fn(usize, usize, usize, usize, usize, usize) -> usize;
++type WholeFn = unsafe extern "C" fn(*const usize, usize, usize, usize, usize) -> usize;
+ type NodeFn = unsafe extern "C" fn() -> usize;
+ type ChildFn = unsafe extern "C" fn(usize, usize) -> usize;
+ type TextFn = unsafe extern "C" fn(*mut u8) -> *mut u8;
+ type StepFn = unsafe extern "C" fn(*mut u8, *mut u8, *mut u8) -> *mut u8;
++type AddFn = unsafe extern "C" fn(*mut u8, *mut u8) -> usize;
+ type PushFn = unsafe extern "C" fn(usize, *mut u8) -> usize;
+ type HideFn = unsafe extern "C" fn(usize) -> usize;
+ type RevealFn = unsafe extern "C" fn(usize, *const u8, usize) -> usize;
+@@ -157,6 +159,7 @@ static VIEW: OnceLock<ViewFn> = OnceLock::new();
+ static BLOCK: OnceLock<BlockFn> = OnceLock::new();
+ static BOX: OnceLock<BoxFn> = OnceLock::new();
+ static COPY: OnceLock<CopyFn> = OnceLock::new();
++static WHOLE: OnceLock<WholeFn> = OnceLock::new();
+ static LOOK: AtomicU32 = AtomicU32::new(0);
+ static COPIES: LazyLock<Mutex<Copies>> = LazyLock::new(Mutex::default);
+ static TOLD: Told = Told::new();
+@@ -274,18 +277,29 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    // with the node it built.
+    unsafe {
+       let missing = "code blocks: hook failed";
+-      if let Some(orig) =
+-         crate::hook::<BoxFn>(image, found.code, box_detour as *const () as usize, missing)
+-      {
+-         let _ = BOX.set(orig);
+-      }
+-      if let Some(orig) = crate::hook::<CopyFn>(
+-         image,
+-         found.copy,
+-         copy_detour as *const () as usize,
+-         missing,
+-      ) {
+-         let _ = COPY.set(orig);
++      if found.whole {
++         if let Some(orig) = crate::hook::<WholeFn>(
++            image,
++            found.code,
++            whole_detour as *const () as usize,
++            missing,
++         ) {
++            let _ = WHOLE.set(orig);
++         }
++      } else {
++         if let Some(orig) =
++            crate::hook::<BoxFn>(image, found.code, box_detour as *const () as usize, missing)
++         {
++            let _ = BOX.set(orig);
++         }
++         if let Some(orig) = crate::hook::<CopyFn>(
++            image,
++            found.copy,
++            copy_detour as *const () as usize,
++            missing,
++         ) {
++            let _ = COPY.set(orig);
++         }
+       }
+       if let Some(orig) = crate::hook::<BlockFn>(
+          image,
+@@ -322,8 +336,7 @@ fn hooked() -> bool {
+    ROW_OF.get().is_some()
+       && VIEW.get().is_some()
+       && BLOCK.get().is_some()
+-      && BOX.get().is_some()
+-      && COPY.get().is_some()
++      && (WHOLE.get().is_some() || BOX.get().is_some() && COPY.get().is_some())
+ }
+ 
+ pub fn ready() -> bool {
+@@ -437,7 +450,9 @@ fn of(block: usize) -> Option<(Vec<u8>, Of)> {
+       string(&bytes, LANGUAGE, LONGEST_LANGUAGE).filter(|language| !language.trim().is_empty());
+    let sent = string(&bytes, SENT, LONGEST)?;
+    let text = string(&bytes, PARTS, LONGEST);
+-   let parts = word(&bytes, PARTS + 40).filter(|_| text.is_some()).unwrap_or(0);
++   let parts = word(&bytes, PARTS + 40)
++      .filter(|_| text.is_some())
++      .unwrap_or(0);
+    Some((bytes, Of {
+       language,
+       sent,
+@@ -533,14 +548,14 @@ fn color(rgb: u32) -> [f32; 4] {
+    gpui::argb_to_hsla(0xFF00_0000 | rgb)
+ }
+ 
+-struct Steps {
++pub struct Steps {
+    found: &'static CodeBlock,
+    node:  NodeFn,
+    style: StyleFn,
+    alloc: crate::discord::HostAllocFn,
+ }
+ 
+-fn steps() -> Option<Steps> {
++pub fn steps() -> Option<Steps> {
+    let parts = favorite_media::components()?;
+    let found = FOUND.get()?;
+    Some(Steps {
+@@ -554,13 +569,13 @@ fn steps() -> Option<Steps> {
+ }
+ 
+ impl Steps {
+-   fn node(&self, look: impl FnOnce(&Style)) -> usize {
++   pub fn node(&self, look: impl FnOnce(&Style)) -> usize {
+       // SAFETY: Discord's own step for an empty node.
+       let node = unsafe { (self.node)() };
+       self.styled(node, look)
+    }
+ 
+-   fn styled(&self, node: usize, look: impl FnOnce(&Style)) -> usize {
++   pub fn styled(&self, node: usize, look: impl FnOnce(&Style)) -> usize {
+       let mut node = node;
+       // SAFETY: a node this module owns, whose style lives as long as it does.
+       let style = unsafe { (self.style)(&raw mut node) };
+@@ -572,7 +587,7 @@ impl Steps {
+       node
+    }
+ 
+-   fn child(&self, node: usize, child: usize) -> usize {
++   pub fn child(&self, node: usize, child: usize) -> usize {
+       // SAFETY: both are nodes this module owns, and the step takes them over.
+       unsafe { std::mem::transmute::<usize, ChildFn>(self.found.child)(node, child) }
+    }
+@@ -585,7 +600,6 @@ impl Steps {
+       unsafe {
+          std::mem::transmute::<usize, TextFn>(found.text)(text.as_mut_ptr());
+          let make = std::mem::transmute::<usize, StepFn>(found.piece);
+-         let add = std::mem::transmute::<usize, StepFn>(found.add);
+          for (words, rgb) in pieces {
+             let Some(mut words) = completions::host_string(words, self.alloc) else {
+                continue;
+@@ -597,8 +611,19 @@ impl Steps {
+                (&raw mut words).cast(),
+                style.as_mut_ptr(),
+             );
++            if found.whole {
++               std::mem::transmute::<usize, AddFn>(found.add)(
++                  text.as_mut_ptr(),
++                  piece.as_mut_ptr(),
++               );
++               continue;
++            }
+             let mut longer = Scratch::<TEXT_CAP>::zeroed();
+-            add(longer.as_mut_ptr(), text.as_mut_ptr(), piece.as_mut_ptr());
++            std::mem::transmute::<usize, StepFn>(found.add)(
++               longer.as_mut_ptr(),
++               text.as_mut_ptr(),
++               piece.as_mut_ptr(),
++            );
+             text = longer;
+          }
+          std::mem::transmute::<usize, PushFn>(found.push)(node, text.as_mut_ptr())
+@@ -846,7 +871,7 @@ unsafe extern "C" fn row_detour(block: *const u8, context: *const u8, third: usi
+    // SAFETY: Discord's own arguments.
+    let node = unsafe { ROW_OF.wait()(block, context, third) };
+    BUILDING.set(outer);
+-   node
++   crate::tables::finish(block, node)
+ }
+ 
+ unsafe extern "C" fn view_detour(
+@@ -860,27 +885,48 @@ unsafe extern "C" fn view_detour(
+    eighth: usize,
+ ) -> usize {
+    let block = BUILDING.replace(0);
+-   let ours = built(|| {
+-      let (code, node, steps) = drawn(block, text.addr())?;
+-      let mut all = steps.node(|s| {
+-         s.set(s.at.position, POSITION_RELATIVE);
+-         s.length(s.at.size[0], W_FULL);
+-         s.length(s.at.min_size[0], gpui::gpui_px(0.0));
+-      });
+-      // SAFETY: a node this module owns, named as Discord names its own.
+-      all = unsafe {
+-         std::mem::transmute::<usize, RevealFn>(steps.found.group)(all, GROUP.as_ptr(), GROUP.len())
+-      };
+-      all = steps.child(all, node);
+-      let (theme, _) = look()?;
+-      Some(steps.child(all, button(&code.code.text, theme, &steps)))
+-   });
+    // SAFETY: Discord's own arguments.
+-   ours.unwrap_or_else(|| unsafe {
++   built(|| with_button(block, text.addr())).unwrap_or_else(|| unsafe {
+       VIEW.wait()(text, len, parts, fourth, fifth, sixth, seventh, eighth)
+    })
+ }
+ 
++fn with_button(block: usize, text: usize) -> Option<usize> {
++   let (code, node, steps) = drawn(block, text)?;
++   let mut all = steps.node(|s| {
++      s.set(s.at.position, POSITION_RELATIVE);
++      s.length(s.at.size[0], W_FULL);
++      s.length(s.at.min_size[0], gpui::gpui_px(0.0));
++   });
++   // SAFETY: a node this module owns, named as Discord names its own.
++   all = unsafe {
++      std::mem::transmute::<usize, RevealFn>(steps.found.group)(all, GROUP.as_ptr(), GROUP.len())
++   };
++   all = steps.child(all, node);
++   let (theme, _) = look()?;
++   Some(steps.child(all, button(&code.code.text, theme, &steps)))
++}
++
++unsafe extern "C" fn whole_detour(
++   shown: *const usize,
++   second: usize,
++   third: usize,
++   fourth: usize,
++   fifth: usize,
++) -> usize {
++   let block = BUILDING.replace(0);
++   let ours = (block != 0)
++      .then(|| {
++         built(|| {
++            // SAFETY: Discord lends the text's address as the first word.
++            with_button(block, unsafe { shown.as_ref() }.copied()?)
++         })
++      })
++      .flatten();
++   // SAFETY: Discord's own arguments.
++   ours.unwrap_or_else(|| unsafe { WHOLE.wait()(shown, second, third, fourth, fifth) })
++}
++
+ unsafe extern "C" fn block_detour(block: *const u8, context: *const u8) -> usize {
+    // SAFETY: as Discord lends it.
+    let code = unsafe { ours(block, "outside of a chat") };
+@@ -1139,6 +1185,7 @@ mod tests {
+          hide:   0,
+          reveal: 0,
+          style:  0,
++         whole:  false,
+       }));
+       let steps = Steps {
+          found,
+diff --git a/crates/runtime-desktop/src/covers.rs b/crates/runtime-desktop/src/covers.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..39f721d8ddc4d9209436b5c771ad6b9122292c1a
+--- /dev/null
++++ b/crates/runtime-desktop/src/covers.rs
+@@ -0,0 +1,197 @@
++use std::{
++   mem::offset_of,
++   sync::{
++      Arc,
++      Mutex,
++      OnceLock,
++      PoisonError,
++   },
++};
++
++use phoenix_runtime::covered::{
++   self,
++   Words,
++};
++use phoenix_sigs::locate::covers::{
++   COLOR,
++   NUMBER,
++   RUN,
++   SPOILER,
++   STYLE,
++};
++
++use crate::{
++   redraw::{
++      Target,
++      invalidate_or_fallback,
++   },
++   told::Told,
++};
++
++const IS_SPOILER: u16 = 1;
++const OURS: u16 = 0x4000;
++const COVERED: u64 = 0;
++const NOT_READ: u64 = 1;
++const HASH: u32 = 0x811C_9DC5;
++
++static FOUND: OnceLock<usize> = OnceLock::new();
++static WORDS: Mutex<(Option<u32>, Option<Arc<Words>>)> = Mutex::new((None, None));
++static TOLD: Told = Told::new();
++
++#[repr(C, align(8))]
++#[derive(Clone, Copy)]
++pub struct Run {
++   len:   usize,
++   style: [u8; RUN - STYLE],
++}
++
++const _: () = assert!(size_of::<Run>() == RUN && offset_of!(Run, style) == STYLE);
++
++impl Run {
++   fn plain(len: usize, last: usize) -> Self {
++      let mut run = Self {
++         len,
++         style: [0; RUN - STYLE],
++      };
++      run.style[COLOR..COLOR + 4].fill(u8::MAX);
++      run.style[last] = u8::MAX;
++      run
++   }
++
++   fn covered(mut self, len: usize, number: u16) -> Self {
++      self.len = len;
++      let known = [self.style[SPOILER], self.style[SPOILER + 1]];
++      if u16::from_ne_bytes(known) != IS_SPOILER {
++         self.style[SPOILER..SPOILER + 2].copy_from_slice(&IS_SPOILER.to_ne_bytes());
++         self.style[NUMBER..NUMBER + 2].copy_from_slice(&number.to_ne_bytes());
++      }
++      self
++   }
++}
++
++pub fn install(ix: &crate::located::LazyIndex<'_>) {
++   match crate::located::COVERS.get(ix) {
++      Ok(found) if found.plain < RUN - STYLE => {
++         let _ = FOUND.set(found.plain);
++         log::info!("covers: read how a text is styled @ {:#x}", found.text);
++      },
++      Ok(found) => {
++         log::warn!(
++            "covers: a style ends at {:#x}, no words get covered",
++            found.plain
++         );
++      },
++      Err(err) => log::warn!("covers: {err}, no words get covered"),
++   }
++}
++
++pub fn plain() -> Option<usize> {
++   FOUND.get().copied()
++}
++
++pub fn ready() -> bool {
++   FOUND.get().is_some() && crate::tables::hooked()
++}
++
++pub fn set(id: Option<u32>) {
++   let mut held = WORDS.lock().unwrap_or_else(PoisonError::into_inner);
++   if held.0 == id {
++      return;
++   }
++   *held = (id, id.and_then(covered::kept));
++   drop(held);
++   TOLD.forget();
++   invalidate_or_fallback(&[Target::Messages]);
++}
++
++pub fn words() -> Option<Arc<Words>> {
++   WORDS
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .1
++      .clone()
++}
++
++pub fn cover(words: &Words, text: &str, runs: &[Run], plain: usize) -> Option<Vec<Run>> {
++   let found = words.find(text);
++   if found.is_empty() {
++      return None;
++   }
++   let styled = runs
++      .iter()
++      .try_fold(0_usize, |sum, run| sum.checked_add(run.len))
++      .filter(|&sum| sum <= text.len());
++   let Some(styled) = styled else {
++      if TOLD.first(NOT_READ) {
++         log::warn!("covers: a text is styled another way and stays open, told once");
++      }
++      return None;
++   };
++   let rest = (styled < text.len()).then(|| Run::plain(text.len() - styled, plain));
++   let hash = hashed(HASH, text.as_bytes());
++   let mut found = found.into_iter().peekable();
++   let mut out = Vec::with_capacity(runs.len() + 2 * found.len() + 1);
++   let mut at = 0;
++   for run in runs.iter().copied().chain(rest) {
++      let end = at + run.len;
++      while at < end {
++         let (len, start) = match found.peek() {
++            Some(range) if range.start <= at => (range.end.min(end) - at, Some(range.start)),
++            Some(range) if range.start < end => (range.start - at, None),
++            _ => (end - at, None),
++         };
++         out.push(start.map_or(Run { len, ..run }, |start| {
++            run.covered(len, number(hash, start))
++         }));
++         at += len;
++         found.next_if(|range| range.end <= at);
++      }
++   }
++   if TOLD.first(COVERED) {
++      log::info!("covers: covered a word, told once");
++   }
++   Some(out)
++}
++
++fn hashed(from: u32, bytes: &[u8]) -> u32 {
++   bytes.iter().fold(from, |hash, &byte| {
++      (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
++   })
++}
++
++fn number(text: u32, start: usize) -> u16 {
++   let mixed = hashed(text, &start.to_ne_bytes());
++   let [low, high, ..] = (mixed ^ (mixed >> 16)).to_le_bytes();
++   OURS | (u16::from_le_bytes([low, high]) & (OURS - 1))
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   const LAST: usize = 0x59;
++
++   #[test]
++   fn covers_keep_the_length_of_a_text() {
++      let words = Words::read("big dog\nspider\nü");
++      for (text, runs) in [
++         ("a big dog and a spider", vec![4, 3, 2]),
++         ("spider", vec![]),
++         ("ü spider ü", vec![2, 0, 8]),
++      ] {
++         let runs = runs
++            .into_iter()
++            .map(|len| Run::plain(len, LAST))
++            .collect::<Vec<_>>();
++         let covered = cover(&words, text, &runs, LAST).expect("holds a word");
++         assert_eq!(covered.iter().map(|run| run.len).sum::<usize>(), text.len());
++         let mut at = 0;
++         for run in &covered {
++            at += run.len;
++            assert!(run.len > 0 && text.is_char_boundary(at), "{text}");
++         }
++      }
++      assert!(cover(&words, "a spider", &[Run::plain(9, LAST)], LAST).is_none());
++      assert!(cover(&words, "spiders", &[], LAST).is_none());
++   }
++}
+diff --git a/crates/runtime-desktop/src/forward_source.rs b/crates/runtime-desktop/src/forward_source.rs
+index 7501956aec341185cd60f4c62919cd23b9245a5b..132758a6bf5f6eb876e581b80871b549accf211d 100644
+--- a/crates/runtime-desktop/src/forward_source.rs
++++ b/crates/runtime-desktop/src/forward_source.rs
+@@ -154,16 +154,22 @@ pub fn id(value: Option<&Json>) -> Option<u64> {
+ }
+ 
+ #[derive(Clone, Debug, PartialEq, Eq)]
+-enum Mark {
++pub enum Mark {
+    Icon(&'static str),
+    Picture { address: String, round: bool },
+    Letters(String),
+ }
+ 
+ #[derive(Clone, Debug, PartialEq, Eq)]
+-struct Named {
+-   name: String,
+-   mark: Mark,
++pub struct Named {
++   pub name: String,
++   pub mark: Mark,
++}
++
++pub struct Chat {
++   pub named: Named,
++   pub kind:  u64,
++   pub other: Option<u64>,
+ }
+ 
+ #[derive(Clone, Debug, Default, PartialEq, Eq)]
+@@ -406,28 +412,41 @@ fn learn(lines: &mut BoundedCache<Line>, id: u64, source: Source, place: Place)
+    true
+ }
+ 
+-fn read(database: &Path, source: &Source) -> Result<Place, StoreError> {
+-   let first = |sql: &str, key: String| {
+-      store::query(database, sql, &[key]).map(|found| found.rows.into_iter().next())
++fn first(database: &Path, sql: &str, key: String) -> Result<Option<Vec<Cell>>, StoreError> {
++   store::query(database, sql, &[key]).map(|found| found.rows.into_iter().next())
++}
++
++pub fn server_named(database: &Path, id: u64) -> Result<Option<Named>, StoreError> {
++   Ok(first(database, SERVER, format!("{id:020}"))?.and_then(|row| server(id, &row)))
++}
++
++pub fn chat(database: &Path, guild: Option<u64>, id: u64) -> Result<Option<Chat>, StoreError> {
++   let key = format!("{:020}:{id:020}", guild.unwrap_or(0));
++   let Some(row) = first(database, CHANNEL, key)? else {
++      return Ok(None);
++   };
++   let people = match row.get(3).and_then(Cell::text) {
++      Some(ids) => store::query(database, PEOPLE, &[ids.to_owned()])?.rows,
++      None => Vec::new(),
+    };
++   Ok(channel(id, &row, &people).zip(row.first().and_then(number)).map(|(named, kind)| {
++      Chat {
++         named,
++         kind,
++         other: people.first().and_then(|row| number(row.get(4)?)),
++      }
++   }))
++}
++
++fn read(database: &Path, source: &Source) -> Result<Place, StoreError> {
+    let here = source
+       .shown
+       .and_then(|channel| store::channel_guild_in(database, channel));
+    let server = match source.server.filter(|&server| Some(server) != here) {
+-      Some(id) => first(SERVER, format!("{id:020}"))?.and_then(|row| server(id, &row)),
+-      None => None,
+-   };
+-   let key = format!("{:020}:{:020}", source.server.unwrap_or(0), source.channel);
+-   let channel = match first(CHANNEL, key)? {
+-      Some(row) => {
+-         let people = match row.get(3).and_then(Cell::text) {
+-            Some(ids) => store::query(database, PEOPLE, &[ids.to_owned()])?.rows,
+-            None => Vec::new(),
+-         };
+-         channel(source.channel, &row, &people)
+-      },
++      Some(id) => server_named(database, id)?,
+       None => None,
+    };
++   let channel = chat(database, source.server, source.channel)?.map(|chat| chat.named);
+    Ok(Place { server, channel })
+ }
+ 
+diff --git a/crates/runtime-desktop/src/jump_links.rs b/crates/runtime-desktop/src/jump_links.rs
+index dfbab7f7b28b71ba1aa165bbee5b3dcff17a52c3..1f748219c962453ada86985019904f4d13a8194d 100644
+--- a/crates/runtime-desktop/src/jump_links.rs
++++ b/crates/runtime-desktop/src/jump_links.rs
+@@ -1,4 +1,18 @@
+ use std::{
++   fs,
++   io::{
++      self,
++      BufRead as _,
++      BufReader,
++      ErrorKind,
++      Read as _,
++      Write as _,
++   },
++   net::{
++      Ipv4Addr,
++      SocketAddr,
++      TcpStream,
++   },
+    os::windows::process::CommandExt as _,
+    process::Command,
+    sync::{
+@@ -8,6 +22,10 @@ use std::{
+          Ordering,
+       },
+    },
++   time::{
++      Duration,
++      Instant,
++   },
+ };
+ 
+ #[link(name = "user32")]
+@@ -18,6 +36,12 @@ unsafe extern "system" {
+ 
+ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+ 
++const PORT: &str = "app.port";
++const TAKEN: &str = "ok";
++const LONGEST_ANSWER: u64 = 0x2000;
++const REACHES: Duration = Duration::from_millis(250);
++const ANSWERS: Duration = Duration::from_secs(2);
++
+ static ON: AtomicBool = AtomicBool::new(false);
+ 
+ pub fn enable(on: bool) {
+@@ -147,6 +171,19 @@ pub fn go(url: &str) -> bool {
+    std::thread::Builder::new()
+       .name("sunbird-jump".to_owned())
+       .spawn(move || {
++         let since = Instant::now();
++         if in_front() {
++            match hand_over(&link) {
++               Ok(()) => {
++                  log::info!(
++                     "jump links: Discord took a link in {} ms",
++                     since.elapsed().as_millis()
++                  );
++                  return;
++               },
++               Err(err) => log::info!("jump links: {err}, starting Discord with the link"),
++            }
++         }
+          let started = std::env::current_exe().and_then(|exe| {
+             Command::new(exe)
+                .args(["--url", "--", &link])
+@@ -160,3 +197,33 @@ pub fn go(url: &str) -> bool {
+       })
+       .is_ok()
+ }
++
++fn hand_over(link: &str) -> io::Result<()> {
++   let odd = |what: &str| io::Error::new(ErrorKind::InvalidData, what.to_owned());
++   let files = phoenix_runtime::state()
++      .ok_or_else(|| odd("the runtime has not started"))?
++      .files_dir();
++   let published = fs::read_to_string(files.join(PORT))?;
++   let (port, word) = published
++      .trim()
++      .split_once(' ')
++      .and_then(|(port, word)| Some((port.parse::<u16>().ok()?, word)))
++      .ok_or_else(|| odd("Discord takes no links now"))?;
++   let line = format!("{word}\n{}\n", serde_json::json!(["--url", "--", link]));
++   let mut discord =
++      TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), REACHES)?;
++   discord.set_nodelay(true)?;
++   discord.set_write_timeout(Some(ANSWERS))?;
++   discord.set_read_timeout(Some(ANSWERS))?;
++   discord.write_all(line.as_bytes())?;
++   let mut answer = String::new();
++   match BufReader::new(discord.take(LONGEST_ANSWER)).read_line(&mut answer) {
++      Err(err) if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
++         log::warn!("jump links: Discord has not answered yet");
++         Ok(())
++      },
++      Err(err) => Err(err),
++      Ok(_) if answer.trim() == TAKEN => Ok(()),
++      Ok(_) => Err(odd("Discord did not take the link")),
++   }
++}
+diff --git a/crates/runtime-desktop/src/link_look.rs b/crates/runtime-desktop/src/link_look.rs
+index b8ae4df7cc178a01f668f4a5cdc6147436f28689..c8fe005563e3056946c5054f6246c6979dfaee8f 100644
+--- a/crates/runtime-desktop/src/link_look.rs
++++ b/crates/runtime-desktop/src/link_look.rs
+@@ -85,6 +85,7 @@ type Tips = BoundedCache<Option<String>>;
+ static BAR: OnceLock<ReplyBar> = OnceLock::new();
+ static DRAW: OnceLock<DrawFn> = OnceLock::new();
+ static NAME: OnceLock<NodeFn> = OnceLock::new();
++static NAMED: [OnceLock<NodeFn>; 2] = [const { OnceLock::new() }; 2];
+ static CHILD: OnceLock<NodeFn> = OnceLock::new();
+ static FOUND: OnceLock<LinkPiece> = OnceLock::new();
+ static PRESS: OnceLock<StepFn> = OnceLock::new();
+@@ -203,10 +204,34 @@ fn install_steps(image: &Image<'static>, found: ReplyBar) {
+       log::warn!("replies: the name in the line was not found, so the time goes at its end");
+       return;
+    };
+-   for (step, detour, orig) in [
+-      (steps.name, name_detour as NodeFn, &NAME),
+-      (steps.child, child_detour, &CHILD),
+-   ] {
++   if let Some(sites) = steps.sites {
++      let detours = [named_detour::<0> as NodeFn, named_detour::<1>];
++      for ((site, detour), orig) in sites.into_iter().zip(detours).zip(&NAMED) {
++         // SAFETY: the locator found each as a call that hangs the name into
++         // its row, with the two words the step for it takes.
++         let hooked = unsafe {
++            crate::hook_call::<NodeFn>(
++               image,
++               site,
++               detour as *const () as usize,
++               "replies: hook of the name failed",
++            )
++         };
++         let Some(hooked) = hooked else {
++            return;
++         };
++         let _ = orig.set(hooked);
++      }
++   }
++   let name = steps
++      .sites
++      .is_none()
++      .then_some((steps.name, name_detour as NodeFn, &NAME));
++   for (step, detour, orig) in
++      name
++         .into_iter()
++         .chain([(steps.child, child_detour as NodeFn, &CHILD)])
++   {
+       // SAFETY: both take at most two words and answer with a node, checked by
+       // the locator.
+       let hooked = unsafe {
+@@ -222,7 +247,26 @@ fn install_steps(image: &Image<'static>, found: ReplyBar) {
+       };
+       let _ = orig.set(hooked);
+    }
+-   log::info!("replies: hooked the name in the line @ {:#x}", steps.name);
++   log::info!(
++      "replies: hooked the name in the line @ {:#x}",
++      steps.sites.map_or(steps.name, |[first, _]| first)
++   );
++}
++
++unsafe extern "C" fn named_detour<const SITE: usize>(
++   a0: usize,
++   a1: usize,
++   a2: usize,
++   a3: usize,
++) -> usize {
++   LINE.set(LINE.get().map(|line| {
++      Line {
++         named: true,
++         ..line
++      }
++   }));
++   // SAFETY: Discord's own arguments.
++   unsafe { NAMED[SITE].wait()(a0, a1, a2, a3) }
+ }
+ 
+ unsafe extern "C" fn name_detour(a0: usize, a1: usize, a2: usize, a3: usize) -> usize {
+diff --git a/crates/runtime-desktop/src/spoilers.rs b/crates/runtime-desktop/src/spoilers.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6970a2dd15c31336bb359022985e7ddecb5ac6d6
+--- /dev/null
++++ b/crates/runtime-desktop/src/spoilers.rs
+@@ -0,0 +1,203 @@
++use std::{
++   cell::Cell,
++   collections::HashSet,
++   panic::catch_unwind,
++   sync::{
++      LazyLock,
++      Mutex,
++      OnceLock,
++      PoisonError,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++   },
++   time::{
++      Duration,
++      Instant,
++   },
++};
++
++use phoenix_hook::image::Image;
++use phoenix_sigs::locate::spoilers::{
++   MESSAGE,
++   NUMBER,
++};
++
++use crate::{
++   os::{
++      DesktopOs as _,
++      Os,
++   },
++   redraw::{
++      Target,
++      invalidate_or_fallback,
++   },
++   told::Told,
++};
++
++type OpenFn = unsafe extern "C" fn(*const u8, u64, u16) -> bool;
++type ToggleFn = unsafe extern "C" fn(*mut u8, u64, u16) -> bool;
++type ActionFn = unsafe extern "C" fn(*const u8) -> *const u8;
++
++const MOST: usize = 4096;
++const PRESS_LASTS: Duration = Duration::from_secs(1);
++const ALL_LASTS: Duration = Duration::from_millis(600);
++const MESSAGES: u64 = 0;
++
++static OPEN: OnceLock<OpenFn> = OnceLock::new();
++static TOGGLE: OnceLock<ToggleFn> = OnceLock::new();
++static ACTION: OnceLock<(ActionFn, u64)> = OnceLock::new();
++static ON: AtomicBool = AtomicBool::new(false);
++static OPENED: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(Mutex::default);
++static TOLD: Told = Told::new();
++
++#[derive(Clone, Copy)]
++struct Press {
++   message: u64,
++   number:  u16,
++   all:     bool,
++   at:      Instant,
++}
++
++thread_local! {
++   static PRESSED: Cell<Option<Press>> = const { Cell::new(None) };
++   static ALL_UNTIL: Cell<Option<Instant>> = const { Cell::new(None) };
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = match crate::located::SPOILERS.get(ix) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("spoilers: {err}, they open one by one");
++         return;
++      },
++   };
++   // SAFETY: the locator read the words each takes, a message, a spoiler's
++   // number and a yes or no, and that the last answers with an action or null.
++   unsafe {
++      let Some(action) = crate::hook::<ActionFn>(
++         image,
++         found.action,
++         action_detour as *const () as usize,
++         "spoilers: hook of a press failed",
++      ) else {
++         return;
++      };
++      let _ = ACTION.set((action, found.tag));
++      let Some(toggle) = crate::hook::<ToggleFn>(
++         image,
++         found.toggle,
++         toggle_detour as *const () as usize,
++         "spoilers: hook of the kept ones failed",
++      ) else {
++         return;
++      };
++      let _ = TOGGLE.set(toggle);
++      if let Some(open) = crate::hook::<OpenFn>(
++         image,
++         found.open,
++         open_detour as *const () as usize,
++         "spoilers: hook of the question failed",
++      ) {
++         let _ = OPEN.set(open);
++         log::info!("spoilers: hooked them @ {:#x}", found.open);
++      }
++   }
++}
++
++pub fn ready() -> bool {
++   OPEN.get().is_some()
++}
++
++pub fn set(on: bool) {
++   if ON.swap(on, Ordering::AcqRel) != on {
++      opened().clear();
++      TOLD.forget();
++      invalidate_or_fallback(&[Target::Messages]);
++   }
++}
++
++fn opened() -> std::sync::MutexGuard<'static, HashSet<u64>> {
++   OPENED.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++unsafe extern "C" fn open_detour(view: *const u8, message: u64, number: u16) -> bool {
++   // SAFETY: Discord's own arguments.
++   let open = unsafe { OPEN.wait()(view, message, number) };
++   if open || !ON.load(Ordering::Acquire) {
++      return open;
++   }
++   catch_unwind(|| {
++      if ALL_UNTIL.get().is_some_and(|until| Instant::now() < until) {
++         keep(message);
++         return true;
++      }
++      opened().contains(&message)
++   })
++   .unwrap_or(false)
++}
++
++unsafe extern "C" fn action_detour(press: *const u8) -> *const u8 {
++   let (read, tag) = *ACTION.wait();
++   // SAFETY: Discord's own argument.
++   let action = unsafe { read(press) };
++   if !action.is_null() {
++      // SAFETY: a live action.
++      let _ = catch_unwind(|| unsafe { crate::text_marks::pressed(action) });
++   }
++   if ON.load(Ordering::Acquire) && !action.is_null() {
++      // SAFETY: a live action starts with its tag, and one with this tag holds
++      // a message and a number.
++      let _ = catch_unwind(|| unsafe {
++         if action.cast::<u64>().read_unaligned() != tag {
++            return;
++         }
++         let held = Os::tap_modifiers();
++         PRESSED.set(held.ctrl.then(|| {
++            Press {
++               message: action.add(MESSAGE).cast::<u64>().read_unaligned(),
++               number:  action.add(NUMBER).cast::<u16>().read_unaligned(),
++               all:     held.shift,
++               at:      Instant::now(),
++            }
++         }));
++      });
++   }
++   action
++}
++
++unsafe extern "C" fn toggle_detour(kept: *mut u8, message: u64, number: u16) -> bool {
++   // SAFETY: Discord's own arguments.
++   let known = unsafe { TOGGLE.wait()(kept, message, number) };
++   if ON.load(Ordering::Acquire)
++      && let Some(press) = PRESSED.get()
++      && (press.message, press.number) == (message, number)
++   {
++      PRESSED.set(None);
++      if press.at.elapsed() < PRESS_LASTS {
++         let _ = catch_unwind(|| pressed(press));
++      }
++   }
++   known
++}
++
++fn pressed(press: Press) {
++   if press.all {
++      ALL_UNTIL.set(Some(Instant::now() + ALL_LASTS));
++   } else {
++      keep(press.message);
++   }
++   if TOLD.first(MESSAGES) {
++      log::info!("spoilers: opened all of a message or chat, told once");
++   }
++   invalidate_or_fallback(&[Target::Messages]);
++}
++
++fn keep(message: u64) {
++   let mut opened = opened();
++   if opened.len() >= MOST {
++      opened.clear();
++   }
++   opened.insert(message);
++}
+diff --git a/crates/runtime-desktop/src/tables.rs b/crates/runtime-desktop/src/tables.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f2a511b253a44f7235090320ec5a9848be1c4325
+--- /dev/null
++++ b/crates/runtime-desktop/src/tables.rs
+@@ -0,0 +1,669 @@
++use std::{
++   cell::Cell,
++   ffi::c_void,
++   ops::Range,
++   panic::{
++      AssertUnwindSafe,
++      catch_unwind,
++   },
++   sync::{
++      OnceLock,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++   },
++};
++
++use phoenix_hook::image::Image;
++use phoenix_runtime::covered::Words;
++use phoenix_sigs::locate::{
++   covers::RUNS,
++   tables::{
++      BLOCK,
++      HEADER,
++      LIST,
++      PARAGRAPH,
++      RICH,
++      ROWS,
++      TABLE,
++      TEXT,
++      table_start,
++   },
++};
++
++use crate::{
++   code_blocks,
++   covers::{
++      self,
++      Run,
++   },
++   gpui::{
++      self,
++      W_FULL,
++      zoomed,
++   },
++   redraw::{
++      Target,
++      invalidate_or_fallback,
++   },
++   told::Told,
++};
++
++type ListFn = unsafe extern "C" fn(
++   *mut c_void,
++   *const Block,
++   usize,
++   usize,
++   *const c_void,
++   usize,
++   *mut c_void,
++) -> *mut c_void;
++type SliceFn = unsafe extern "C" fn(*mut Rich, *const Rich, usize, usize) -> *mut Rich;
++type FreeFn = unsafe extern "C" fn(*mut Rich);
++type ScrollFn = unsafe extern "C" fn(usize, u8, u8) -> usize;
++
++const MOST_BLOCKS: usize = 4096;
++const LONGEST: usize = 64 << 10;
++const MOST_COLUMNS: usize = 64;
++const MOST_CELLS: usize = 4096;
++const MOST_GIVEN_UP: usize = 8;
++const NONE: usize = usize::MAX;
++const SMALL_PRINT: u8 = 2;
++
++const FLEX: u8 = 1;
++const ROW: u8 = 0;
++const TOP: usize = 0;
++const BOTTOM: usize = 2;
++const AROUND_PX: f32 = 4.0;
++const LETTER_PX: f32 = 6.0;
++const CELL_PX: f32 = 17.0;
++const WIDEST_PX: f32 = 180.0;
++
++const LEFT: u8 = 1;
++const CENTER: u8 = 2;
++const RIGHT: u8 = 3;
++
++const DREW: u64 = 0;
++const NOT_READ: u64 = 1;
++const NO_BOX: u64 = 2;
++
++struct Steps {
++   slice:    SliceFn,
++   free:     FreeFn,
++   scroll:   ScrollFn,
++   optional: bool,
++}
++
++static STEPS: OnceLock<Steps> = OnceLock::new();
++static LISTS: [OnceLock<ListFn>; 8] = [const { OnceLock::new() }; 8];
++static DETOURS: [ListFn; 8] = [
++   list_detour::<0>,
++   list_detour::<1>,
++   list_detour::<2>,
++   list_detour::<3>,
++   list_detour::<4>,
++   list_detour::<5>,
++   list_detour::<6>,
++   list_detour::<7>,
++];
++static ON: AtomicBool = AtomicBool::new(false);
++static TOLD: Told = Told::new();
++
++thread_local! {
++   static OURS: Cell<*const Split> = const { Cell::new(std::ptr::null()) };
++}
++
++#[repr(C, align(8))]
++#[derive(Clone, Copy)]
++struct Block([u8; BLOCK]);
++
++#[repr(C, align(8))]
++struct Rich([u8; RICH]);
++
++#[repr(C)]
++#[derive(Clone, Copy)]
++struct List {
++   cap: usize,
++   ptr: *const c_void,
++   len: usize,
++}
++
++const _: () = assert!(size_of::<List>() == LIST);
++
++impl List {
++   const fn of<T>(items: &[T]) -> Self {
++      Self {
++         cap: items.len(),
++         ptr: items.as_ptr().cast(),
++         len: items.len(),
++      }
++   }
++}
++
++impl Block {
++   fn put(&mut self, at: usize, list: List) {
++      for (word, value) in [list.cap, list.ptr.expose_provenance(), list.len]
++         .into_iter()
++         .enumerate()
++      {
++         let at = at + 8 * word;
++         self.0[at..at + 8].copy_from_slice(&value.to_ne_bytes());
++      }
++   }
++}
++
++impl Drop for Rich {
++   fn drop(&mut self) {
++      if let Some(steps) = STEPS.get() {
++         // SAFETY: only `cut` makes one, from what Discord's own step wrote,
++         // and Discord frees its own with this step.
++         unsafe { (steps.free)(self) };
++      }
++   }
++}
++
++#[derive(Debug, Default, PartialEq)]
++struct Table {
++   sides: Vec<u8>,
++   rows:  Vec<Vec<Range<usize>>>,
++   wide:  f32,
++}
++
++#[derive(Debug, PartialEq)]
++enum Piece {
++   Text(Range<usize>),
++   Table(Table),
++}
++
++struct Kept {
++   _sides: Vec<u8>,
++   _cells: Vec<Vec<Rich>>,
++   _rows:  Vec<List>,
++}
++
++#[derive(Default)]
++struct Split {
++   blocks: Vec<Block>,
++   skip:   usize,
++   tables: Vec<(usize, f32)>,
++   runs:   Vec<Vec<Run>>,
++   texts:  Vec<Rich>,
++   kept:   Vec<Kept>,
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = match crate::located::MESSAGE_TABLES.get(ix) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("tables: {err}, they stay as text");
++         return;
++      },
++   };
++   if gpui::style_offsets().is_none_or(|at| at.overflow_x != found.overflow)
++      || found.lists.len() > LISTS.len()
++   {
++      log::warn!("tables: a step fits no node or there are too many, they stay as text");
++      return;
++   }
++   for ((&list, detour), next) in found.lists.iter().zip(DETOURS).zip(&LISTS) {
++      // SAFETY: the locator read seven words, the first the return slot, and
++      // that the second and third are a slice of blocks.
++      let Some(orig) =
++         (unsafe { crate::hook::<ListFn>(image, list, detour as usize, "tables: hook failed") })
++      else {
++         return;
++      };
++      let _ = next.set(orig);
++   }
++   // SAFETY: the locator read the words each takes and what they do with them.
++   let steps = unsafe {
++      Steps {
++         slice:    std::mem::transmute::<usize, SliceFn>(found.slice),
++         free:     std::mem::transmute::<usize, FreeFn>(found.free),
++         scroll:   std::mem::transmute::<usize, ScrollFn>(found.scroll),
++         optional: found.optional,
++      }
++   };
++   let _ = STEPS.set(steps);
++   log::info!("tables: hooked {} steps", found.lists.len());
++}
++
++pub fn hooked() -> bool {
++   STEPS.get().is_some()
++}
++
++pub fn ready() -> bool {
++   hooked() && code_blocks::ready()
++}
++
++pub fn set(on: bool) {
++   if ON.swap(on, Ordering::AcqRel) != on {
++      TOLD.forget();
++      log::info!("tables: {}", if on { "on" } else { "off" });
++      invalidate_or_fallback(&[Target::Messages]);
++   }
++}
++
++unsafe extern "C" fn list_detour<const N: usize>(
++   out: *mut c_void,
++   blocks: *const Block,
++   len: usize,
++   skip: usize,
++   context: *const c_void,
++   third: usize,
++   edited: *mut c_void,
++) -> *mut c_void {
++   let (tables, words) = (ON.load(Ordering::Acquire), covers::words());
++   let split = STEPS
++      .get()
++      .filter(|_| {
++         (tables || words.is_some()) && !blocks.is_null() && (1..=MOST_BLOCKS).contains(&len)
++      })
++      .and_then(|steps| {
++         // SAFETY: Discord lends its blocks for the call.
++         let blocks = unsafe { std::slice::from_raw_parts(blocks, len) };
++         catch_unwind(AssertUnwindSafe(|| {
++            split(blocks, skip, steps, tables, words.as_deref())
++         }))
++         .unwrap_or_else(|_| {
++            if TOLD.first(NOT_READ) {
++               log::warn!("tables: a message could not be read and stays as text, told once");
++            }
++            None
++         })
++      });
++   let next = LISTS[N].wait();
++   let Some(split) = split else {
++      // SAFETY: Discord's own arguments.
++      return unsafe { next(out, blocks, len, skip, context, third, edited) };
++   };
++   let outer = OURS.replace(&raw const split);
++   // SAFETY: Discord's own arguments, with blocks laid out as its own that live
++   // until the call is done. It only borrows them.
++   let answer = unsafe {
++      next(
++         out,
++         split.blocks.as_ptr(),
++         split.blocks.len(),
++         split.skip,
++         context,
++         third,
++         edited,
++      )
++   };
++   OURS.set(outer);
++   if !split.tables.is_empty() && TOLD.first(DREW) {
++      log::info!("tables: drew one, told once");
++   }
++   answer
++}
++
++fn word(block: &Block, at: usize) -> usize {
++   let mut bytes = [0; 8];
++   bytes.copy_from_slice(&block.0[TEXT + at..TEXT + at + 8]);
++   usize::from_ne_bytes(bytes)
++}
++
++fn text(block: &Block) -> Option<&str> {
++   if block.0[0] > SMALL_PRINT {
++      return None;
++   }
++   let (ptr, len) = (word(block, 8), word(block, 16));
++   if ptr == 0 || !(1..=LONGEST).contains(&len) {
++      return None;
++   }
++   // SAFETY: a paragraph starts with its string, which lives as long as it.
++   let bytes = unsafe { std::slice::from_raw_parts(std::ptr::with_exposed_provenance(ptr), len) };
++   std::str::from_utf8(bytes).ok()
++}
++
++fn covered(block: &Block, words: &Words) -> Option<(Block, Vec<Run>)> {
++   let (ptr, len) = (word(block, RUNS + 8), word(block, RUNS + 16));
++   let runs: &[Run] = if len == 0 {
++      &[]
++   } else if ptr == 0 || len > LONGEST {
++      return None;
++   } else {
++      // SAFETY: a text holds a list of its looks there, which lives as long as
++      // it. The locator read where it is and the size of one.
++      unsafe { std::slice::from_raw_parts(std::ptr::with_exposed_provenance(ptr), len) }
++   };
++   let runs = covers::cover(words, text(block)?, runs, covers::plain()?)?;
++   let mut block = *block;
++   block.put(TEXT + RUNS, List::of(&runs));
++   Some((block, runs))
++}
++
++fn drawn(block: &Block) -> Option<Vec<Piece>> {
++   let text = text(block).filter(|text| block.0[0] == PARAGRAPH && text.contains('|'))?;
++   pieces(text)
++}
++
++fn split(
++   blocks: &[Block],
++   skip: usize,
++   steps: &Steps,
++   tables: bool,
++   words: Option<&Words>,
++) -> Option<Split> {
++   let found = blocks
++      .iter()
++      .enumerate()
++      .filter_map(|(at, block)| {
++         let covered = words.and_then(|words| covered(block, words));
++         let pieces = tables.then(|| drawn(block)).flatten();
++         (covered.is_some() || pieces.is_some()).then_some((at, covered, pieces))
++      })
++      .collect::<Vec<_>>();
++   if found.is_empty() {
++      return None;
++   }
++   let mut all = Split::default();
++   let mut found = found.into_iter().peekable();
++   for (at, block) in blocks.iter().enumerate() {
++      if at == skip {
++         all.skip = all.blocks.len();
++      }
++      let Some((_, covered, pieces)) = found.next_if(|(of, ..)| *of == at) else {
++         all.blocks.push(*block);
++         continue;
++      };
++      let (block, runs) = covered.unwrap_or_else(|| (*block, Vec::new()));
++      if let Some(pieces) = pieces {
++         // SAFETY: a paragraph is its tag and then its text.
++         let rich = unsafe { block.0.as_ptr().add(TEXT).cast::<Rich>() };
++         for piece in pieces {
++            all.add(piece, rich, steps);
++         }
++      } else {
++         all.blocks.push(block);
++      }
++      all.runs.push(runs);
++   }
++   if skip >= blocks.len() {
++      all.skip = all.blocks.len();
++   }
++   Some(all)
++}
++
++fn cut(rich: *const Rich, range: Range<usize>, steps: &Steps) -> Rich {
++   let mut out = std::mem::MaybeUninit::<Rich>::uninit();
++   // SAFETY: the step writes a whole text of its own for a range of one that
++   // is lent to it.
++   unsafe {
++      (steps.slice)(out.as_mut_ptr(), rich, range.start, range.end);
++      out.assume_init()
++   }
++}
++
++impl Split {
++   fn add(&mut self, piece: Piece, rich: *const Rich, steps: &Steps) {
++      let mut block = Block([0; BLOCK]);
++      match piece {
++         Piece::Text(range) => {
++            let text = cut(rich, range, steps);
++            block.0[0] = PARAGRAPH;
++            block.0[TEXT..].copy_from_slice(&text.0);
++            self.texts.push(text);
++         },
++         Piece::Table(table) => {
++            let cells = table
++               .rows
++               .into_iter()
++               .map(|row| {
++                  row.into_iter()
++                     .map(|range| cut(rich, range, steps))
++                     .collect::<Vec<_>>()
++               })
++               .collect::<Vec<_>>();
++            let rows = cells
++               .iter()
++               .skip(1)
++               .map(|row| List::of(row))
++               .collect::<Vec<_>>();
++            block.0[0] = TABLE;
++            let start = table_start(steps.optional);
++            if steps.optional {
++               block.0[TEXT..TEXT + 8].copy_from_slice(&NONE.to_ne_bytes());
++            }
++            block.put(start, List::of(&table.sides));
++            block.put(start + HEADER, List::of(&cells[0]));
++            block.put(start + ROWS, List::of(&rows));
++            self.tables.push((self.blocks.len(), table.wide));
++            self.kept.push(Kept {
++               _sides: table.sides,
++               _cells: cells,
++               _rows:  rows,
++            });
++         },
++      }
++      self.blocks.push(block);
++   }
++}
++
++pub fn finish(block: *const u8, node: usize) -> usize {
++   let ours = OURS.get();
++   if ours.is_null() || node == 0 {
++      return node;
++   }
++   // SAFETY: `list_detour` holds it while Discord builds its blocks on this
++   // thread and takes it back after.
++   let ours = unsafe { &*ours };
++   let wide = ours.tables.iter().find_map(|&(at, wide)| {
++      (std::ptr::from_ref(&ours.blocks[at]).addr() == block.addr()).then_some(wide)
++   });
++   let Some(wide) = wide else {
++      return node;
++   };
++   boxed(node, wide).unwrap_or_else(|| {
++      if TOLD.first(NO_BOX) {
++         log::warn!("tables: no box for one, it does not scroll, told once");
++      }
++      node
++   })
++}
++
++fn boxed(node: usize, wide: f32) -> Option<usize> {
++   let steps = code_blocks::steps()?;
++   let scroll = STEPS.get()?.scroll;
++   let node = steps.styled(node, |s| s.length(s.at.min_size[0], zoomed(wide)));
++   let around = steps.node(|s| {
++      s.set(s.at.display, FLEX);
++      s.set(s.at.flex_direction, ROW);
++      s.length(s.at.size[0], W_FULL);
++      s.length(s.at.min_size[0], gpui::gpui_px(0.0));
++      s.lengths(&[s.at.margin[TOP], s.at.margin[BOTTOM]], zoomed(AROUND_PX));
++      if let Some(restrict) = s.at.restrict_scroll {
++         s.set(restrict, 1);
++      }
++   });
++   // SAFETY: Discord's own step on a node this module owns, with what it gives
++   // its own tables.
++   let around = unsafe { scroll(around, 0, 1) };
++   Some(steps.child(around, node))
++}
++
++fn pieces(text: &str) -> Option<Vec<Piece>> {
++   let mut lines = Vec::new();
++   let mut at = 0;
++   for line in text.split('\n') {
++      lines.push(at..at + line.len());
++      at += line.len() + 1;
++   }
++   let mut found = Vec::new();
++   let mut from = 0;
++   let mut at = 0;
++   let mut given_up = 0;
++   while at + 1 < lines.len() && given_up < MOST_GIVEN_UP {
++      let Some((table, rows)) = table(text, &lines[at..], &mut given_up) else {
++         at += 1;
++         continue;
++      };
++      push_text(text, from..lines[at].start, &mut found);
++      found.push(Piece::Table(table));
++      at += rows;
++      from = lines.get(at).map_or(text.len(), |line| line.start);
++   }
++   if found.is_empty() {
++      return None;
++   }
++   push_text(text, from..text.len(), &mut found);
++   Some(found)
++}
++
++fn push_text(text: &str, range: Range<usize>, found: &mut Vec<Piece>) {
++   let part = &text[range.clone()];
++   let kept = part.trim_matches(['\n', '\r']);
++   if !kept.trim().is_empty() {
++      let start = range.start + (part.len() - part.trim_start_matches(['\n', '\r']).len());
++      found.push(Piece::Text(start..start + kept.len()));
++   }
++}
++
++fn table(
++   text: &str,
++   lines: &[Range<usize>],
++   given_up: &mut usize,
++) -> Option<(Table, usize)> {
++   let [head, dashes, rest @ ..] = lines else {
++      return None;
++   };
++   if !text[dashes.clone()].contains('-') {
++      return None;
++   }
++   let head = cells(text, head)?;
++   let sides = sides(text, dashes)?;
++   if head.len() != sides.len() || head.len() > MOST_COLUMNS {
++      return None;
++   }
++   let mut table = Table {
++      rows: vec![head],
++      ..Table::default()
++   };
++   for line in rest {
++      let Some(mut row) = cells(text, line) else {
++         break;
++      };
++      if row.len() > sides.len() || table.rows.len() * sides.len() >= MOST_CELLS {
++         *given_up += 1;
++         return None;
++      }
++      row.resize(sides.len(), line.start..line.start);
++      table.rows.push(row);
++   }
++   table.wide = (0..sides.len())
++      .map(|column| {
++         let most = table
++            .rows
++            .iter()
++            .map(|row| text[row[column].clone()].chars().count())
++            .max()
++            .unwrap_or_default();
++         let most = f32::from(u16::try_from(most).unwrap_or(u16::MAX));
++         most.mul_add(LETTER_PX, CELL_PX).min(WIDEST_PX)
++      })
++      .sum();
++   table.sides = sides;
++   let lines = table.rows.len() + 1;
++   Some((table, lines))
++}
++
++fn cells(text: &str, line: &Range<usize>) -> Option<Vec<Range<usize>>> {
++   let whole = &text[line.clone()];
++   let inner = whole.trim();
++   if !inner.contains('|') {
++      return None;
++   }
++   let start = line.start + (whole.len() - whole.trim_start().len());
++   let first = usize::from(inner.starts_with('|'));
++   let last = if inner.len() > first && inner.ends_with('|') {
++      inner.len() - 1
++   } else {
++      inner.len()
++   };
++   let mut at = start + first;
++   Some(
++      inner[first..last]
++         .split('|')
++         .map(|cell| {
++            let from = at + (cell.len() - cell.trim_start().len());
++            let range = from..from + cell.trim().len();
++            at += cell.len() + 1;
++            range
++         })
++         .collect(),
++   )
++}
++
++fn sides(text: &str, line: &Range<usize>) -> Option<Vec<u8>> {
++   let edged = text[line.clone()].trim().starts_with('|');
++   cells(text, line)?
++      .into_iter()
++      .map(|cell| {
++         let cell = &text[cell];
++         let dashes = cell.trim_start_matches(':').trim_end_matches(':');
++         let (left, right) = (cell.starts_with(':'), cell.ends_with(':'));
++         let whole = usize::from(left) + usize::from(right) + dashes.len() == cell.len();
++         let fits = whole
++            && dashes.bytes().all(|byte| byte == b'-')
++            && dashes.len() >= if edged { 1 } else { 3 };
++         fits.then_some(match (left, right) {
++            (true, true) => CENTER,
++            (false, true) => RIGHT,
++            (true, false) => LEFT,
++            (false, false) => 0,
++         })
++      })
++      .collect()
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   fn read(text: &str) -> Vec<Vec<Vec<&str>>> {
++      pieces(text)
++         .into_iter()
++         .flatten()
++         .map(|piece| {
++            match piece {
++               Piece::Text(range) => vec![vec![&text[range]]],
++               Piece::Table(table) => {
++                  table
++                     .rows
++                     .into_iter()
++                     .map(|row| row.into_iter().map(|cell| &text[cell]).collect())
++                     .collect()
++               },
++            }
++         })
++         .collect()
++   }
++
++   #[test]
++   fn no_text_is_lost_or_cut_inside_a_letter() {
++      assert_eq!(
++         read("Hi ü\n\n| a | ß |\n|:--|--:|\n| 1 |\n|  | 日本 |\nbye"),
++         [
++            vec![vec!["Hi ü"]],
++            vec![vec!["a", "ß"], vec!["1", ""], vec!["", "日本"]],
++            vec![vec!["bye"]],
++         ]
++      );
++      for text in [
++         "",
++         "|",
++         "a | b",
++         "| a | b |\n|---|",
++         "| a | b |\n|---|---|\n| 1 | 2 | 3 |",
++         "a\n---",
++         "|\n|",
++         "||\n--",
++         "| a |\n| b |",
++         "a | b\n- | -",
++      ] {
++         assert_eq!(pieces(text), None, "{text:?}");
++      }
++   }
++}
+diff --git a/crates/runtime-desktop/src/text_marks.rs b/crates/runtime-desktop/src/text_marks.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9b80f21c25423e593b35a2d5312cbdf2fecc9b3f
+--- /dev/null
++++ b/crates/runtime-desktop/src/text_marks.rs
+@@ -0,0 +1,577 @@
++use std::{
++   cell::Cell,
++   ops::Range,
++   panic::catch_unwind,
++   sync::{
++      OnceLock,
++      atomic::{
++         AtomicU8,
++         Ordering,
++      },
++   },
++   time::{
++      Duration,
++      Instant,
++   },
++};
++
++use phoenix_hook::image::Image;
++use phoenix_sigs::locate::pieces::{
++   MOST_ACTION,
++   MessagePieces,
++   PieceExtras,
++};
++
++use crate::{
++   completions::{
++      self,
++      Raw,
++   },
++   discord::HostAllocFn,
++   gpui::{
++      self,
++      SharedString,
++   },
++   link_open::drop_shared,
++   redraw::{
++      Target,
++      invalidate_or_fallback,
++   },
++   told::Told,
++};
++
++type PushFn = unsafe extern "C" fn(*mut u8, *mut u8) -> usize;
++type TooltipFn = unsafe extern "C" fn(*mut u8, *mut u8, *mut Raw) -> *mut u8;
++type KindFn = unsafe extern "C" fn(*mut u8, *mut u8, u8) -> *mut u8;
++type PressFn = unsafe extern "C" fn(*mut u8, *mut u8, *const Action) -> *mut u8;
++
++pub const COLORS: u8 = 1;
++pub const TONES: u8 = 2;
++
++const MOST_PIECE: usize = 0x100;
++const LONGEST: usize = 64 << 10;
++const MOST_MARKS: usize = 256;
++const COPIES: &str = "Click to copy";
++const COPIED: &str = "Copied";
++const BUTTON: u8 = 1;
++const LONGEST_CODE: usize = 64;
++const PRESS_LASTS: Duration = Duration::from_millis(300);
++const DARK_FROM: u32 = 150;
++const INLINE: usize = 2;
++
++const COLORED: u64 = 0;
++const TOLD_TONE: u64 = 1;
++const FAILED: u64 = 2;
++const OTHER_KIND: u64 = 3;
++const PRESSED: u64 = 4;
++
++const TONE_NAMES: &[(&str, &str)] = &[
++   ("a", "Alterous"),
++   ("ay", "Directed at you"),
++   ("c", "Copypasta"),
++   ("cb", "Clickbait"),
++   ("ex", "Exaggeration"),
++   ("f", "Fake"),
++   ("g", "Genuine"),
++   ("gen", "Genuine"),
++   ("genq", "Genuine question"),
++   ("gq", "Genuine question"),
++   ("hj", "Half joking"),
++   ("hyp", "Hyperbole"),
++   ("ij", "Inside joke"),
++   ("j", "Joking"),
++   ("l", "Lyrics"),
++   ("lh", "Light-hearted"),
++   ("li", "Literally"),
++   ("lu", "A little upset"),
++   ("ly", "Lyrics"),
++   ("m", "Metaphorically"),
++   ("naj", "Not a joke"),
++   ("nay", "Not directed at you"),
++   ("nbh", "Not directed at anybody here"),
++   ("nbr", "Not being rude"),
++   ("nc", "Negative connotation"),
++   ("neg", "Negative connotation"),
++   ("neu", "Neutral connotation"),
++   ("nf", "Not forced"),
++   ("nj", "Not joking"),
++   ("nm", "Not mad"),
++   ("nsb", "Not subtweeting"),
++   ("nsrs", "Not serious"),
++   ("nsx", "No sexual intent"),
++   ("nx", "No sexual intent"),
++   ("ot", "Off-topic"),
++   ("p", "Platonic"),
++   ("pc", "Positive connotation"),
++   ("pos", "Positive connotation"),
++   ("q", "Quote"),
++   ("r", "Romantic"),
++   ("ref", "Reference"),
++   ("rh", "Rhetorical question"),
++   ("rt", "Rhetorical question"),
++   ("s", "Sarcastic"),
++   ("sarc", "Sarcastic"),
++   ("srs", "Serious"),
++   ("sx", "Sexual intent"),
++   ("t", "Teasing"),
++   ("th", "Threat"),
++   ("x", "Sexual intent"),
++];
++
++static FOUND: OnceLock<MessagePieces> = OnceLock::new();
++static PUSH: OnceLock<PushFn> = OnceLock::new();
++static EXTRAS: OnceLock<PieceExtras> = OnceLock::new();
++static ON: AtomicU8 = AtomicU8::new(0);
++static TOLD: Told = Told::new();
++
++thread_local! {
++   static LAST: Cell<Option<Instant>> = const { Cell::new(None) };
++}
++
++#[repr(C, align(8))]
++#[derive(Clone, Copy)]
++struct Piece([u8; MOST_PIECE]);
++
++#[repr(C)]
++struct Action {
++   tag:  u64,
++   text: Raw,
++   rest: [u64; 12],
++}
++
++const _: () = assert!(size_of::<Action>() == MOST_ACTION);
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++enum Mark {
++   Color(u32),
++   Tone(&'static str),
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = match crate::located::MESSAGE_PIECES.get(ix) {
++      Ok(found) if found.size <= MOST_PIECE => found,
++      Ok(found) => {
++         log::warn!(
++            "text marks: a piece has {:#x} bytes, text stays as it is",
++            found.size
++         );
++         return;
++      },
++      Err(err) => {
++         log::warn!("text marks: {err}, text stays as it is");
++         return;
++      },
++   };
++   // SAFETY: the locator read that this call takes the message's text and one
++   // piece, which moves into it.
++   let Some(orig) = (unsafe {
++      crate::hook_call::<PushFn>(
++         image,
++         found.push,
++         push_detour as *const () as usize,
++         "text marks: hook failed",
++      )
++   }) else {
++      return;
++   };
++   match crate::located::PIECE_EXTRAS.get(ix) {
++      Ok(extras) if extras.size % size_of::<usize>() == 0 => {
++         let _ = EXTRAS.set(extras);
++      },
++      Ok(extras) => {
++         log::warn!(
++            "text marks: extras of {:#x} bytes, bold text stays",
++            extras.size
++         );
++      },
++      Err(err) => log::warn!("text marks: {err}, bold text stays as it is"),
++   }
++   let _ = FOUND.set(found);
++   let _ = PUSH.set(orig);
++   log::info!(
++      "text marks: hooked the pieces of a message @ {:#x}",
++      found.push
++   );
++}
++
++pub fn ready() -> bool {
++   PUSH.get().is_some() && matches!(crate::discord::host_allocator(), (Some(_), Some(_)))
++}
++
++pub fn set(on: u8) {
++   if ON.swap(on, Ordering::AcqRel) != on {
++      TOLD.forget();
++      invalidate_or_fallback(&[Target::Messages]);
++   }
++}
++
++/// # Safety
++///
++/// `action` is a live action of a press.
++pub unsafe fn pressed(action: *const u8) {
++   let Some(found) = FOUND.get() else {
++      return;
++   };
++   // SAFETY: a live action starts with its tag, and one that copies holds a
++   // text and two words, a message and a place in it. Ours leaves both empty.
++   let text = unsafe {
++      if action.cast::<u64>().read_unaligned() != found.copy
++         || action.add(0x20).cast::<[u64; 2]>().read_unaligned() != [0; 2]
++      {
++         return;
++      }
++      action
++         .add(8)
++         .cast::<Raw>()
++         .read_unaligned()
++         .bytes(LONGEST_CODE)
++   };
++   let Some(text) = text.and_then(|text| std::str::from_utf8(text).ok()) else {
++      return;
++   };
++   let last = LAST.replace(Some(Instant::now()));
++   if last.is_some_and(|last| last.elapsed() < PRESS_LASTS) {
++      return;
++   }
++   let copied = phoenix_ui_desktop::copy(text);
++   if TOLD.first(PRESSED) {
++      log::info!(
++         "text marks: a color was pressed, copied: {}, told once",
++         copied.is_ok()
++      );
++   }
++   crate::builtins::toast_later(match copied {
++      Ok(()) => COPIED.to_owned(),
++      Err(err) => format!("Copy failed: {err}"),
++   });
++}
++
++unsafe extern "C" fn push_detour(text: *mut u8, piece: *mut u8) -> usize {
++   let push = *PUSH.wait();
++   let on = ON.load(Ordering::Acquire);
++   let parts = (on != 0 && !piece.is_null())
++      .then(|| {
++         // SAFETY: Discord gives the piece it just made to this call.
++         catch_unwind(|| unsafe { parts(piece, on) }).unwrap_or_else(|_| {
++            if TOLD.first(FAILED) {
++               log::warn!("text marks: a text could not be read and stays as it is, told once");
++            }
++            None
++         })
++      })
++      .flatten();
++   let (Some(parts), Some(found), (_, Some(dealloc))) =
++      (parts, FOUND.get(), crate::discord::host_allocator())
++   else {
++      // SAFETY: Discord's own arguments.
++      return unsafe { push(text, piece) };
++   };
++   let mut answer = 0;
++   for mut part in parts {
++      // SAFETY: each part is a whole piece with a text of its own, which moves
++      // into the message as Discord's would have.
++      answer = unsafe { push(text, part.0.as_mut_ptr()) };
++   }
++   // SAFETY: the piece is ours to drop. `parts` checked what it owns, its text
++   // and its extras, which moved into the first part.
++   unsafe { drop_shared(piece.add(found.text).cast(), dealloc) };
++   answer
++}
++
++/// # Safety
++///
++/// `piece` is a live piece of `FOUND.size` bytes.
++unsafe fn parts(piece: *const u8, on: u8) -> Option<Vec<Piece>> {
++   let found = FOUND.get()?;
++   let (alloc, _) = crate::discord::host_allocator();
++   let mut whole = Piece([0; MOST_PIECE]);
++   // SAFETY: the caller's piece, no longer than `whole`, checked at install.
++   unsafe { std::ptr::copy_nonoverlapping(piece, whole.0.as_mut_ptr(), found.size) };
++   let long = |at: usize| {
++      Some(u64::from_ne_bytes(
++         whole.0.get(at..at + 8)?.try_into().ok()?,
++      ))
++   };
++   let short = |at: usize| {
++      Some(u32::from_ne_bytes(
++         whole.0.get(at..at + 4)?.try_into().ok()?,
++      ))
++   };
++   if whole.0[found.text - 8] != 0 {
++      return None;
++   }
++   // SAFETY: the caller's live piece, whose text lies at `text`.
++   let text = unsafe {
++      let (text, len) = SharedString::text_at(piece.add(found.text))?;
++      if !(1..=LONGEST).contains(&len) {
++         return None;
++      }
++      std::slice::from_raw_parts(text, len)
++   };
++   if !text.iter().any(|byte| matches!(byte, b'#' | b'/' | b'(')) {
++      return None;
++   }
++   let text = std::str::from_utf8(text).ok()?;
++   let marks = marks(text, on);
++   if marks.is_empty() {
++      return None;
++   }
++   let [color, background, mark] = [
++      short(found.color)?,
++      short(found.background)?,
++      short(found.mark)?,
++   ];
++   let spoiler = long(found.spoiler)? != 0;
++   let handlers = usize::try_from(long(found.handlers)?).ok()?;
++   let whole_text = marks.len() == 1 && marks[0].0 == (0..text.len());
++   // SAFETY: the extras of the caller's live piece, null when it has none.
++   let extras = unsafe { styles(handlers, whole_text) };
++   if color > 1 || background != 0 || mark != 0 || spoiler || extras.is_none() {
++      if TOLD.first(OTHER_KIND) {
++         log::info!(
++            "text marks: one stays as it is, color {color}, background {background}, mark {mark}, \
++             spoiler {spoiler}, handlers {}, told once",
++            handlers != 0
++         );
++      }
++      return None;
++   }
++   let alloc = alloc?;
++   let mut made = Vec::with_capacity(2 * marks.len() + 1);
++   let mut from = 0;
++   let mut first = true;
++   let mut part = |text: &str| {
++      let mut part = whole.with(text, found);
++      if handlers != 0 && !std::mem::take(&mut first) {
++         let copy = extras.as_deref().map_or(0, |extras| copied(extras, alloc));
++         part.0[found.handlers..found.handlers + 8].copy_from_slice(&copy.to_ne_bytes());
++      }
++      part
++   };
++   for (range, mark) in marks {
++      if from < range.start {
++         made.push(part(&text[from..range.start]));
++      }
++      from = range.end;
++      let part = part(&text[range.clone()]);
++      made.push(part.marked(mark, &text[range], found, alloc));
++      let told = if matches!(mark, Mark::Color(_)) {
++         COLORED
++      } else {
++         TOLD_TONE
++      };
++      if TOLD.first(told) {
++         log::info!("text marks: marked one, told once");
++      }
++   }
++   if from < text.len() {
++      made.push(part(&text[from..]));
++   }
++   Some(made)
++}
++
++/// # Safety
++///
++/// `extras` is null or the live extras of a piece.
++unsafe fn styles(extras: usize, whole: bool) -> Option<Vec<usize>> {
++   if extras == 0 {
++      return Some(Vec::new());
++   }
++   let found = EXTRAS.get()?;
++   if !extras.is_multiple_of(align_of::<usize>()) {
++      return None;
++   }
++   // SAFETY: the locator read how many bytes Discord asks for here. They are
++   // copied as they are, and some of them were never written.
++   let words = unsafe {
++      let mut words = vec![0_usize; found.size / size_of::<usize>()];
++      std::ptr::copy_nonoverlapping(extras as *const u8, words.as_mut_ptr().cast(), found.size);
++      words
++   };
++   let read = |at: usize, size: usize| {
++      let word = |at: usize| words.get(at).map(|&word| word as u128);
++      let both = word(at / 8)? | word(at / 8 + 1).unwrap_or(0) << 64;
++      u64::try_from((both >> (8 * (at % 8))) & ((1 << (8 * size)) - 1)).ok()
++   };
++   let empty = found
++      .empty
++      .iter()
++      .all(|&(at, size, value)| at == found.roles || read(at, size) == Some(value));
++   (empty && (whole || words.get(found.roles / 8)? <= &INLINE)).then_some(words)
++}
++
++fn copied(extras: &[usize], alloc: HostAllocFn) -> usize {
++   // SAFETY: Discord's allocator, asked for as many bytes as are written.
++   // `styles` checked that the extras own nothing, so a copy stands alone.
++   unsafe {
++      let copy = alloc(size_of_val(extras), align_of::<usize>());
++      if !copy.is_null() {
++         std::ptr::copy_nonoverlapping(extras.as_ptr(), copy.cast::<usize>(), extras.len());
++      }
++      copy.addr()
++   }
++}
++
++impl Piece {
++   fn with(&self, text: &str, found: &MessagePieces) -> Self {
++      let mut part = *self;
++      // SAFETY: a piece holds its text here, and the copy that is written over
++      // is not dropped, as `self` still stands for it.
++      unsafe {
++         part
++            .0
++            .as_mut_ptr()
++            .add(found.text)
++            .cast::<SharedString>()
++            .write_unaligned(SharedString::from_str(text));
++      }
++      part
++   }
++
++   fn marked(mut self, mark: Mark, text: &str, found: &MessagePieces, alloc: HostAllocFn) -> Self {
++      match mark {
++         Mark::Tone(meaning) => self.tooltip(meaning, found, alloc),
++         Mark::Color(rgb) => {
++            self.paint(found.background, rgb);
++            self.paint(found.color, on_top(rgb));
++            self.tooltip(COPIES, found, alloc);
++            self.copies(text, found, alloc);
++         },
++      }
++      self
++   }
++
++   fn paint(&mut self, at: usize, rgb: u32) {
++      self.0[at..at + 4].copy_from_slice(&1_u32.to_ne_bytes());
++      let color = gpui::argb_to_hsla(0xFF00_0000 | rgb);
++      for (part, value) in color.into_iter().enumerate() {
++         let at = at + 4 + 4 * part;
++         self.0[at..at + 4].copy_from_slice(&value.to_ne_bytes());
++      }
++   }
++
++   fn tooltip(&mut self, text: &str, found: &MessagePieces, alloc: HostAllocFn) {
++      let Some(mut text) = completions::host_string(text, alloc) else {
++         return;
++      };
++      let mut moved = *self;
++      // SAFETY: the locator read the step and the size of a piece. The piece
++      // moves to `moved`, and the step moves it back and takes the text.
++      unsafe {
++         let step = std::mem::transmute::<usize, TooltipFn>(found.tooltip);
++         step(self.0.as_mut_ptr(), moved.0.as_mut_ptr(), &raw mut text);
++      }
++   }
++
++   fn copies(&mut self, text: &str, found: &MessagePieces, alloc: HostAllocFn) {
++      let Some(text) = completions::host_string(text, alloc) else {
++         return;
++      };
++      let action = Action {
++         tag: found.copy,
++         text,
++         rest: [0; 12],
++      };
++      let mut moved = *self;
++      // SAFETY: as above, with one byte that says what the piece is. A press
++      // only counts on a piece that has one.
++      unsafe {
++         let step = std::mem::transmute::<usize, KindFn>(found.kind);
++         step(self.0.as_mut_ptr(), moved.0.as_mut_ptr(), BUTTON);
++      }
++      moved = *self;
++      // SAFETY: as above, with the action the Copy button of a code block
++      // sends, which owns nothing but its text.
++      unsafe {
++         let step = std::mem::transmute::<usize, PressFn>(found.press);
++         step(self.0.as_mut_ptr(), moved.0.as_mut_ptr(), &raw const action);
++      }
++   }
++}
++
++const fn on_top(rgb: u32) -> u32 {
++   let [_, red, green, blue] = rgb.to_be_bytes();
++   let light = (299 * red as u32 + 587 * green as u32 + 114 * blue as u32) / 1000;
++   if light >= DARK_FROM { 0 } else { 0xFF_FFFF }
++}
++
++fn marks(text: &str, on: u8) -> Vec<(Range<usize>, Mark)> {
++   let mut found = Vec::new();
++   let mut before = None;
++   let mut at = 0;
++   while let Some(letter) = text[at..].chars().next() {
++      let rest = &text[at..];
++      let mark = match letter {
++         '#' | 'r' | 'R' if on & COLORS != 0 && before.is_none_or(parts_words) => color(rest),
++         '/' if on & TONES != 0 && before.is_none_or(char::is_whitespace) => tone(rest),
++         _ => None,
++      };
++      let len = mark.map_or_else(|| letter.len_utf8(), |(_, len)| len);
++      before = text[at..at + len].chars().next_back();
++      if let Some((mark, len)) = mark {
++         found.push((at..at + len, mark));
++         if found.len() == MOST_MARKS {
++            break;
++         }
++      }
++      at += len;
++   }
++   found
++}
++
++fn parts_words(letter: char) -> bool {
++   !letter.is_alphanumeric() && !matches!(letter, '#' | '_' | '/' | '&' | '=')
++}
++
++fn color(text: &str) -> Option<(Mark, usize)> {
++   const DIGITS: usize = 6;
++   if let Some(code) = text.strip_prefix('#') {
++      let len = code
++         .bytes()
++         .take_while(u8::is_ascii_hexdigit)
++         .take(DIGITS + 1)
++         .count();
++      let rgb = (len == DIGITS).then(|| u32::from_str_radix(&code[..len], 16).ok())??;
++      return ended(&code[len..]).then_some((Mark::Color(rgb), 1 + len));
++   }
++   let head = text.get(..4)?;
++   if !head.eq_ignore_ascii_case("rgb(") {
++      return None;
++   }
++   let inner = &text[4..text.find(')')?];
++   let mut rgb = 0;
++   let mut parts = 0;
++   for part in inner.split(',') {
++      rgb = rgb << 8 | u32::from(part.trim().parse::<u8>().ok()?);
++      parts += 1;
++      if parts > 3 {
++         return None;
++      }
++   }
++   (parts == 3).then_some((Mark::Color(rgb), 4 + inner.len() + 1))
++}
++
++fn tone(text: &str) -> Option<(Mark, usize)> {
++   const LONGEST: usize = 4;
++   let name = text.strip_prefix('/')?;
++   let len = name
++      .bytes()
++      .take_while(u8::is_ascii_alphabetic)
++      .take(LONGEST + 1)
++      .count();
++   if len > LONGEST || !ended(&name[len..]) || name[len..].starts_with('/') {
++      return None;
++   }
++   let name = name[..len].to_ascii_lowercase();
++   let at = TONE_NAMES
++      .binary_search_by_key(&name.as_str(), |&(name, _)| name)
++      .ok()?;
++   Some((Mark::Tone(TONE_NAMES[at].1), 1 + len))
++}
++
++fn ended(rest: &str) -> bool {
++   rest
++      .chars()
++      .next()
++      .is_none_or(|next| !next.is_alphanumeric() && next != '_')
++}
+diff --git a/crates/runtime/src/covered.rs b/crates/runtime/src/covered.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d15aa5876474fad42aa4a7f1e141e02b29fdc4e5
+--- /dev/null
++++ b/crates/runtime/src/covered.rs
+@@ -0,0 +1,193 @@
++use std::{
++   ops::Range,
++   sync::{
++      Arc,
++      Mutex,
++      PoisonError,
++   },
++};
++
++const KEPT: usize = 4;
++const MOST: usize = 1000;
++const LONGEST: usize = 200;
++
++#[derive(Debug, PartialEq, Eq)]
++struct Word {
++   letters: Vec<char>,
++   longer:  bool,
++}
++
++#[derive(Debug, Default, PartialEq, Eq)]
++pub struct Words {
++   list:   Vec<Word>,
++   firsts: u128,
++   others: bool,
++}
++
++struct Known {
++   last:  u32,
++   words: Vec<(u32, Arc<Words>)>,
++}
++
++static KNOWN: Mutex<Known> = Mutex::new(Known {
++   last:  0,
++   words: Vec::new(),
++});
++
++fn folded(letter: char) -> char {
++   if letter.is_ascii() {
++      return letter.to_ascii_lowercase();
++   }
++   let mut lower = letter.to_lowercase();
++   match (lower.next(), lower.next()) {
++      (Some(lower), None) => lower,
++      _ => letter,
++   }
++}
++
++impl Word {
++   fn read(line: &str) -> Option<Self> {
++      let line = line.trim();
++      let short = line.trim_end_matches('*');
++      let longer = short.len() < line.len() && !short.is_empty();
++      let letters = if longer { short } else { line }
++         .chars()
++         .map(folded)
++         .collect::<Vec<_>>();
++      (1..=LONGEST)
++         .contains(&letters.len())
++         .then_some(Self { letters, longer })
++   }
++
++   fn ends(&self, text: &str) -> Option<usize> {
++      let mut letters = text.char_indices();
++      for &wanted in &self.letters {
++         let (_, letter) = letters.next()?;
++         if folded(letter) != wanted {
++            return None;
++         }
++      }
++      let whole = self
++         .letters
++         .last()
++         .is_some_and(|letter| letter.is_alphanumeric());
++      let mut goes_on = letters
++         .skip_while(|(_, letter)| self.longer && letter.is_alphanumeric())
++         .peekable();
++      let next = goes_on.peek();
++      let inside = whole && next.is_some_and(|(_, letter)| letter.is_alphanumeric());
++      (!inside).then(|| next.map_or(text.len(), |&(at, _)| at))
++   }
++}
++
++impl Words {
++   #[must_use]
++   pub fn read(lines: &str) -> Self {
++      let mut words = lines
++         .lines()
++         .filter_map(Word::read)
++         .take(MOST)
++         .collect::<Vec<_>>();
++      words.sort_unstable_by(|a, b| {
++         let longest = b.letters.len().cmp(&a.letters.len());
++         (a.letters[0].cmp(&b.letters[0]))
++            .then(longest)
++            .then_with(|| a.letters.cmp(&b.letters))
++            .then(b.longer.cmp(&a.longer))
++      });
++      words.dedup();
++      let firsts = || words.iter().map(|word| word.letters[0]);
++      Self {
++         firsts: firsts()
++            .filter(char::is_ascii)
++            .fold(0, |set, first| set | 1 << u32::from(first)),
++         others: firsts().any(|first| !first.is_ascii()),
++         list:   words,
++      }
++   }
++
++   fn starts(&self, first: char) -> bool {
++      if first.is_ascii() {
++         self.firsts >> u32::from(first) & 1 != 0
++      } else {
++         self.others
++      }
++   }
++
++   #[must_use]
++   pub fn find(&self, text: &str) -> Vec<Range<usize>> {
++      let mut found = Vec::new();
++      let mut before = None;
++      let mut from = 0;
++      for (at, letter) in text.char_indices() {
++         let last = before.replace(letter);
++         let first = folded(letter);
++         if at < from || !self.starts(first) {
++            continue;
++         }
++         if letter.is_alphanumeric() && last.is_some_and(char::is_alphanumeric) {
++            continue;
++         }
++         let start = self.list.partition_point(|word| word.letters[0] < first);
++         let end = self.list[start..]
++            .iter()
++            .take_while(|word| word.letters[0] == first)
++            .find_map(|word| word.ends(&text[at..]));
++         if let Some(end) = end {
++            from = at + end;
++            found.push(at..from);
++         }
++      }
++      found
++   }
++}
++
++pub(crate) fn keep(words: Words) -> u32 {
++   let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
++   let same = known.words.iter().position(|(_, kept)| **kept == words);
++   let entry = if let Some(at) = same {
++      known.words.remove(at)
++   } else {
++      if known.words.len() == KEPT {
++         known.words.remove(0);
++      }
++      known.last = known.last.wrapping_add(1);
++      (known.last, Arc::new(words))
++   };
++   let id = entry.0;
++   known.words.push(entry);
++   id
++}
++
++#[must_use]
++pub fn kept(id: u32) -> Option<Arc<Words>> {
++   KNOWN
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .words
++      .iter()
++      .find(|(known, _)| *known == id)
++      .map(|(_, words)| Arc::clone(words))
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   #[test]
++   fn covers_whole_words_in_any_case_and_nothing_once_deleted() {
++      let words = Words::read(" spider \n\nCat*\nbig dog\nbig\nÄrger\n:(");
++      let found = |text: &'static str| {
++         words
++            .find(text)
++            .into_iter()
++            .map(|range| &text[range])
++            .collect::<Vec<_>>()
++      };
++      assert_eq!(found("A SPIDER, spiders and a Big Dog, cats"), [
++         "SPIDER", "Big Dog", "cats"
++      ]);
++      assert_eq!(found("big dogs, ärger:( ßspider"), ["big", "ärger", ":("]);
++      assert!(Words::read("\n \n").find("a spider").is_empty());
++   }
++}
+diff --git a/crates/sigs/src/locate/code_block.rs b/crates/sigs/src/locate/code_block.rs
+index ca87c5c7680258f2d5794504802ad1e3fd5c3249..815daaaf55385cf1d5c58f64ca4b94a66ffc06d0 100644
+--- a/crates/sigs/src/locate/code_block.rs
++++ b/crates/sigs/src/locate/code_block.rs
+@@ -1,4 +1,6 @@
+ use iced_x86::{
++   Decoder,
++   DecoderOptions,
+    Instruction,
+    Mnemonic,
+    OpKind,
+@@ -26,6 +28,7 @@ const DEPTH: usize = 4;
+ const COPY_WORDS: usize = 6;
+ const VIEW_WORDS: [usize; 2] = [6, 8];
+ const NEAR: usize = 12;
++const WHOLE_WORDS: usize = 5;
+ 
+ pub const TEXT_CAP: usize = 0x200;
+ pub const PIECE: usize = 0xA8;
+@@ -60,6 +63,8 @@ pub struct CodeBlock {
+    pub hide:   usize,
+    pub reveal: usize,
+    pub style:  usize,
++   #[serde(default)]
++   pub whole:  bool,
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+@@ -88,8 +93,19 @@ pub fn code_steps(ix: &Index<'_>) -> Found<CodeSteps> {
+ 
+ fn find_code_steps(ix: &Index<'_>) -> Found<CodeSteps> {
+    let copies = ix.literal(GROUP).and(&ix.literal(COPY));
+-   let (row, copy) = shared_in_a_chat(ix, &copies)?;
++   let Shared { row, copy, .. } = shared_in_a_chat(ix, &copies)?;
+    let (hide, reveal, style) = hiding(ix, &copy)?;
++   Ok(CodeSteps {
++      row: row.start,
++      group: group_step(ix, &copies)?,
++      child: super::header::message_header(ix)?.child_node,
++      hide,
++      reveal,
++      style,
++   })
++}
++
++fn group_step(ix: &Index<'_>, copies: &Funcs<'_>) -> Found<usize> {
+    let mut groups = ix
+       .literal(GROUP)
+       .iter()
+@@ -100,20 +116,17 @@ fn find_code_steps(ix: &Index<'_>) -> Found<CodeSteps> {
+    groups.dedup();
+    let group = crate::one("step that names a group", &groups)?;
+    words(ix, group, 0)?;
+-   Ok(CodeSteps {
+-      row,
+-      group,
+-      child: super::header::message_header(ix)?.child_node,
+-      hide,
+-      reveal,
+-      style,
+-   })
++   Ok(group)
++}
++
++struct Shared<'ix> {
++   row:   Func<'ix>,
++   view:  Func<'ix>,
++   whole: Func<'ix>,
++   copy:  Func<'ix>,
+ }
+ 
+-fn shared_in_a_chat<'ix>(
+-   ix: &'ix Index<'ix>,
+-   copies: &Funcs<'ix>,
+-) -> Found<(usize, Func<'ix>)> {
++fn shared_in_a_chat<'ix>(ix: &'ix Index<'ix>, copies: &Funcs<'ix>) -> Found<Shared<'ix>> {
+    let mut found = Vec::new();
+    for copy in copies.iter() {
+       let shared = copy.callers();
+@@ -130,12 +143,17 @@ fn shared_in_a_chat<'ix>(
+             && words(ix, row.start, 0).is_ok()
+             && hands_on(&insns(ix, &row), view.start)
+          {
+-            found.push((row.start, copy.start));
++            found.push((row.start, view.start, shared.start, copy.start));
+          }
+       }
+    }
+-   let (row, copy) = crate::one("code block shared with a chat", &found)?;
+-   Ok((row, ix.func(copy)?))
++   let (row, view, whole, copy) = crate::one("code block shared with a chat", &found)?;
++   Ok(Shared {
++      row:   ix.func(row)?,
++      view:  ix.func(view)?,
++      whole: ix.func(whole)?,
++      copy:  ix.func(copy)?,
++   })
+ }
+ 
+ fn names_a_group(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
+@@ -162,7 +180,86 @@ fn names_a_group(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
+ }
+ 
+ pub fn code_block(ix: &Index<'_>) -> Found<CodeBlock> {
+-   ix.once("code block", || find_code_block(ix))
++   ix.once("code block", || {
++      find_code_block(ix)
++         .or_else(|apart| find_whole_block(ix).map_err(|whole| format!("{apart}, and {whole}")))
++   })
++}
++
++fn find_whole_block(ix: &Index<'_>) -> Found<CodeBlock> {
++   let copies = ix.literal(GROUP).and(&ix.literal(COPY));
++   let Shared {
++      row,
++      view,
++      whole,
++      copy,
++   } = shared_in_a_chat(ix, &copies)?;
++   words(ix, whole.start, WHOLE_WORDS)?;
++   let callers = whole.callers();
++   let others = callers
++      .iter()
++      .filter(|caller| caller.start != view.start)
++      .copied()
++      .collect::<Vec<_>>();
++   let [block] = others[..] else {
++      return Err(format!(
++         "{} other places draw a whole code block",
++         others.len()
++      ));
++   };
++   words(ix, block.start, 0)?;
++   if !in_a_message(&ix.literal(MESSAGE), &block) || !lends(&insns(ix, &block), whole.start) {
++      return Err(format!("{block:?} draws a whole code block another way"));
++   }
++   let child = super::header::message_header(ix)?.child_node;
++   let (hide, reveal, style) = hiding(ix, &copy)?;
++   Ok(CodeBlock {
++      row: row.start,
++      view: view.start,
++      block: block.start,
++      code: whole.start,
++      copy: copy.start,
++      group: group_step(ix, &copies)?,
++      hide,
++      reveal,
++      style,
++      whole: true,
++      ..run_steps(ix, &view, child)?
++   })
++}
++
++fn lends(body: &[Instruction], whole: usize) -> bool {
++   const REACH: usize = 24;
++   let mut calls = body
++      .iter()
++      .enumerate()
++      .filter(|(_, insn)| callee(insn) == Some(whole));
++   let (Some((at, _)), None) = (calls.next(), calls.next()) else {
++      return false;
++   };
++   let given = &body[at.saturating_sub(REACH)..at];
++   let Some((read, text)) = given.iter().enumerate().find(|(_, insn)| {
++      insn.mnemonic() == Mnemonic::Movups && displaced(insn, 1) == Some(SENT + 8)
++   }) else {
++      return false;
++   };
++   let stored = given[read + 1..].iter().any(|insn| {
++      insn.mnemonic() == Mnemonic::Movups
++         && displaced(insn, 0) == Some(0)
++         && insn.memory_base() == Register::RCX
++         && insn.op1_register() == text.op0_register()
++   });
++   let parts = given.iter().any(|insn| {
++      insn.mnemonic() == Mnemonic::Lea
++         && displaced(insn, 1) == Some(PARTS)
++         && insn.memory_base() == text.memory_base()
++   });
++   let kept = given[read + 1..]
++      .iter()
++      .filter(|insn| insn.op0_register() == Register::RCX)
++      .count()
++      <= 1;
++   stored && parts && kept
+ }
+ 
+ fn find_code_block(ix: &Index<'_>) -> Found<CodeBlock> {
+@@ -381,24 +478,74 @@ fn text_steps(ix: &Index<'_>, code: usize, child: usize) -> Found<CodeBlock> {
+    let [(made, piece), (added, add), (_, push)] = calls[last - 3..last] else {
+       return Err(other());
+    };
+-   let (flagged, flag) = body
+-      .iter()
+-      .enumerate()
+-      .find_map(|(at, insn)| {
+-         let flag = displaced(insn, 0)?;
+-         let sets = insn.mnemonic() == Mnemonic::Mov
+-            && insn.memory_size().size() == 1
+-            && (0x100..TEXT_CAP).contains(&flag)
+-            && !matches!(insn.memory_base(), Register::RBP | Register::RSP);
+-         sets.then_some((at, flag))
+-      })
+-      .ok_or_else(other)?;
++   let (flagged, flag, size) = flagged(&body).ok_or_else(other)?;
+    let (_, text) = *calls
+       .iter()
+       .rev()
+       .find(|&&(call, _)| call < flagged)
+       .ok_or_else(other)?;
+-   let size = body[flagged..]
++   let styled = STYLE_SETS
++      .iter()
++      .all(|&(at, value, width)| puts(&body[..made], None, at, value, width));
++   let moves = immediates(&insns(ix, &ix.func(add)?));
++   if !styled || !moves.contains(&size) || !moves.contains(&PIECE) || made >= added {
++      return Err(other());
++   }
++   for step in [piece, add, push] {
++      words(ix, step, 0)?;
++   }
++   Ok(CodeBlock {
++      row: 0,
++      view: 0,
++      block: 0,
++      code,
++      copy: 0,
++      group: 0,
++      child,
++      text,
++      size,
++      flag,
++      piece,
++      add,
++      push,
++      hide: 0,
++      reveal: 0,
++      style: 0,
++      whole: false,
++   })
++}
++
++fn immediates(body: &[Instruction]) -> Vec<usize> {
++   body
++      .iter()
++      .filter(|insn| insn.op_count() == 2 && insn.op1_kind() == OpKind::Immediate32)
++      .map(|insn| insn.immediate32() as usize)
++      .collect()
++}
++
++fn puts(body: &[Instruction], base: Option<Register>, at: usize, value: u32, width: usize) -> bool {
++   body.iter().any(|insn| {
++      displaced(insn, 0) == Some(at)
++         && base.is_none_or(|base| insn.memory_base() == base)
++         && insn.memory_size().size() == width
++         && match insn.op1_kind() {
++            OpKind::Immediate8 => u32::from(insn.immediate8()) == value,
++            OpKind::Immediate32 => insn.immediate32() == value,
++            _ => false,
++         }
++   })
++}
++
++fn flagged(body: &[Instruction]) -> Option<(usize, usize, usize)> {
++   let (at, flag) = body.iter().enumerate().find_map(|(at, insn)| {
++      let flag = displaced(insn, 0)?;
++      let sets = insn.mnemonic() == Mnemonic::Mov
++         && insn.memory_size().size() == 1
++         && (0x100..TEXT_CAP).contains(&flag)
++         && !matches!(insn.memory_base(), Register::RBP | Register::RSP);
++      sets.then_some((at, flag))
++   })?;
++   let size = body[at..]
+       .iter()
+       .take(NEAR)
+       .find(|insn| {
+@@ -407,26 +554,53 @@ fn text_steps(ix: &Index<'_>, code: usize, child: usize) -> Found<CodeBlock> {
+             && insn.op1_kind() == OpKind::Immediate32
+       })
+       .map(|insn| insn.immediate32() as usize)
+-      .filter(|size| (flag..=TEXT_CAP).contains(size))
++      .filter(|size| (flag..=TEXT_CAP).contains(size))?;
++   Some((at, flag, size))
++}
++
++fn framed(body: &[Instruction], call: usize, register: Register) -> Option<(Register, u64)> {
++   let given = body[..call]
++      .iter()
++      .rev()
++      .take(NEAR)
++      .take_while(|insn| callee(insn).is_none())
++      .find(|insn| insn.op0_register() == register)?;
++   (given.mnemonic() == Mnemonic::Lea && !given.is_ip_rel_memory_operand())
++      .then(|| (given.memory_base(), given.memory_displacement64()))
++}
++
++fn run_steps(ix: &Index<'_>, view: &Func<'_>, child: usize) -> Found<CodeBlock> {
++   let body = insns(ix, view);
++   let other = || format!("{view:?} fills its box from runs another way");
++   let (flagged, flag, size) = flagged(&body).ok_or_else(other)?;
++   let calls = named_calls(&body);
++   let after = calls
++      .iter()
++      .position(|&(at, _)| at > flagged)
++      .filter(|&after| after > 0)
+       .ok_or_else(other)?;
+-   let styled = STYLE_SETS.iter().all(|&(at, value, width)| {
+-      body[..made].iter().any(|insn| {
+-         displaced(insn, 0) == Some(at)
+-            && insn.memory_size().size() == width
+-            && match insn.op1_kind() {
+-               OpKind::Immediate8 => u32::from(insn.immediate8()) == value,
+-               OpKind::Immediate32 => insn.immediate32() == value,
+-               _ => false,
+-            }
+-      })
+-   });
+-   let adds = ix.func(add)?;
+-   let moves = insns(ix, &adds)
++   let (Some(&(start, build)), Some(&(_, copy)), Some(&(_, push)), Some(&(_, next))) = (
++      calls.get(after - 1),
++      calls.get(after),
++      calls.get(after + 1),
++      calls.get(after + 2),
++   ) else {
++      return Err(other());
++   };
++   if next != child && !super::rows::same_code(ix, next, child)
++      || framed(&body, start, Register::RCX).is_none()
++   {
++      return Err(other());
++   }
++   let (text, run) = run_of(ix, build, copy, size)?;
++   let (piece, add) = piece_steps(ix, run, copy)?;
++   let holds = ix
++      .func(push)?
++      .calls()
+       .iter()
+-      .filter(|insn| insn.op_count() == 2 && insn.op1_kind() == OpKind::Immediate32)
+-      .map(|insn| insn.immediate32() as usize)
+-      .collect::<Vec<_>>();
+-   if !styled || !moves.contains(&size) || !moves.contains(&PIECE) || made >= added {
++      .filter_map(|&step| ix.func(step).ok())
++      .any(|step| immediates(&insns(ix, &step)).contains(&size));
++   if !holds || !immediates(&insns(ix, &ix.func(add)?)).contains(&PIECE) {
+       return Err(other());
+    }
+    for step in [piece, add, push] {
+@@ -436,7 +610,7 @@ fn text_steps(ix: &Index<'_>, code: usize, child: usize) -> Found<CodeBlock> {
+       row: 0,
+       view: 0,
+       block: 0,
+-      code,
++      code: 0,
+       copy: 0,
+       group: 0,
+       child,
+@@ -449,5 +623,123 @@ fn text_steps(ix: &Index<'_>, code: usize, child: usize) -> Found<CodeBlock> {
+       hide: 0,
+       reveal: 0,
+       style: 0,
++      whole: true,
+    })
+ }
++
++fn named_calls(body: &[Instruction]) -> Vec<(usize, usize)> {
++   body
++      .iter()
++      .enumerate()
++      .filter_map(|(at, insn)| Some((at, callee(insn)?)))
++      .collect()
++}
++
++fn run_of(ix: &Index<'_>, build: usize, copy: usize, size: usize) -> Found<(usize, usize)> {
++   let func = ix.func(build)?;
++   let body = insns(ix, &func);
++   let other = || format!("{func:?} builds a text another way");
++   let calls = named_calls(&body);
++   let &[.., (ran, run), (copied, last)] = &calls[..] else {
++      return Err(other());
++   };
++   let text = framed(&body, copied, Register::RDX).ok_or_else(other)?;
++   let news = calls
++      .iter()
++      .filter(|&&(at, _)| framed(&body, at, Register::RCX) == Some(text))
++      .map(|&(_, to)| to)
++      .collect::<Vec<_>>();
++   let &[new] = &news[..] else {
++      return Err(other());
++   };
++   let style = body
++      .iter()
++      .find(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.memory_base() == Register::RSP
++            && displaced(insn, 0) == Some(0x20)
++      })
++      .map(Instruction::op1_register)
++      .and_then(|style| {
++         body.iter().find(|insn| {
++            insn.mnemonic() == Mnemonic::Lea
++               && insn.op0_register() == style
++               && insn.memory_base() == Register::RBP
++         })
++      })
++      .and_then(|insn| displaced(insn, 1))
++      .ok_or_else(other)?;
++   let given = &body[calls[calls.len() - 3].0..ran];
++   let styled = STYLE_SETS
++      .iter()
++      .chain(&[(COLOR, 1, 4)])
++      .all(|&(at, value, width)| puts(given, Some(Register::RBP), style + at, value, width));
++   if last != copy
++      || !styled
++      || !immediates(&body[ran..copied]).contains(&size)
++      || !fills(ix, new, size)
++   {
++      return Err(other());
++   }
++   Ok((new, run))
++}
++
++fn piece_steps(ix: &Index<'_>, run: usize, copy: usize) -> Found<(usize, usize)> {
++   let func = ix.func(run)?;
++   let body = insns(ix, &func);
++   let calls = named_calls(&body);
++   let copied = calls.iter().filter(|&&(_, to)| to == copy).count();
++   let steps = calls
++      .iter()
++      .position(|&(_, to)| to == copy)
++      .filter(|_| copied == 1)
++      .and_then(|at| calls.get(at + 1..at + 3));
++   let Some(&[(made, piece), (added, add)]) = steps else {
++      return Err(format!("{func:?} adds a run another way"));
++   };
++   let given = |call: usize, register: Register| {
++      body[..call]
++         .iter()
++         .rev()
++         .take(NEAR)
++         .find(|insn| insn.op0_register() == register)
++         .filter(|insn| insn.mnemonic() == Mnemonic::Mov)
++         .map(Instruction::op1_register)
++   };
++   let out = given(made, Register::RCX);
++   if out.is_none() || out != given(added, Register::RDX) || given(added, Register::RCX) == out {
++      return Err(format!("{func:?} hands a run on another way"));
++   }
++   Ok((piece, add))
++}
++
++fn fills(ix: &Index<'_>, new: usize, size: usize) -> bool {
++   const LONGEST: usize = 0x100;
++   let Some(code) = ix.image.read(new, LONGEST) else {
++      return false;
++   };
++   let body = Decoder::with_ip(64, code, new as u64, DecoderOptions::NONE)
++      .into_iter()
++      .take_while(|insn| !insn.is_invalid())
++      .collect::<Vec<_>>();
++   let Some(end) = body
++      .iter()
++      .position(|insn| insn.mnemonic() == Mnemonic::Ret)
++   else {
++      return false;
++   };
++   let mut last = 0;
++   for insn in &body[..end] {
++      let plain = matches!(
++         insn.mnemonic(),
++         Mnemonic::Mov | Mnemonic::Movups | Mnemonic::Xorps
++      );
++      if !plain || insn.memory_base() != Register::None && insn.memory_base() != Register::RCX {
++         return false;
++      }
++      if let Some(at) = displaced(insn, 0) {
++         last = last.max(at + insn.memory_size().size());
++      }
++   }
++   (size - 8..=size).contains(&last)
++}
+diff --git a/crates/sigs/src/locate/covers.rs b/crates/sigs/src/locate/covers.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..db389531fed899155386f70e0adce64c3d03e022
+--- /dev/null
++++ b/crates/sigs/src/locate/covers.rs
+@@ -0,0 +1,203 @@
++use iced_x86::{
++   Instruction,
++   Mnemonic,
++   OpKind,
++   Register,
++};
++
++use super::mosaic::{
++   callee,
++   insns,
++};
++use crate::{
++   Found,
++   index::{
++      Func,
++      Index,
++      Isa,
++   },
++};
++
++pub const RUNS: usize = 0x18;
++pub const RUN: usize = 0x68;
++pub const STYLE: usize = 0x08;
++pub const COLOR: usize = 0x28;
++pub const SPOILER: usize = 0x40;
++pub const NUMBER: usize = 0x42;
++
++const LOOP: usize = 14;
++const BEFORE: usize = 48;
++const AFTER: usize = 48;
++const HOLDERS: usize = 3;
++const WRAPS: usize = 0x200;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct Covers {
++   pub text:  usize,
++   pub plain: usize,
++}
++
++pub fn covers(ix: &Index<'_>) -> Found<Covers> {
++   if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
++      return Err("windows only".into());
++   }
++   let piece = super::links::link_piece(ix)?;
++   let (text, _) = super::links::chat_text(ix, piece.size)?;
++   let row = ix.func(super::code_block::code_steps(ix)?.row)?;
++   if holders(ix, &row, text.start) < HOLDERS {
++      return Err(format!("{row:?} draws its texts another way"));
++   }
++   let body = insns(ix, &text);
++   let found = (LOOP..body.len())
++      .filter_map(|at| styled(&body, at))
++      .collect::<Vec<_>>();
++   Ok(Covers {
++      text:  text.start,
++      plain: crate::one("look of a part of a text", &found)?,
++   })
++}
++
++fn holders(ix: &Index<'_>, row: &Func<'_>, text: usize) -> usize {
++   let calls = |func: &Func<'_>, to: usize| {
++      insns(ix, func)
++         .iter()
++         .filter(|insn| callee(insn) == Some(to))
++         .count()
++   };
++   let near = row.calls();
++   if near.contains(&text) {
++      return calls(row, text);
++   }
++   let Some(step) = near.iter().copied().find(|&call| {
++      ix.func(call)
++         .is_ok_and(|func| func.size() < WRAPS && calls(&func, text) == 1)
++   }) else {
++      return 0;
++   };
++   let mut below = near;
++   for _ in 0..2 {
++      let next = ix
++         .funcs(below.iter().copied())
++         .iter()
++         .flat_map(Func::calls)
++         .collect::<Vec<_>>();
++      below.extend(next);
++      below.sort_unstable();
++      below.dedup();
++   }
++   ix.func(step).map_or(0, |step| {
++      let inside = step
++         .callers()
++         .filter(|func| func.start != row.start && below.binary_search(&func.start).is_ok());
++      calls(row, step.start)
++         + inside
++            .iter()
++            .map(|func| calls(func, step.start))
++            .sum::<usize>()
++   })
++}
++
++fn styled(body: &[Instruction], at: usize) -> Option<usize> {
++   if body[at].mnemonic() != Mnemonic::Movsq || !body[at].has_rep_prefix() {
++      return None;
++   }
++   let near = &body[at - LOOP / 2..at];
++   let words = near.iter().any(|insn| {
++      insn.op0_register() == Register::ECX
++         && insn
++            .try_immediate(1)
++            .is_ok_and(|count| count == ((RUN - STYLE) / 8) as u64)
++   });
++   let skips = near.iter().any(|insn| {
++      insn.mnemonic() == Mnemonic::Add
++         && insn.op0_register() == Register::RSI
++         && insn
++            .try_immediate(1)
++            .is_ok_and(|bytes| bytes == STYLE as u64)
++   });
++   let to = near
++      .iter()
++      .rev()
++      .find(|insn| insn.mnemonic() == Mnemonic::Lea && insn.op0_register() == Register::RDI)?;
++   let before = &body[at.saturating_sub(BEFORE)..at];
++   let after = &body[at..body.len().min(at + AFTER)];
++   let field = |insn: &Instruction, offset: usize, size: usize| {
++      insn.op0_kind() == OpKind::Memory
++         && insn.memory_base() == to.memory_base()
++         && insn.memory_displacement64() == to.memory_displacement64() + offset as u64
++         && insn.memory_size().size() == size
++   };
++   let starts = |offset: usize, size: usize, value: u64| {
++      before.iter().any(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && field(insn, offset, size)
++            && insn
++               .try_immediate(1)
++               .is_ok_and(|given| given << (64 - 8 * size) == value << (64 - 8 * size))
++      })
++   };
++   let filled = before
++      .iter()
++      .filter(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.op0_kind() == OpKind::Memory
++            && insn.memory_base() == to.memory_base()
++            && insn.try_immediate(1).is_ok_and(|value| value != 0)
++      })
++      .filter_map(|insn| {
++         let at = insn
++            .memory_displacement64()
++            .checked_sub(to.memory_displacement64())?;
++         let at = usize::try_from(at).ok()?;
++         (at < RUN - STYLE).then(|| (at, insn.memory_size().size(), insn.immediate(1)))
++      })
++      .collect::<Vec<_>>();
++   let &[(COLOR, 4, _), (plain, 1, last)] = filled.as_slice() else {
++      return None;
++   };
++   let asked = after.iter().any(|insn| {
++      insn.mnemonic() == Mnemonic::Cmp
++         && field(insn, SPOILER, 2)
++         && insn.try_immediate(1).is_ok_and(|value| value == 1)
++   });
++   let numbered = after.iter().any(|insn| {
++      insn.mnemonic() == Mnemonic::Movzx
++         && insn.op1_kind() == OpKind::Memory
++         && insn.memory_base() == to.memory_base()
++         && insn.memory_displacement64() == to.memory_displacement64() + NUMBER as u64
++   });
++   (words
++      && skips
++      && walks(before)
++      && starts(COLOR, 4, u64::MAX)
++      && starts(SPOILER, 2, 0)
++      && plain > NUMBER + 1
++      && last & 0xFF == 0xFF
++      && asked
++      && numbered)
++      .then_some(plain)
++}
++
++fn walks(before: &[Instruction]) -> bool {
++   let Some(at) = before.iter().position(|insn| {
++      insn.mnemonic() == Mnemonic::Imul && insn.try_immediate(2).is_ok_and(|by| by == RUN as u64)
++   }) else {
++      return false;
++   };
++   let loads = |offset: usize| {
++      before[at.saturating_sub(LOOP)..at]
++         .iter()
++         .rev()
++         .find(|insn| {
++            insn.mnemonic() == Mnemonic::Mov
++               && insn.op1_kind() == OpKind::Memory
++               && insn.memory_displacement64() == offset as u64
++         })
++   };
++   loads(RUNS + 8)
++      .zip(loads(RUNS + 16))
++      .is_some_and(|(list, count)| {
++         list.memory_base() == count.memory_base()
++            && count.op0_register() == before[at].op0_register()
++      })
++}
+diff --git a/crates/sigs/src/locate/links.rs b/crates/sigs/src/locate/links.rs
+index fd97505c90c88401e80a7f00fb3048469faa2e8f..d40e5b6787e55d310e9792532a1bcd11fdbab608 100644
+--- a/crates/sigs/src/locate/links.rs
++++ b/crates/sigs/src/locate/links.rs
+@@ -8,6 +8,7 @@ use iced_x86::{
+ use super::mosaic::{
+    callee,
+    insns,
++   moves as copies,
+    stack_argument,
+    words,
+ };
+@@ -337,6 +338,8 @@ pub struct ReplyBar {
+ pub struct ReplySteps {
+    pub name:  usize,
+    pub child: usize,
++   #[serde(default)]
++   pub sites: Option<[usize; 2]>,
+ }
+ 
+ pub(super) fn reply_row<'a>(ix: &'a Index<'a>) -> Found<(Func<'a>, Func<'a>)> {
+@@ -404,7 +407,6 @@ pub fn reply_bar(ix: &Index<'_>) -> Found<ReplyBar> {
+ 
+ fn reply_steps(ix: &Index<'_>, draw: &Func<'_>) -> Found<ReplySteps> {
+    const CHILDREN: usize = 8;
+-   const REACH: usize = 30;
+    let child = super::code_block::code_steps(ix)?.child;
+    let body = insns(ix, draw);
+    let calls = |target: usize| {
+@@ -424,6 +426,29 @@ fn reply_steps(ix: &Index<'_>, draw: &Func<'_>) -> Found<ReplySteps> {
+             && usize::try_from(insn.ip_rel_memory_address()).is_ok_and(|at| said.contains(&at))
+       })
+       .ok_or("the reply bar names no author")?;
++   name_step(ix, draw, &body, named, child).or_else(|apart| {
++      Ok(ReplySteps {
++         name: 0,
++         child,
++         sites: Some(name_sites(ix, &body, named, child).ok_or(apart)?),
++      })
++   })
++}
++
++fn name_step(
++   ix: &Index<'_>,
++   draw: &Func<'_>,
++   body: &[Instruction],
++   named: usize,
++   child: usize,
++) -> Found<ReplySteps> {
++   const REACH: usize = 30;
++   let calls = |target: usize| {
++      body
++         .iter()
++         .filter(|insn| callee(insn) == Some(target))
++         .count()
++   };
+    let (at, name) = body
+       .iter()
+       .enumerate()
+@@ -449,7 +474,123 @@ fn reply_steps(ix: &Index<'_>, draw: &Func<'_>) -> Found<ReplySteps> {
+    if hung < 2 {
+       return Err("the reply bar hangs its name in differently".to_owned());
+    }
+-   Ok(ReplySteps { name, child })
++   Ok(ReplySteps {
++      name,
++      child,
++      sites: None,
++   })
++}
++
++fn name_sites(
++   ix: &Index<'_>,
++   body: &[Instruction],
++   named: usize,
++   child: usize,
++) -> Option<[usize; 2]> {
++   const JOIN: usize = 16;
++   const HEAD: usize = 40;
++   let slot = |insn: &Instruction, operand: u32| {
++      (insn.op_kind(operand) == OpKind::Memory
++         && insn.memory_base() == Register::RBP
++         && insn.memory_index() == Register::None)
++         .then(|| insn.memory_displacement64())
++   };
++   let result = |at: usize| {
++      let given = body[..at]
++         .iter()
++         .rev()
++         .take(JOIN)
++         .take_while(|insn| insn.mnemonic() != Mnemonic::Call)
++         .find(|insn| insn.op0_register() == Register::RDX);
++      given.is_some_and(|insn| copies(insn, Register::RDX, Register::RAX))
++   };
++   let node = |at: usize| {
++      body[..at]
++         .iter()
++         .rev()
++         .take(JOIN)
++         .take_while(|insn| insn.mnemonic() != Mnemonic::Call)
++         .find(|insn| insn.op0_register() == Register::RCX)
++         .filter(|insn| insn.mnemonic() == Mnemonic::Mov)
++   };
++   let hangs = |at: usize| callee(&body[at]) == Some(child) && result(at);
++   let written = body.iter().enumerate().find_map(|(at, insn)| {
++      let mention = insn.mnemonic() == Mnemonic::Lea
++         && insn.is_ip_rel_memory_operand()
++         && usize::try_from(insn.ip_rel_memory_address()).is_ok_and(|at| {
++            ix.image.read(at, super::reply_name::MENTION.len()) == Some(super::reply_name::MENTION)
++         });
++      mention
++         .then(|| {
++            body[at..]
++               .iter()
++               .take(JOIN)
++               .find(|insn| insn.mnemonic() == Mnemonic::Movaps && slot(insn, 0).is_some())
++               .and_then(|insn| slot(insn, 0))
++         })
++         .flatten()
++   })?;
++   let taken = body
++      .iter()
++      .enumerate()
++      .skip(named)
++      .filter(|(at, insn)| {
++         insn.mnemonic() == Mnemonic::Movaps
++            && slot(insn, 1) == Some(written)
++            && body[at.saturating_sub(4)..*at]
++               .iter()
++               .any(|insn| insn.mnemonic() == Mnemonic::Mov && slot(insn, 1) == Some(written + 16))
++      })
++      .map(|(at, _)| at)
++      .collect::<Vec<_>>();
++   let &[first, second] = &taken[..] else {
++      return None;
++   };
++   let joined = |at: usize| {
++      let next = body.get(at + 1)?;
++      match next.mnemonic() {
++         Mnemonic::Nop => body.get(at + 2).map(Instruction::ip),
++         _ => Some(next.ip()),
++      }
++   };
++   let sites = (second..body.len().min(second + 2 * JOIN))
++      .find(|&at| hangs(at))
++      .and_then(|later| {
++         let jump = body[later + 1..].iter().take(2).find(|insn| {
++            insn.mnemonic() == Mnemonic::Jmp && insn.op0_kind() == OpKind::NearBranch64
++         })?;
++         let earlier = (first..second)
++            .find(|&at| hangs(at) && joined(at) == Some(jump.near_branch_target()))?;
++         Some((earlier, later))
++      });
++   let (earlier, later) = sites?;
++   let row = node(earlier)?.op1_register();
++   if row == Register::None || node(later)?.op1_register() != row {
++      return None;
++   }
++   let line = (earlier + 1..body.len())
++      .find(|&at| callee(&body[at]).is_some())
++      .filter(|&at| hangs(at))
++      .and_then(node)
++      .and_then(|insn| slot(insn, 1))?;
++   let own = body.iter().take(HEAD).find(|insn| {
++      insn.mnemonic() == Mnemonic::Mov
++         && insn.op0_kind() == OpKind::Register
++         && insn.op1_register() == Register::RCX
++         && insn.op1_kind() == OpKind::Register
++   })?;
++   let kept = body[..named].iter().any(|insn| {
++      insn.mnemonic() == Mnemonic::Mov
++         && slot(insn, 0) == Some(line)
++         && insn.op1_kind() == OpKind::Register
++         && insn.op1_register() == own.op0_register()
++   });
++   let sites = [earlier, later].map(|at| usize::try_from(body[at].ip()).ok());
++   let near = [earlier, later].iter().all(|&at| body[at].len() == 5);
++   match sites {
++      [Some(earlier), Some(later)] if kept && near => Some([earlier, later]),
++      _ => None,
++   }
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+@@ -633,8 +774,7 @@ fn message_text<'ix>(ix: &'ix Index<'ix>) -> Found<(Func<'ix>, usize, usize)> {
+    Ok((text, press, size))
+ }
+ 
+-fn chat_press(ix: &Index<'_>, size: usize, link: u64) -> Found<usize> {
+-   const REACH: usize = 10;
++pub(super) fn chat_text<'ix>(ix: &'ix Index<'ix>, size: usize) -> Found<(Func<'ix>, usize)> {
+    let row = super::code_block::code_steps(ix)?.row;
+    let texts = |calls: Vec<usize>| {
+       ix.funcs(calls)
+@@ -652,6 +792,12 @@ fn chat_press(ix: &Index<'_>, size: usize, link: u64) -> Found<usize> {
+    }
+    let text = text.one("text of a chat")?;
+    let (press, _) = presser(ix, &text).ok_or("no step makes a piece pressable")?;
++   Ok((text, press))
++}
++
++fn chat_press(ix: &Index<'_>, size: usize, link: u64) -> Found<usize> {
++   const REACH: usize = 10;
++   let (text, press) = chat_text(ix, size)?;
+    words(ix, ix.func(press)?.start, 0)?;
+    let body = insns(ix, &text);
+    let alone = body.iter().enumerate().any(|(at, insn)| {
+diff --git a/crates/sigs/src/locate/spoilers.rs b/crates/sigs/src/locate/spoilers.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1a72601c8f1159bb06d2784b329181aad26caee8
+--- /dev/null
++++ b/crates/sigs/src/locate/spoilers.rs
+@@ -0,0 +1,127 @@
++use iced_x86::{
++   Instruction,
++   Mnemonic,
++   OpKind,
++   Register,
++};
++
++use super::mosaic::{
++   callee,
++   insns,
++   words,
++};
++use crate::{
++   Found,
++   index::{
++      Func,
++      Index,
++      Isa,
++   },
++};
++
++const ACTION: &[u8] = b"discord_desktop_app_api::chat::row_parts::ChatMsg";
++const NICHE: u64 = 1 << 63;
++const TAGS: u64 = 0x100;
++const SMALL: usize = 0x50;
++const STEP: usize = 0x300;
++const NEAR: usize = 8;
++pub const MESSAGE: usize = 0x08;
++pub const NUMBER: usize = 0x10;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct Spoilers {
++   pub open:   usize,
++   pub toggle: usize,
++   pub action: usize,
++   pub tag:    u64,
++}
++
++pub fn spoilers(ix: &Index<'_>) -> Found<Spoilers> {
++   if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
++      return Err("windows only".into());
++   }
++   let block = super::code_block::code_block(ix)?;
++   let view = ix.func(if block.whole { block.code } else { block.view })?;
++   let small = ix.funcs(view.calls());
++   let open = small
++      .filter(|func| func.size() < SMALL && asks(&insns(ix, func)))
++      .one("question whether a spoiler is open")?;
++   words(ix, open.start, 0)?;
++   let first = |func: &Func<'_>| insns(ix, func).iter().find_map(callee);
++   let has = first(&open).ok_or("an open spoiler is looked up another way")?;
++   let hash = first(&ix.func(has)?).ok_or("an open spoiler is kept another way")?;
++   let toggle = ix
++      .func(hash)?
++      .callers()
++      .filter(|func| func.size() < STEP && func.start != has && keeps(&insns(ix, func), hash))
++      .one("step that keeps an open spoiler")?;
++   words(ix, toggle.start, 0)?;
++   let reads = ix
++      .literal(ACTION)
++      .filter(|func| func.size() < SMALL)
++      .one("step that reads what a press does")?;
++   let action = first(&reads).ok_or("a press is read another way")?;
++   words(ix, action, 0)?;
++   Ok(Spoilers {
++      open: open.start,
++      toggle: toggle.start,
++      action,
++      tag: tag(&insns(ix, &view))?,
++   })
++}
++
++fn numbered(insn: &Instruction, at: usize) -> bool {
++   insn.mnemonic() == Mnemonic::Mov
++      && insn.op0_kind() == OpKind::Memory
++      && insn.memory_displacement64() == at as u64
++      && insn.memory_size().size() == 2
++}
++
++fn asks(body: &[Instruction]) -> bool {
++   let always = body.iter().any(|insn| {
++      insn.mnemonic() == Mnemonic::Cmp
++         && insn.op0_kind() == OpKind::Memory
++         && insn.memory_base() == Register::RCX
++         && insn.memory_size().size() == 1
++         && insn.try_immediate(1).is_ok_and(|value| value == 0)
++   });
++   always
++      && body
++         .iter()
++         .any(|insn| numbered(insn, 8) && insn.op1_register() == Register::R8W)
++      && body.iter().filter_map(callee).count() == 1
++}
++
++fn keeps(body: &[Instruction], hash: usize) -> bool {
++   let Some(at) = body.iter().position(|insn| callee(insn) == Some(hash)) else {
++      return false;
++   };
++   body[..at]
++      .iter()
++      .any(|insn| numbered(insn, 8) && insn.op1_register() == Register::R8W)
++}
++
++fn tag(body: &[Instruction]) -> Found<u64> {
++   let found = body
++      .iter()
++      .enumerate()
++      .filter(|(at, insn)| {
++         let near = &body[at.saturating_sub(NEAR)..body.len().min(at + NEAR)];
++         let id = near.iter().find(|insn| {
++            insn.mnemonic() == Mnemonic::Mov
++               && insn.op0_kind() == OpKind::Memory
++               && insn.memory_displacement64() == MESSAGE as u64
++               && insn.op1_register().is_gpr64()
++         });
++         insn.op1_kind() == OpKind::Immediate64
++            && (NICHE..NICHE + TAGS).contains(&insn.immediate64())
++            && id.is_some_and(|id| {
++               near
++                  .iter()
++                  .any(|insn| numbered(insn, NUMBER) && insn.memory_base() == id.memory_base())
++            })
++      })
++      .map(|(_, insn)| insn.immediate64())
++      .collect::<Vec<_>>();
++   crate::one("action that opens a spoiler", &found)
++}
+diff --git a/crates/sigs/src/locate/tables.rs b/crates/sigs/src/locate/tables.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..901c2d7e8a6cab326ed5b58cd21bfaa5df2dc1c4
+--- /dev/null
++++ b/crates/sigs/src/locate/tables.rs
+@@ -0,0 +1,354 @@
++use iced_x86::{
++   Instruction,
++   Mnemonic,
++   OpKind,
++   Register,
++};
++
++use super::mosaic::{
++   callee,
++   insns,
++   words,
++};
++use crate::{
++   Found,
++   index::{
++      Func,
++      Index,
++      Isa,
++   },
++};
++
++pub const BLOCK: usize = 0x118;
++pub const RICH: usize = 0x110;
++pub const TEXT: usize = 0x08;
++pub const PARAGRAPH: u8 = 0;
++pub const TABLE: u8 = 6;
++pub const HEADER: usize = 0x18;
++pub const ROWS: usize = 0x30;
++pub const LIST: usize = 0x18;
++
++const LIST_WORDS: usize = 7;
++const PILLS: &str = r"chat-model/src\markup\file_pills.rs";
++const MARKUP: &str = r"chat-model/src\markup.rs";
++const SCROLLS: &[u8] = b"gm-table-scroll";
++const SMALL: usize = 0x200;
++const NEAR: usize = 20;
++const LISTS: [usize; 8] = [0x18, 0x30, 0x48, 0x60, 0x78, 0x90, 0xA8, 0xC0];
++const HIDES: u64 = 2;
++const MOVES: u64 = 3;
++const BEHAVES: u64 = 0x0003_0200_0000_0000;
++
++#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct MessageTables {
++   pub lists:    Vec<usize>,
++   pub slice:    usize,
++   pub free:     usize,
++   pub scroll:   usize,
++   pub overflow: usize,
++   pub optional: bool,
++}
++
++pub fn message_tables(ix: &Index<'_>) -> Found<MessageTables> {
++   if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
++      return Err("windows only".into());
++   }
++   let row = ix.func(super::code_block::code_steps(ix)?.row)?;
++   let optional = draws_a_table(ix, &row)?;
++   let (slice, free) = parts(ix)?;
++   let (scroll, overflow) = scroll(ix)?;
++   Ok(MessageTables {
++      lists: lists(ix, &row)?,
++      slice,
++      free,
++      scroll,
++      overflow,
++      optional,
++   })
++}
++
++fn lists(ix: &Index<'_>, row: &Func<'_>) -> Found<Vec<usize>> {
++   let mut found = Vec::new();
++   let mut walks = 0;
++   for walk in row.callers().iter() {
++      let above = walk.callers();
++      let [list] = above.iter().copied().collect::<Vec<_>>()[..] else {
++         continue;
++      };
++      if list.size() < SMALL && strides(&insns(ix, &list), BLOCK) {
++         walks += 1;
++         if words(ix, list.start, LIST_WORDS).is_ok() && takes_a_slice(&insns(ix, &list)) {
++            found.push(list.start);
++         }
++      }
++   }
++   if found.is_empty() || found.len() != walks {
++      return Err(format!(
++         "{} of {walks} steps draw the blocks of a message as expected",
++         found.len()
++      ));
++   }
++   found.sort_unstable();
++   Ok(found)
++}
++
++fn takes_a_slice(body: &[Instruction]) -> bool {
++   let stride = body.iter().position(|insn| multiplies(insn, BLOCK));
++   stride.is_some_and(|at| {
++      let end = body[at].op0_register();
++      body[at].op1_register() == Register::R8
++         && body[at + 1..].first().is_some_and(|insn| {
++            insn.mnemonic() == Mnemonic::Add
++               && insn.op0_register() == end
++               && insn.op1_register() == Register::RDX
++         })
++         && body[at + 1..].iter().any(|insn| {
++            insn.mnemonic() == Mnemonic::Mov
++               && insn.op0_kind() == OpKind::Memory
++               && insn.memory_displacement64() == 0x18
++               && insn.op1_register() == Register::R9
++         })
++   })
++}
++
++fn multiplies(insn: &Instruction, by: usize) -> bool {
++   insn.mnemonic() == Mnemonic::Imul && insn.op_count() == 3 && insn.immediate(2) == by as u64
++}
++
++fn strides(body: &[Instruction], by: usize) -> bool {
++   body.iter().any(|insn| multiplies(insn, by))
++}
++
++fn draws_a_table(ix: &Index<'_>, row: &Func<'_>) -> Found<bool> {
++   let body = insns(ix, row);
++   let other = || format!("{row:?} draws no table");
++   let jump = body
++      .iter()
++      .position(|insn| {
++         insn.mnemonic() == Mnemonic::Movsxd
++            && insn.op1_kind() == OpKind::Memory
++            && insn.memory_index_scale() == 4
++      })
++      .ok_or_else(other)?;
++   let base = body[..jump]
++      .iter()
++      .rev()
++      .take(NEAR)
++      .find(|insn| {
++         insn.mnemonic() == Mnemonic::Lea
++            && insn.op0_register() == body[jump].memory_base()
++            && insn.is_ip_rel_memory_operand()
++      })
++      .and_then(|insn| usize::try_from(insn.ip_rel_memory_address()).ok())
++      .ok_or_else(other)?;
++   let to = ix
++      .image
++      .read_u32(base + 4 * usize::from(TABLE))
++      .ok_or_else(other)?;
++   let to = base.wrapping_add_signed(to.cast_signed() as isize) as u64;
++   let start = body
++      .iter()
++      .position(|insn| insn.ip() == to)
++      .ok_or_else(other)?;
++   let head = &body[start..body.len().min(start + NEAR)];
++   let block = head
++      .iter()
++      .filter(|insn| insn.op1_kind() == OpKind::Memory)
++      .map(Instruction::memory_base)
++      .find(|base| !matches!(base, Register::RBP | Register::RSP | Register::RIP))
++      .ok_or_else(other)?;
++   let none = head.iter().position(|insn| {
++      insn.mnemonic() == Mnemonic::Cmp
++         && insn.op0_kind() == OpKind::Memory
++         && insn.memory_base() == block
++         && insn.memory_displacement64() == TEXT as u64
++         && insn.memory_size().size() == 8
++         && insn.try_immediate(1).is_ok_and(|value| value == u64::MAX)
++   });
++   let from = match none {
++      Some(at) => {
++         let to = head[at..]
++            .iter()
++            .find(|insn| insn.mnemonic() == Mnemonic::Je)
++            .ok_or_else(other)?
++            .near_branch_target();
++         body
++            .iter()
++            .position(|insn| insn.ip() == to)
++            .ok_or_else(other)?
++      },
++      None => start,
++   };
++   let mut loads = Vec::new();
++   for insn in head {
++      if insn.op1_kind() == OpKind::Memory && insn.memory_base() == block {
++         let at = insn.memory_displacement64();
++         loads.push(at);
++         if insn.memory_size().size() == 16 {
++            loads.push(at + 8);
++         }
++      }
++   }
++   let first = table_start(none.is_some()) as u64;
++   let whole = [0, HEADER, ROWS].iter().all(|&list| {
++      [8, 16]
++         .iter()
++         .all(|at| loads.contains(&(first + list as u64 + at)))
++   });
++   let grid = body[from..].iter().find_map(callee).ok_or_else(other)?;
++   let grid = ix.func(grid)?;
++   let cells = strides(&insns(ix, &grid), RICH)
++      || grid.calls().into_iter().any(|call| {
++         ix.func(call)
++            .is_ok_and(|func| strides(&insns(ix, &func), RICH))
++      });
++   if !whole || !cells {
++      return Err(format!("{row:?} reads a table another way"));
++   }
++   Ok(none.is_some())
++}
++
++#[must_use]
++pub const fn table_start(optional: bool) -> usize {
++   if optional { 0x28 } else { 0x08 }
++}
++
++fn parts(ix: &Index<'_>) -> Found<(usize, usize)> {
++   let pills = ix.source(PILLS).one("step that cuts a text at its files")?;
++   let sized = insns(ix, &pills).iter().any(|insn| {
++      insn.op_count() == 2
++         && insn.op0_register() == Register::R8D
++         && insn.op1_kind() == OpKind::Immediate32
++         && insn.immediate32() as usize == RICH
++   });
++   if !sized {
++      return Err(format!("{pills:?} moves no text of {RICH:#x} bytes"));
++   }
++   let shared = ix.source(MARKUP);
++   let mut calls = pills.calls();
++   calls.sort_unstable();
++   calls.dedup();
++   let slices = calls
++      .iter()
++      .copied()
++      .filter(|call| shared.iter().any(|func| func.start == *call))
++      .filter(|&call| ix.func(call).is_ok_and(|func| cuts(ix, &func)))
++      .collect::<Vec<_>>();
++   let slice = crate::one("step that cuts a text", &slices)?;
++   words(ix, slice, 0)?;
++   let frees = calls
++      .iter()
++      .copied()
++      .filter(|&call| {
++         ix.func(call)
++            .is_ok_and(|func| func.size() < SMALL && frees(&insns(ix, &func)))
++      })
++      .collect::<Vec<_>>();
++   let free = crate::one("step that frees a text", &frees)?;
++   words(ix, free, 0)?;
++   Ok((slice, free))
++}
++
++fn cuts(ix: &Index<'_>, func: &Func<'_>) -> bool {
++   let body = insns(ix, func);
++   let Some(call) = body.iter().position(|insn| callee(insn).is_some()) else {
++      return false;
++   };
++   let head = &body[..call];
++   let loads = |to: Register, at: u64| {
++      head.iter().any(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.op0_register() == to
++            && insn.op1_kind() == OpKind::Memory
++            && insn.memory_base() == Register::RDX
++            && insn.memory_displacement64() == at
++      })
++   };
++   let kept = head.iter().all(|insn| {
++      insn.op0_kind() != OpKind::Register
++         || insn.mnemonic() == Mnemonic::Push
++         || !matches!(
++            insn.op0_register().full_register(),
++            Register::R8 | Register::R9
++         )
++   });
++   let copies = |body: &[Instruction]| walks_lists(body);
++   loads(Register::RCX, 8)
++      && loads(Register::RDX, 16)
++      && kept
++      && (copies(&body)
++         || body[call + 1..]
++            .iter()
++            .find_map(callee)
++            .and_then(|copy| ix.func(copy).ok())
++            .is_some_and(|copy| copies(&insns(ix, &copy))))
++}
++
++fn walks_lists(body: &[Instruction]) -> bool {
++   let mut wanted = LISTS.iter().peekable();
++   for insn in body {
++      if insn.mnemonic() == Mnemonic::Lea
++         && !matches!(
++            insn.memory_base(),
++            Register::RBP | Register::RSP | Register::RIP
++         )
++         && wanted
++            .peek()
++            .is_some_and(|&&at| at as u64 == insn.memory_displacement64())
++      {
++         wanted.next();
++      }
++   }
++   wanted.peek().is_none()
++}
++
++fn frees(body: &[Instruction]) -> bool {
++   let leaves = body.iter().any(|insn| {
++      insn.mnemonic() == Mnemonic::Add
++         && insn.op0_register() == Register::RCX
++         && insn.try_immediate(1).is_ok_and(|bytes| bytes == 0xD8)
++   });
++   let calls = body.iter().filter(|insn| callee(insn).is_some()).count();
++   walks_lists(body) && leaves && calls == LISTS.len() + 1
++}
++
++fn scroll(ix: &Index<'_>) -> Found<(usize, usize)> {
++   let mut found = ix
++      .literal(SCROLLS)
++      .iter()
++      .flat_map(Func::calls)
++      .collect::<Vec<_>>();
++   found.sort_unstable();
++   found.dedup();
++   found
++      .into_iter()
++      .filter_map(|call| ix.func(call).ok())
++      .filter(|func| func.size() < SMALL && words(ix, func.start, 0).is_ok())
++      .find_map(|func| Some((func.start, scrolls(&insns(ix, &func))?)))
++      .ok_or_else(|| "no step lets a node scroll sideways".into())
++}
++
++fn scrolls(body: &[Instruction]) -> Option<usize> {
++   body
++      .iter()
++      .any(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.op1_kind() == OpKind::Immediate64
++            && insn.immediate64() == BEHAVES
++      })
++      .then_some(())?;
++   let sets = |value: u64| {
++      body.iter().find_map(|insn| {
++         (insn.mnemonic() == Mnemonic::Mov
++            && insn.op0_kind() == OpKind::Memory
++            && insn.op1_kind() == OpKind::Immediate8
++            && insn.memory_base() == Register::RAX
++            && insn.immediate(1) == value)
++            .then(|| insn.memory_displacement64())
++      })
++   };
++   let sideways = sets(MOVES)?;
++   (sets(HIDES)? == sideways + 1)
++      .then(|| usize::try_from(sideways).ok())
++      .flatten()
++}

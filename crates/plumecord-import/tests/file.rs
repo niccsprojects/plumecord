@@ -91,6 +91,7 @@ fn specs() -> Specs {
             kinds(&[
                 ("Lyrics", SettingKind::Switch),
                 ("sungLine", SettingKind::Switch),
+                ("lineAbove", SettingKind::Switch),
             ]),
         ),
         (
@@ -329,28 +330,30 @@ fn a_risky_feature_waits_for_a_yes() {
 
 #[test]
 fn a_file_says_when_it_has_every_song_looked_up() {
-    let playing = |on: bool, sung: bool| {
-        let mut pc = Pc::fresh();
-        pc.plugins.push(PluginView {
-            name: "music".to_owned(),
-            on: true,
-            bundled: true,
-            switches: BTreeMap::from([("Lyrics".to_owned(), on)]),
-            ..PluginView::default()
-        });
-        pc.choices = json!({
-            "enabled": ["music"],
-            "settings": { "music": { "Lyrics": on, "sungLine": sung } }
-        });
-        pc
-    };
-    let told = |here: Pc, file: Pc| {
-        !section(&here.load(&file.save().0), "Others can notice this").is_empty()
-    };
-    assert!(told(playing(true, false), playing(true, true)));
-    assert!(told(playing(false, true), playing(true, true)));
-    assert!(!told(playing(true, true), playing(true, true)));
-    assert!(!told(playing(true, false), playing(false, true)));
+    for key in ["sungLine", "lineAbove"] {
+        let playing = |on: bool, sung: bool| {
+            let mut pc = Pc::fresh();
+            pc.plugins.push(PluginView {
+                name: "music".to_owned(),
+                on: true,
+                bundled: true,
+                switches: BTreeMap::from([("Lyrics".to_owned(), on)]),
+                ..PluginView::default()
+            });
+            pc.choices = json!({
+                "enabled": ["music"],
+                "settings": { "music": { "Lyrics": on, key: sung } }
+            });
+            pc
+        };
+        let told = |here: Pc, file: Pc| {
+            !section(&here.load(&file.save().0), "Others can notice this").is_empty()
+        };
+        assert!(told(playing(true, false), playing(true, true)));
+        assert!(told(playing(false, true), playing(true, true)));
+        assert!(!told(playing(true, true), playing(true, true)));
+        assert!(!told(playing(true, false), playing(false, true)));
+    }
 }
 
 const PERSON: &str = "343383572805058560";

@@ -266,6 +266,10 @@ pub fn note_restart(
     std::fs::write(home.join(RESTART), bytes)
 }
 
+pub fn forget_restart(home: &Path) {
+    let _ = std::fs::remove_file(home.join(RESTART));
+}
+
 #[must_use]
 pub fn restarted_here(home: &Path) -> bool {
     std::fs::read(home.join(RESTART))

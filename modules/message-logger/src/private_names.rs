@@ -5,6 +5,8 @@ use crate::sunbird::plugin::storage;
 use crate::{FromJson as _, ToJson as _};
 
 const KEY: &str = "plumecord:private-names";
+const MARK: &str = "plume";
+const NO_AVATAR: &str = "0";
 
 #[derive(sunbird_sdk::FromJson)]
 struct Given {
@@ -24,17 +26,23 @@ impl PrivateNames {
     }
 
     pub fn taken_out(&self, message: &str) -> Option<String> {
-        if !self
+        let named = self
             .0
             .keys()
-            .any(|id| message.contains(&format!("\"{id}\"")))
-        {
+            .any(|id| message.contains(&format!("\"{id}\"")));
+        if !named && !message.contains(MARK) {
             return None;
         }
         let message = Json::parse(message)?;
         unname(&message, &self.0);
         Some(message.to_text())
     }
+}
+
+fn own_avatar(avatar: &str) -> Option<&str> {
+    let rest = avatar.strip_prefix("a_").unwrap_or(avatar);
+    let (_, own) = rest.strip_prefix(MARK)?.split_once('x')?;
+    Some(own)
 }
 
 fn unname(value: &Json, given: &BTreeMap<String, Given>) {
@@ -51,6 +59,13 @@ fn unname(value: &Json, given: &BTreeMap<String, Given>) {
                 && given.names.contains(&name)
             {
                 value.set("global_name", &given.real.to_json());
+            }
+            let avatar = value.get("avatar").and_then(|avatar| avatar.text());
+            if let Some(own) = avatar.as_deref().and_then(own_avatar) {
+                value.set(
+                    "avatar",
+                    &(own != NO_AVATAR).then(|| own.to_owned()).to_json(),
+                );
             }
             for (_, item) in value.entries() {
                 unname(&item, given);

@@ -21,7 +21,7 @@ use sunbird::plugin::log::{Level, write};
 use sunbird::plugin::settings::{Spec, Value};
 use sunbird::plugin::storage;
 use sunbird::plugin::stores::{Cell as Field, sql};
-use sunbird::plugin::tweaks::Held as Hold;
+use sunbird::plugin::tweaks::{Held as Hold, take};
 use sunbird::plugin::types::{Icon, Place};
 use sunbird::plugin::ui::{
     Action as Row, Align, Badge as Pill, Button, ButtonStyle, Choice, Component, Image, MenuTarget,
@@ -78,6 +78,8 @@ const FIRST_TAG: u32 = 0x1000;
 
 const SHOW_WARNING: &str = "showWarning";
 const HIDE_TIMESTAMPS: &str = "hideTimestamps";
+const OWN_BANNER_FIRST: &str = "nitroFirst";
+const OWN_COLORS_FIRST: &str = "nitroColorsFirst";
 const HIDE_BLOCKED: &str = "hideBlockedUsers";
 const LOGIN: &str = "login";
 const LOGOUT: &str = "logout";
@@ -243,10 +245,14 @@ enum Held {
     Reviews(Reviews),
     Groups(GroupsPlace, Hold),
     Connections,
+    Banners(Hold),
+    BioColors(Hold),
 }
 
 thread_local! {
     static SWITCHBOARD: RefCell<Switchboard<Toggle, Held>> = RefCell::new(Switchboard::new());
+    static BANNERS_FIRST: RefCell<Option<Hold>> = const { RefCell::new(None) };
+    static COLORS_FIRST: RefCell<Option<Hold>> = const { RefCell::new(None) };
     static VIEW: RefCell<Option<View>> = const { RefCell::new(None) };
     static PRESSES: RefCell<HashMap<u32, Press>> = RefCell::new(HashMap::new());
     static NEXT_TAG: Cell<u32> = const { Cell::new(FIRST_TAG) };
@@ -536,7 +542,10 @@ async fn open(target: u64, place: Spot) {
                         .held(Toggle::ReviewDB)
                         .and_then(|held| match held {
                             Held::Reviews(reviews) => Some(reviews.tab.show(target, &root)),
-                            Held::Groups(..) | Held::Connections => None,
+                            Held::Groups(..)
+                            | Held::Connections
+                            | Held::Banners(_)
+                            | Held::BioColors(_) => None,
                         })
                 })
                 .ok_or_else(|| TURNED_OFF.to_owned())?,
@@ -1397,6 +1406,18 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
         Toggle::ShowConnections => connections::enable(CONNECTIONS_ROW, PROFILES)
             .map(|()| Held::Connections)
             .map_err(Unavailable),
+        Toggle::FakeProfileThemes => take("bio-colors").map(Held::BioColors).map_err(|err| {
+            Unavailable(format!(
+                "the colors of profiles were not found in this Discord version ({})",
+                err.name()
+            ))
+        }),
+        Toggle::USRBG => take("profile-banners").map(Held::Banners).map_err(|err| {
+            Unavailable(format!(
+                "the banners on profiles were not found in this Discord version ({})",
+                err.name()
+            ))
+        }),
     }
 }
 
@@ -1413,6 +1434,10 @@ fn sync() -> Status {
     if !is_on(Toggle::ShowConnections) {
         connections::disable();
     }
+    let over_own = is_on(Toggle::USRBG) && !fields::is_on(OWN_BANNER_FIRST);
+    BANNERS_FIRST.with_borrow_mut(|held| host::hold(held, over_own, "profile-banners-first"));
+    let over_own = is_on(Toggle::FakeProfileThemes) && !fields::is_on(OWN_COLORS_FIRST);
+    COLORS_FIRST.with_borrow_mut(|held| host::hold(held, over_own, "bio-colors-first"));
     status
 }
 
@@ -1434,6 +1459,18 @@ fn settings_page() -> Vec<Spec> {
             HIDE_BLOCKED,
             "Hide reviews from people you blocked",
             "Uses the list of blocked people Discord keeps on your PC",
+            true,
+        ),
+        fields::switch(
+            OWN_BANNER_FIRST,
+            "Own banner first",
+            "Community banners only show for people without a Nitro banner",
+            true,
+        ),
+        fields::switch(
+            OWN_COLORS_FIRST,
+            "Nitro colors first",
+            "Colors from the bio only show for people without Nitro colors",
             true,
         ),
         fields::button(

@@ -1,0 +1,1051 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 00:00:00 +0100
+Subject: [PATCH 207/210] Hide games and apps, and save statuses
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/own_activities.rs | 390 ++++++++++++++++++
+ crates/runtime/src/hidden_apps.rs            |  84 ++++
+ crates/runtime/src/seen_games.rs             |  50 +++
+ crates/sigs/src/locate/own_activities.rs     | 401 +++++++++++++++++++
+ plugins/ignore-calls/src/lib.rs              |  29 +-
+ 5 files changed, 952 insertions(+), 2 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/own_activities.rs
+ create mode 100644 crates/runtime/src/hidden_apps.rs
+ create mode 100644 crates/runtime/src/seen_games.rs
+ create mode 100644 crates/sigs/src/locate/own_activities.rs
+
+diff --git a/crates/runtime-desktop/src/own_activities.rs b/crates/runtime-desktop/src/own_activities.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..19d77074c5ec3275bef39533e101d6346b3e91a4
+--- /dev/null
++++ b/crates/runtime-desktop/src/own_activities.rs
+@@ -0,0 +1,390 @@
++use std::{
++   ffi::c_void,
++   path::Path,
++   sync::{
++      Mutex,
++      OnceLock,
++      PoisonError,
++      RwLock,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++   },
++   thread,
++   time::{
++      Duration,
++      Instant,
++   },
++};
++
++use phoenix_hook::{
++   image::Image,
++   x86::read_memory,
++};
++use phoenix_runtime::{
++   hidden_apps::{
++      OWNER,
++      TOGGLE,
++      load,
++   },
++   playing::{
++      Live,
++      Status,
++   },
++};
++use phoenix_sigs::locate::own_activities::PlayedGames;
++
++type LeavesOutFn = unsafe extern "C" fn(*const u8, *const u8) -> bool;
++type ListFn = unsafe extern "C" fn(*mut u8, *const u8, usize, usize) -> *mut u8;
++type SyncFn = unsafe extern "C" fn(*mut u8, *const c_void, bool, bool) -> *mut u8;
++
++const RESULT_SIZE: usize = 0x200;
++const TOGETHER: Duration = Duration::from_millis(500);
++const AGAIN: Duration = Duration::from_secs(2);
++const TRIES: usize = 60;
++const CHOICES: &str = "plugins.json";
++
++const GAME: &[u8] = b"game";
++const MOST_PROGRAMS: usize = 256;
++const MOST_CLIENTS: usize = 16;
++
++struct Listing {
++   original: ListFn,
++   at:       PlayedGames,
++}
++
++#[derive(Clone, Copy)]
++struct Seen {
++   client: usize,
++   live:   Live,
++   at:     Instant,
++}
++
++struct Found {
++   original: LeavesOutFn,
++   has_app:  usize,
++   app:      usize,
++   sync:     Option<SyncFn>,
++}
++
++static FOUND: OnceLock<Found> = OnceLock::new();
++static HIDDEN: RwLock<Vec<u64>> = RwLock::new(Vec::new());
++static TELLING: AtomicBool = AtomicBool::new(false);
++static LISTING: OnceLock<Listing> = OnceLock::new();
++static WATCHING: AtomicBool = AtomicBool::new(false);
++static SEEN: Mutex<Vec<Seen>> = Mutex::new(Vec::new());
++
++fn kept(home: &Path) -> Vec<u64> {
++   let off = std::fs::read(home.join(CHOICES)).is_ok_and(|choices| {
++      serde_json::from_slice::<serde_json::Value>(&choices).is_ok()
++         && !plumecord_import::starts_with(&choices, OWNER, TOGGLE)
++   });
++   if off { Vec::new() } else { sorted(load(home)) }
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>, home: &Path) {
++   let found = match crate::located::OWN_ACTIVITIES.get(ix) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("own activities: {err}, games can't be hidden");
++         return;
++      },
++   };
++   *HIDDEN.write().unwrap_or_else(PoisonError::into_inner) = kept(home);
++   // SAFETY: runs before Discord's threads. The locator checked that the
++   // function takes the client and one activity and nothing on the stack.
++   let hooked = unsafe {
++      crate::hook::<LeavesOutFn>(
++         image,
++         found.leaves_out,
++         leaves_out as *const () as usize,
++         "own activities",
++      )
++   };
++   let Some(original) = hooked else {
++      return;
++   };
++   if found.sync.is_none() {
++      log::warn!("own activities: no way to update at once, a change shows up later");
++   }
++   let _ = FOUND.set(Found {
++      original,
++      has_app: found.has_app,
++      app: found.app,
++      // SAFETY: the locator checked that this function writes a result to its
++      // return slot and takes the client and two flags.
++      sync: found
++         .sync
++         .map(|sync| unsafe { std::mem::transmute::<usize, SyncFn>(sync) }),
++   });
++   log::info!("own activities: hooked @ {:#x}", found.leaves_out);
++   install_games(image, ix);
++}
++
++fn install_games(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = match crate::located::PLAYED_GAMES.get(ix) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("played games: {err}, the status can't change for a game");
++         return;
++      },
++   };
++   if !crate::user_settings::see_picks(image, found.pick) {
++      return;
++   }
++   // SAFETY: runs before Discord's threads. The locator checked that the
++   // function writes a result to its return slot and takes three arguments
++   // and nothing on the stack.
++   let hooked = unsafe {
++      crate::hook::<ListFn>(
++         image,
++         found.list,
++         listed as *const () as usize,
++         "played games",
++      )
++   };
++   if let Some(original) = hooked {
++      let _ = LISTING.set(Listing {
++         original,
++         at: found,
++      });
++      log::info!("played games: hooked @ {:#x}", found.list);
++   }
++}
++
++pub fn sees_games() -> bool {
++   LISTING.get().is_some() && FOUND.get().is_some_and(|found| found.sync.is_some())
++}
++
++pub fn watch(on: bool) {
++   if WATCHING.swap(on, Ordering::AcqRel) == on {
++      return;
++   }
++   SEEN.lock().unwrap_or_else(PoisonError::into_inner).clear();
++   if on {
++      tell_soon();
++   }
++}
++
++pub fn playing() -> Option<Live> {
++   let live = in_front().map(|seen| seen.live);
++   if live.is_none_or(|live| live.playing.is_none() || live.status.is_none()) {
++      tell_soon();
++   }
++   live
++}
++
++pub fn status_now() -> Option<Status> {
++   let client = crate::clients::for_front()?;
++   let asked = Instant::now();
++   sync(client);
++   in_front().filter(|seen| seen.at >= asked)?.live.status
++}
++
++fn in_front() -> Option<Seen> {
++   let seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner).clone();
++   seen
++      .into_iter()
++      .rev()
++      .find(|seen| crate::clients::in_front(seen.client))
++}
++
++unsafe extern "C" fn listed(out: *mut u8, client: *const u8, at: usize, flag: usize) -> *mut u8 {
++   let listing = LISTING.wait();
++   // SAFETY: Discord's own arguments.
++   let done = unsafe { (listing.original)(out, client, at, flag) };
++   if WATCHING.load(Ordering::Acquire) {
++      phoenix_runtime::guard!("played games", (), note(listing, out.addr(), client.addr()));
++   }
++   done
++}
++
++fn note(listing: &Listing, out: usize, client: usize) {
++   let live = Live {
++      playing: runs_game(client, listing.at),
++      status:  read_memory(out + listing.at.status, 1).and_then(|status| {
++         match status.first()? {
++            0 => Some(Status::Online),
++            1 => Some(Status::Idle),
++            2 => Some(Status::Dnd),
++            3 => Some(Status::Invisible),
++            _ => None,
++         }
++      }),
++   };
++   let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
++   let before = seen
++      .iter()
++      .position(|known| known.client == client)
++      .map(|at| seen.remove(at).live);
++   if seen.len() == MOST_CLIENTS {
++      seen.remove(0);
++   }
++   seen.push(Seen {
++      client,
++      live,
++      at: Instant::now(),
++   });
++   drop(seen);
++   if before != Some(live)
++      && let Err(err) = thread::Builder::new()
++         .name("played-games".to_owned())
++         .spawn(phoenix_runtime::playing::wake)
++   {
++      log::warn!("played games: {err}");
++   }
++}
++
++fn pair(at: usize) -> Option<(usize, usize)> {
++   let words = read_memory(at, 16)?;
++   let (start, rest) = words.split_first_chunk::<8>()?;
++   let len = rest.first_chunk::<8>()?;
++   Some((usize::from_le_bytes(*start), usize::from_le_bytes(*len)))
++}
++
++fn runs_game(client: usize, at: PlayedGames) -> Option<bool> {
++   let found = FOUND.get()?;
++   let (start, count) = pair(client + at.programs)?;
++   if count > MOST_PROGRAMS {
++      return None;
++   }
++   let mut runs = false;
++   for index in 0..count {
++      let program = start.wrapping_add(index * at.program);
++      let (text, len) = pair(program.wrapping_add(at.source))?;
++      let game = len == GAME.len() && read_memory(text, len)? == GAME;
++      runs |= game && !is_hidden(app_of(found, program)?);
++   }
++   Some(runs)
++}
++
++fn app_of(found: &Found, activity: usize) -> Option<Option<u64>> {
++   let named = read_memory(activity.wrapping_add(found.has_app), 1)?;
++   let app = read_memory(activity.wrapping_add(found.app), 8)?;
++   let app = u64::from_le_bytes(app.try_into().ok()?);
++   Some((named != [0]).then_some(app))
++}
++
++fn is_hidden(app: Option<u64>) -> bool {
++   app.is_some_and(|app| {
++      HIDDEN
++         .read()
++         .unwrap_or_else(PoisonError::into_inner)
++         .binary_search(&app)
++         .is_ok()
++   })
++}
++
++pub fn hidden() -> Option<Vec<u64>> {
++   FOUND.get()?;
++   Some(
++      HIDDEN
++         .read()
++         .unwrap_or_else(PoisonError::into_inner)
++         .clone(),
++   )
++}
++
++fn sorted(mut apps: Vec<u64>) -> Vec<u64> {
++   apps.sort_unstable();
++   apps.dedup();
++   apps
++}
++
++pub fn hide(apps: Vec<u64>) {
++   let apps = sorted(apps);
++   let mut hidden = HIDDEN.write().unwrap_or_else(PoisonError::into_inner);
++   if *hidden == apps {
++      return;
++   }
++   *hidden = apps;
++   drop(hidden);
++   tell_soon();
++}
++
++fn tell_soon() {
++   if FOUND.get().is_some_and(|found| found.sync.is_some())
++      && !TELLING.swap(true, Ordering::AcqRel)
++      && thread::Builder::new()
++         .name("own-activities".to_owned())
++         .spawn(tell)
++         .is_err()
++   {
++      TELLING.store(false, Ordering::Release);
++   }
++}
++
++fn tell() {
++   thread::sleep(TOGETHER);
++   for _ in 0..TRIES {
++      if let Some(client) = crate::clients::for_front() {
++         TELLING.store(false, Ordering::Release);
++         sync(client);
++         return;
++      }
++      thread::sleep(AGAIN);
++   }
++   TELLING.store(false, Ordering::Release);
++}
++
++fn sync(client: usize) {
++   let Some(sync) = FOUND.get().and_then(|found| found.sync) else {
++      return;
++   };
++   let mut out = [0_u64; RESULT_SIZE / size_of::<u64>()];
++   // SAFETY: `client` is one of the client `Arc`s kept alive by `clients`,
++   // passed as the one-word handle Discord's settings update passes with the
++   // same two flags. `out` has room for the result, which is left alone.
++   let _ = unsafe {
++      sync(
++         out.as_mut_ptr().cast(),
++         (&raw const client).cast(),
++         false,
++         false,
++      )
++   };
++}
++
++unsafe extern "C" fn leaves_out(client: *const u8, activity: *const u8) -> bool {
++   let found = FOUND.wait();
++   // SAFETY: Discord's own arguments.
++   if unsafe { (found.original)(client, activity) } {
++      return true;
++   }
++   if activity.is_null() {
++      return false;
++   }
++   // SAFETY: the original reads the same tag and id of this activity, at the
++   // offsets the locator took from it.
++   let app = unsafe {
++      (activity.add(found.has_app).read() != 0)
++         .then(|| activity.add(found.app).cast::<u64>().read_unaligned())
++   };
++   is_hidden(app)
++}
++
++#[cfg(test)]
++mod tests {
++   use std::fs;
++
++   #[test]
++   fn hidden_apps_are_known_at_the_start_unless_the_feature_is_off() {
++      let home = std::env::temp_dir().join(format!("hidden-apps-{}", std::process::id()));
++      fs::create_dir_all(&home).unwrap();
++      let choices = |on: bool| {
++         let choices = format!(
++            r#"{{"enabled":["status-presence"],"settings":{{"status-presence":{{"IgnoreActivities":{on}}}}}}}"#
++         );
++         fs::write(home.join("plugins.json"), choices).unwrap();
++      };
++      fs::write(home.join("hidden-apps.json"), "[7,3]").unwrap();
++      choices(true);
++      assert_eq!(super::kept(&home), [3, 7]);
++      choices(false);
++      assert!(super::kept(&home).is_empty());
++      fs::write(home.join("plugins.json"), "{\"enabled\":[").unwrap();
++      assert_eq!(super::kept(&home), [3, 7]);
++      fs::remove_dir_all(&home).unwrap();
++   }
++}
+diff --git a/crates/runtime/src/hidden_apps.rs b/crates/runtime/src/hidden_apps.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ed875d273a9b91bc20296e27cf9af7d23fa7e19a
+--- /dev/null
++++ b/crates/runtime/src/hidden_apps.rs
+@@ -0,0 +1,84 @@
++use std::{
++   io::ErrorKind,
++   path::Path,
++   sync::{
++      Mutex,
++      PoisonError,
++   },
++};
++
++use crate::Chosen;
++
++pub const OWNER: &str = "status-presence";
++pub const TOGGLE: &str = "IgnoreActivities";
++const KEY: &str = "sunbird:hidden-apps";
++const FILE: &str = "hidden-apps.json";
++
++static CHANGING: Mutex<()> = Mutex::new(());
++
++#[must_use]
++pub fn load(home: &Path) -> Vec<u64> {
++   let kept = match std::fs::read(home.join(FILE)) {
++      Ok(kept) => kept,
++      Err(err) if err.kind() == ErrorKind::NotFound => return Vec::new(),
++      Err(err) => {
++         log::warn!("hidden apps: the list was not read ({err})");
++         return Vec::new();
++      },
++   };
++   serde_json::from_slice(&kept).unwrap_or_else(|err| {
++      log::warn!("hidden apps: the list is damaged ({err})");
++      Vec::new()
++   })
++}
++
++pub(crate) fn answer(plugin: &str, key: &str) -> Option<Option<String>> {
++   (plugin == OWNER && key == KEY).then(|| {
++      let hidden = crate::platform()?.hidden_apps()?;
++      serde_json::to_string(&hidden).ok()
++   })
++}
++
++pub(crate) fn set(plugin: &str, key: &str, json: &str) -> Option<bool> {
++   (plugin == OWNER && key == KEY)
++      .then(|| serde_json::from_str(json).is_ok_and(|apps: Vec<u64>| hide(&apps)))
++}
++
++pub(crate) fn turned_off(plugin: &str) {
++   if plugin == OWNER {
++      hide(&[]);
++   }
++}
++
++pub(crate) fn setting_changed(plugin: &str, key: &str, value: &Chosen) {
++   if key == TOGGLE && matches!(value, Chosen::Switch(false)) {
++      turned_off(plugin);
++   }
++}
++
++fn hide(apps: &[u64]) -> bool {
++   let _changing = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
++   let Some((platform, state)) = crate::platform().zip(crate::state()) else {
++      return false;
++   };
++   let mut apps = apps.to_vec();
++   apps.sort_unstable();
++   apps.dedup();
++   if platform.hidden_apps().is_none() {
++      return false;
++   }
++   let path = state.home.join(FILE);
++   let kept = serde_json::to_vec(&apps)
++      .map_err(std::io::Error::from)
++      .and_then(|json| {
++         if std::fs::read(&path).is_ok_and(|kept| kept == json) {
++            return Ok(());
++         }
++         crate::atomic_file::replace(&path, &json)
++      });
++   platform.hide_apps(apps);
++   if let Err(err) = &kept {
++      log::warn!("hidden apps: the list was not saved ({err})");
++   }
++   kept.is_ok()
++}
+diff --git a/crates/runtime/src/seen_games.rs b/crates/runtime/src/seen_games.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2022ddb9dc88c55982bf53e8b4a21001069dbac2
+--- /dev/null
++++ b/crates/runtime/src/seen_games.rs
+@@ -0,0 +1,50 @@
++use std::{
++   cmp::Reverse,
++   fs,
++   path::Path,
++};
++
++use serde::{
++   Deserialize,
++   Serialize,
++};
++
++pub const KEY: &str = "sunbird:games";
++const MOST: usize = 500;
++
++#[derive(Deserialize)]
++struct Prefs {
++   #[serde(rename = "libdiscord.games")]
++   games: Option<String>,
++}
++
++#[derive(Deserialize)]
++struct Games {
++   #[serde(default)]
++   seen: Vec<serde_json::Value>,
++}
++
++#[derive(Deserialize, Serialize)]
++struct Game {
++   name:           String,
++   application_id: String,
++   #[serde(default, skip_serializing)]
++   last_focused:   serde_json::Value,
++}
++
++pub fn answer(files: &Path) -> Option<String> {
++   let prefs =
++      serde_json::from_slice::<Prefs>(&fs::read(files.join("device_prefs.json")).ok()?).ok()?;
++   let Some(games) = prefs.games else {
++      return Some("[]".to_owned());
++   };
++   let mut seen = serde_json::from_str::<Games>(&games)
++      .ok()?
++      .seen
++      .into_iter()
++      .filter_map(|game| serde_json::from_value::<Game>(game).ok())
++      .collect::<Vec<_>>();
++   seen.sort_by_key(|game| Reverse(game.last_focused.as_f64().map_or(0, f64::to_bits)));
++   seen.truncate(MOST);
++   serde_json::to_string(&seen).ok()
++}
+diff --git a/crates/sigs/src/locate/own_activities.rs b/crates/sigs/src/locate/own_activities.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c51a8b777a10986c6fee85cf22b92ea972ccf0cc
+--- /dev/null
++++ b/crates/sigs/src/locate/own_activities.rs
+@@ -0,0 +1,401 @@
++use std::collections::BTreeSet;
++
++use super::{
++   abi::{
++      Abi,
++      Arg,
++   },
++   hookable,
++   stack_arity,
++};
++use crate::{
++   Found,
++   index::{
++      Func,
++      Index,
++      Isa,
++      Op,
++      Reg,
++      Step,
++      Value,
++      flow,
++   },
++   only,
++};
++
++const CUSTOM_STATUS: &[u8] = b"Custom Status";
++const EMBEDDED: u64 = u64::from_le_bytes(*b"embedded");
++const CHECK: usize = 0x200;
++const PROGRAM_CHECK: usize = 0x400;
++const WRAPPER: usize = 0x60;
++const SYNC_SOURCE: &str = "ops/presence.rs";
++const EXPIRY_SOURCE: &str = "ops/status_expiry.rs";
++const SETTER: usize = 0x300;
++const STATUS_WORDS: usize = 6;
++const TAKEN: u64 = 0xFFFF_FFFF;
++const STATUS_KEY: u64 = u64::from_le_bytes(*b"status.s");
++const TEXT_TAG: u64 = 0x8000_0000_0000_0003;
++const GAME: u64 = 0x656D_6167;
++const PROGRAMS: isize = 0x28;
++const PROGRAM: isize = 0x1B8;
++const SOURCE: isize = 0x198;
++const INVISIBLE: u64 = 3;
++const PICK_WORDS: usize = 6;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct OwnActivities {
++   pub leaves_out: usize,
++   pub has_app:    usize,
++   pub app:        usize,
++   pub sync:       Option<usize>,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct PlayedGames {
++   pub list:     usize,
++   pub programs: usize,
++   pub program:  usize,
++   pub source:   usize,
++   pub status:   usize,
++   pub pick:     usize,
++}
++
++pub fn own_activities(ix: &Index<'_>, settings_set: Found<usize>) -> Found<OwnActivities> {
++   let (list, leaves_out, has_app, app) = lists(ix)?;
++   Abi::plain(&[Arg::Ptr, Arg::Ptr]).check(ix, "activity check", leaves_out)?;
++   if stack_arity(ix, &ix.func(leaves_out)?).is_some() {
++      return Err(format!(
++         "{leaves_out:#x} takes more than its four registers hold"
++      ));
++   }
++   hookable(ix, leaves_out)?;
++   Ok(OwnActivities {
++      leaves_out,
++      has_app,
++      app,
++      sync: settings_set.and_then(|set| sync(ix, list, set)).ok(),
++   })
++}
++
++fn lists(ix: &Index<'_>) -> Found<(usize, usize, usize, usize)> {
++   if ix.isa != (Isa::X86_64 { win64: true }) {
++      return Err("your own activities are found on Windows only".into());
++   }
++   let builders = ix
++      .literal(CUSTOM_STATUS)
++      .iter()
++      .map(|func| func.start)
++      .collect::<BTreeSet<_>>();
++   let lists = up(ix, &up(ix, &builders)?)?;
++   let mut found = Vec::new();
++   for &list in &lists {
++      let calls = ix.func(list)?.calls();
++      for &callee in calls.iter().collect::<BTreeSet<_>>() {
++         let twice = calls.iter().filter(|&&call| call == callee).count() >= 2;
++         if let Some((has_app, app)) = twice.then(|| app_of(ix, callee)).flatten() {
++            found.push((list, callee, has_app, app));
++         }
++      }
++   }
++   only(found, "activity Discord leaves out")
++}
++
++pub fn played_games(ix: &Index<'_>, settings_set: usize) -> Found<PlayedGames> {
++   let (list, ..) = lists(ix)?;
++   let pick = pick(ix, &ix.func(settings_set)?)?;
++   let func = ix.func(list)?;
++   let steps = func.steps();
++   let (Some(out), Some(second)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
++      return Err("no argument registers".into());
++   };
++   let state = copy_of(&steps, second).ok_or("the list of activities keeps no account")?;
++   let mut found = BTreeSet::new();
++   for (at, step) in steps.iter().enumerate() {
++      let Op::Call(callee) = step.op else {
++         continue;
++      };
++      let Ok(builder) = ix.func(callee) else {
++         continue;
++      };
++      if !builder
++         .calls()
++         .into_iter()
++         .any(|check| reads_programs(ix, check))
++      {
++         continue;
++      }
++      let tracker = steps[..at].iter().rev().find_map(|step| {
++         match step.op {
++            Op::Offset { reg, base, offset } if reg == second && base == state => Some(offset),
++            _ => None,
++         }
++      });
++      let (Some(tracker), Some(status)) = (tracker, status_in(&builder.steps(), out)) else {
++         return Err(format!("{callee:#x} is called another way"));
++      };
++      if tracker < 0 || status < 0 {
++         return Err(format!("{callee:#x} is called another way"));
++      }
++      found.insert((tracker + PROGRAMS, status));
++   }
++   let (programs, status) = only(found.into_iter().collect(), "list of running programs")?;
++   Abi::sret(&[Arg::Ptr, Arg::Ptr, Arg::Scalar]).check(ix, "list of your activities", list)?;
++   if stack_arity(ix, &func).is_some() {
++      return Err(format!("{list:#x} takes more than its four registers hold"));
++   }
++   hookable(ix, list)?;
++   Ok(PlayedGames {
++      list,
++      programs: programs.cast_unsigned(),
++      program: PROGRAM.cast_unsigned(),
++      source: SOURCE.cast_unsigned(),
++      status: status.cast_unsigned(),
++      pick,
++   })
++}
++
++fn pick(ix: &Index<'_>, settings_set: &Func<'_>) -> Found<usize> {
++   let steps = settings_set.steps();
++   let imm = |from: usize, wanted: u64| {
++      steps[from..]
++         .iter()
++         .position(|step| matches!(step.op, Op::Imm { value, .. } if value == wanted))
++         .map(|at| from + at)
++   };
++   let missing = || format!("{:#x} takes no status", settings_set.start);
++   let key = imm(0, STATUS_KEY).ok_or_else(missing)?;
++   let mut calls = steps[imm(key, TEXT_TAG).ok_or_else(missing)?..]
++      .iter()
++      .filter(|step| flow::calls(step));
++   let (Some(parse), Some(change)) = (calls.next(), calls.next()) else {
++      return Err(missing());
++   };
++   let Op::Call(pick) = change.op else {
++      return Err(missing());
++   };
++   let (Some(status), Some(ends)) = (ix.isa.arg(2), ix.isa.arg(3)) else {
++      return Err("no argument registers".into());
++   };
++   let passed = |wanted: &dyn Fn(&Op) -> bool| {
++      steps
++         .iter()
++         .filter(|step| (parse.at + 1..change.at).contains(&step.at))
++         .any(|step| wanted(&step.op))
++   };
++   if !passed(&|op| matches!(op, Op::Move { dst, src: 0 } if *dst == status))
++      || !passed(&|op| matches!(op, Op::Imm { reg, value: 0 } if *reg == ends))
++   {
++      return Err(format!("{pick:#x} takes a status another way"));
++   }
++   Abi::sret(&[Arg::Ptr, Arg::Scalar, Arg::Scalar]).check(ix, "change of your status", pick)?;
++   let words = stack_arity(ix, &ix.func(pick)?);
++   if words != Some(PICK_WORDS) {
++      return Err(format!("{pick:#x} takes {words:?} words"));
++   }
++   hookable(ix, pick)?;
++   Ok(pick)
++}
++
++fn copy_of(steps: &[Step], arg: Reg) -> Option<Reg> {
++   steps
++      .iter()
++      .take_while(|step| !flow::calls(step))
++      .find_map(|step| {
++         match step.op {
++            Op::Move { dst, src } if src == arg => Some(dst),
++            _ => None,
++         }
++      })
++}
++
++fn reads_programs(ix: &Index<'_>, check: usize) -> bool {
++   let Ok(func) = ix.func(check) else {
++      return false;
++   };
++   if func.size() > PROGRAM_CHECK {
++      return false;
++   }
++   let steps = func.steps();
++   let has = |wanted: fn(&Op) -> bool| steps.iter().any(|step| wanted(&step.op));
++   has(|op| {
++      matches!(op, Op::CmpMem {
++         offset: 0,
++         size: 4,
++         value: GAME,
++         ..
++      })
++   }) && has(|op| matches!(op, Op::Offset { reg, base, offset: PROGRAM } if reg == base))
++      && has(|op| {
++         matches!(op, Op::LoadIndexed {
++            scale: 1,
++            offset: SOURCE,
++            size: 8,
++            ..
++         })
++      })
++}
++
++fn status_in(steps: &[Step], out: Reg) -> Option<isize> {
++   let out = copy_of(steps, out)?;
++   let mut offsets = steps.iter().filter_map(|step| {
++      match step.op {
++         Op::Store {
++            value: Value::Imm(INVISIBLE),
++            base,
++            offset,
++            size: 1,
++         } if base == out => Some(offset),
++         _ => None,
++      }
++   });
++   let offset = offsets.next()?;
++   offsets.next().is_none().then_some(offset)
++}
++
++fn up(ix: &Index<'_>, funcs: &BTreeSet<usize>) -> Found<BTreeSet<usize>> {
++   let mut above = BTreeSet::new();
++   for &func in funcs {
++      above.extend(ix.func(func)?.callers().iter().map(|caller| caller.start));
++   }
++   Ok(above)
++}
++
++fn app_of(ix: &Index<'_>, check: usize) -> Option<(usize, usize)> {
++   let func = ix.func(check).ok().filter(|func| func.size() <= CHECK)?;
++   let steps = func.steps();
++   let activity = ix.isa.arg(1)?;
++   let named = steps.iter().position(|step| {
++      matches!(step.op, Op::Imm {
++         value: EMBEDDED,
++         ..
++      })
++   })?;
++   if steps[..named].iter().any(flow::calls) {
++      return None;
++   }
++   let rest = &steps[named..];
++   let (at, tag) = rest.iter().enumerate().find_map(|(at, step)| {
++      match step.op {
++         Op::CmpMem {
++            base,
++            offset,
++            size: 1,
++            value: 0,
++         } if base == activity => Some((at, offset)),
++         _ => None,
++      }
++   })?;
++   let app = rest[at..]
++      .iter()
++      .take_while(|step| !flow::calls(step))
++      .find_map(|step| {
++         match step.op {
++            Op::Load {
++               base,
++               offset,
++               size: 8,
++               ..
++            } if base == activity => Some(offset),
++            _ => None,
++         }
++      })
++      .filter(|&app| app == tag + 8)?;
++   Some((usize::try_from(tag).ok()?, usize::try_from(app).ok()?))
++}
++
++pub fn custom_status(ix: &Index<'_>, settings_set: usize, sync: usize) -> Found<usize> {
++   let callers = |func: usize| -> Found<BTreeSet<usize>> { up(ix, &BTreeSet::from([func])) };
++   let syncing = callers(sync)?;
++   let changed = ix
++      .func(settings_set)?
++      .calls()
++      .into_iter()
++      .filter(|callee| syncing.contains(callee))
++      .collect::<BTreeSet<_>>();
++   let expiry = ix
++      .source(EXPIRY_SOURCE)
++      .iter()
++      .map(|func| func.start)
++      .collect::<BTreeSet<_>>();
++   let mut found = Vec::new();
++   for start in syncing {
++      let func = ix.func(start)?;
++      let calls = func.calls();
++      if func.size() <= SETTER
++         && calls.iter().any(|callee| changed.contains(callee))
++         && calls.iter().any(|callee| expiry.contains(callee))
++         && ix.func(start)?.callers().iter().any(passes_nothing)
++      {
++         found.push(start);
++      }
++   }
++   let setter = only(found, "update of your custom status")?;
++   Abi::plain(&[
++      Arg::Ptr,
++      Arg::Ptr,
++      Arg::Ptr,
++      Arg::Scalar,
++      Arg::Scalar,
++      Arg::Scalar,
++   ])
++   .check(ix, "update of your custom status", setter)?;
++   match phoenix_hook::x86::stack_arity(ix.image, setter)? {
++      STATUS_WORDS => Ok(setter),
++      words => {
++         Err(format!(
++            "{setter:#x} reads {words} words, not {STATUS_WORDS}"
++         ))
++      },
++   }
++}
++
++fn passes_nothing(caller: &Func<'_>) -> bool {
++   caller.steps().iter().any(|step| {
++      matches!(step.op, Op::Store {
++         value: Value::Imm(u64::MAX),
++         offset: 0,
++         size: 8,
++         ..
++      })
++   })
++}
++
++fn sync(ix: &Index<'_>, list: usize, settings_set: usize) -> Found<usize> {
++   let small = |func: &Func<'_>| func.size() <= WRAPPER;
++   let wrappers = ix
++      .func(list)?
++      .callers()
++      .iter()
++      .filter(|func| small(func))
++      .map(|func| func.start)
++      .collect::<BTreeSet<_>>();
++   let asking = up(ix, &up(ix, &wrappers)?)?;
++   let mut told = BTreeSet::new();
++   for callee in ix.func(settings_set)?.calls() {
++      if let Ok(func) = ix.func(callee) {
++         told.extend(func.calls());
++      }
++   }
++   let found = ix
++      .source(SYNC_SOURCE)
++      .iter()
++      .filter(|func| asking.contains(&func.start) && told.contains(&func.start))
++      .filter(|func| {
++         func.steps().iter().any(|step| {
++            matches!(step.op, Op::Store {
++               value: Value::Imm(TAKEN),
++               offset: 0,
++               size: 4,
++               ..
++            })
++         })
++      })
++      .map(|func| func.start)
++      .collect::<Vec<_>>();
++   let sync = only(found, "update of your presence")?;
++   Abi::sret(&[Arg::Ptr, Arg::Scalar, Arg::Scalar]).check(ix, "update of your presence", sync)?;
++   if stack_arity(ix, &ix.func(sync)?).is_some() {
++      return Err(format!("{sync:#x} takes more than its four registers hold"));
++   }
++   Ok(sync)
++}
+diff --git a/plugins/ignore-calls/src/lib.rs b/plugins/ignore-calls/src/lib.rs
+index b8024c4e8586b79de4af280fcbb4b0126eddb5bb..e8f64b1c9f41e0207bf685ff063b7ce9d117cccc 100644
+--- a/plugins/ignore-calls/src/lib.rs
++++ b/plugins/ignore-calls/src/lib.rs
+@@ -167,6 +167,7 @@ enum Hook {
+    Unignore,
+    Notice,
+    Groups,
++   Bots,
+ }
+ 
+ #[derive(sunbird_sdk::FromJson, sunbird_sdk::ToJson)]
+@@ -191,6 +192,7 @@ struct State {
+    /// Calls already announced, so each repeated ring doesn't toast again.
+    noticed: HashSet<u64>,
+    groups:  HashSet<u64>,
++   bots:    HashSet<u64>,
+    looked:  HashSet<u64>,
+ }
+ 
+@@ -342,6 +344,26 @@ async fn learn_groups() {
+    }
+ }
+ 
++async fn learn_bots(only: Option<u64>) {
++   let only = only.map_or_else(String::new, |id| format!(" AND k = '{id:020}'"));
++   let bots = chats(format!(
++      "SELECT k FROM users WHERE json_extract(CAST(v AS TEXT), '$.bot') = 1{only}"
++   ))
++   .await;
++   STATE.with_borrow_mut(|state| state.bots.extend(bots.unwrap_or_default()));
++}
++
++fn is_bot(person: u64) -> bool {
++   let (bot, new) = STATE.with_borrow_mut(|state| {
++      let bot = state.bots.contains(&person);
++      (bot, !bot && state.looked.insert(person))
++   });
++   if new {
++      defer(Hook::Bots.into(), person);
++   }
++   bot
++}
++
+ async fn chats_with(person: u64) -> Vec<u64> {
+    chats(format!(
+       "SELECT json_extract(CAST(v AS TEXT), '$.id') FROM channels WHERE json_extract(CAST(v AS \
+@@ -607,12 +629,14 @@ impl Plugin for IgnoreCalls {
+          _rows:    rows,
+       }));
+       learn_groups().await;
++      learn_bots(None).await;
+       Ok(())
+    }
+ 
+    async fn account_switched(_user: u64) {
+       STATE.with_borrow_mut(|state| state.looked.clear());
+       learn_groups().await;
++      learn_bots(None).await;
+    }
+ 
+    async fn setting_pressed(key: String) {
+@@ -684,10 +708,11 @@ impl Plugin for IgnoreCalls {
+       Verdict::Keep
+    }
+ 
+-   async fn deferred(tag: Hook, _id: u64) {
++   async fn deferred(tag: Hook, id: u64) {
+       match tag {
+          Hook::Notice => notify("Silenced an incoming call", None, false),
+          Hook::Groups => learn_groups().await,
++         Hook::Bots => learn_bots(Some(id)).await,
+          _ => {},
+       }
+    }
+@@ -744,7 +769,7 @@ impl Plugin for IgnoreCalls {
+          return false;
+       }
+       match tag {
+-         Hook::Ignore => !is_listed(id),
++         Hook::Ignore => !is_listed(id) && (target != MenuTarget::User || !is_bot(id)),
+          Hook::Unignore => is_listed(id),
+          _ => false,
+       }

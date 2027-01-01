@@ -46,7 +46,7 @@ const NOTICES: [(&str, bool, &str); 14] = [
     ("MusicRichPresence", true, "others see what you listen to"),
 ];
 const LYRICS: &str = "Lyrics";
-const SUNG_LINE: (&str, &str) = ("music", "sungLine");
+const EVERY_SONG: (&str, [&str; 2]) = ("music", ["sungLine", "lineAbove"]);
 const LOG: &str = "message-logger";
 const LOG_KEEPS: [&str; 10] = [
     "keepAcrossRestarts",
@@ -581,16 +581,20 @@ fn readable_text(text: &str) -> Option<String> {
 }
 
 fn looks_up_every_song(now: &Now<'_>, saved: &Saved) -> Option<String> {
-    let (plugin, key) = SUNG_LINE;
+    let (plugin, keys) = EVERY_SONG;
     let (row, _) = now.rows.iter().find(|(row, _)| row.id == LYRICS)?;
-    let was = now.setting(plugin, key);
-    let will = saved
-        .settings
-        .get(plugin)
-        .map_or(was, |settings| settings.get(key));
-    let on = saved.features.get(LYRICS).copied().unwrap_or(row.enabled);
     let yes = Some(&Value::Bool(true));
-    (usable(row) && on && will == yes && !(row.enabled && was == yes)).then(|| {
+    let was = |key: &&str| now.setting(plugin, key) == yes;
+    let will = |key: &&str| {
+        saved
+            .settings
+            .get(plugin)
+            .map_or_else(|| was(key), |settings| settings.get(*key) == yes)
+    };
+    let on = saved.features.get(LYRICS).copied().unwrap_or(row.enabled);
+    let looks = keys.iter().any(will);
+    let looked = row.enabled && keys.iter().any(was);
+    (usable(row) && on && looks && !looked).then(|| {
         format!(
             "{} sends every song you play to lrclib.net, also while they're closed",
             row.title

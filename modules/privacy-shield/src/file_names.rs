@@ -89,7 +89,7 @@ pub fn settings() -> Vec<Spec> {
         fields::switch(
             BY_DEFAULT,
             "Rename by default",
-            "The button on a waiting file changes it for that file",
+            "The button on a file you attach changes it for that file",
             true,
         ),
         fields::select(

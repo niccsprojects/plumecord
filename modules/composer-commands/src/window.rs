@@ -99,12 +99,7 @@ impl Window {
         });
         let root = column(Space::Md)?;
         let name = field(Hook::Name, &draft.name, "greet", false)?;
-        let name = if tag.is_none() {
-            parts::hint(name, &["focus"])
-        } else {
-            name
-        };
-        root.insert(&section("Name", &[name])?, None);
+        root.insert(&section("Name", &[parts::hint(name, &["focus"])])?, None);
         root.insert(
             &section(
                 "Response",

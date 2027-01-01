@@ -1,3 +1,4 @@
+mod cards;
 mod dms;
 mod editor;
 mod gone;
@@ -50,12 +51,14 @@ enum Held {
     Quiet(dms::Quiet),
     Titles(titles::Titles),
     Keywords(keywords::Hooks),
+    Cards(Rc<incoming::Hooks>),
 }
 
 const OPEN_ACCOUNT_BADGE: &str = "open-account-badge";
 
 thread_local! {
     static SWITCHBOARD: RefCell<Switchboard<Toggle, Held>> = RefCell::new(Switchboard::new());
+    static CARDS: RefCell<Option<Switch>> = const { RefCell::new(None) };
 }
 
 fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
@@ -81,6 +84,10 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
         Toggle::NotificationTitle => incoming::hooks()
             .and_then(titles::hooks)
             .map(Held::Titles)
+            .map_err(Unavailable),
+        Toggle::ToastNotifications => incoming::hooks()
+            .and_then(cards::hooks)
+            .map(Held::Cards)
             .map_err(Unavailable),
         Toggle::KeywordNotify => incoming::hooks()
             .map(keywords::hooks)
@@ -111,6 +118,10 @@ fn sync() -> Status {
     if !on(Toggle::NotificationTitle) {
         titles::forget();
     }
+    let shown = on(Toggle::ToastNotifications)
+        .then(cards::hold)
+        .and_then(Result::ok);
+    drop(CARDS.replace(shown));
     incoming::learn_rules();
     status
 }
@@ -121,6 +132,7 @@ fn settings() -> Vec<Spec> {
         people::settings(),
         dms::settings(),
         keywords::settings(),
+        cards::settings(),
     ]
     .concat()
 }

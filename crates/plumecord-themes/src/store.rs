@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
+use crate::accounts::{EACH, rescue};
 use crate::builtin::{BUILT_IN, built_in};
 use crate::compile::{COMPILER, compile, header};
 use crate::link::{Refused, allowed, github_page};
@@ -42,7 +43,7 @@ const TOML: &str = ".toml";
 const HELD: &str = "config-";
 const BACKUPS: &str = "import-backups";
 const NOTED: &str = "before.json";
-const BROKEN_LOOK: (&str, &str) = ("look-broken", TOML);
+const BROKEN_LOOK: &str = "look-broken";
 const BROKEN_STATE: (&str, &str) = ("state-broken", ".json");
 const ODD_NAME: &str = "Its file name may only have small letters, numbers and single dashes";
 const OLD_EXT: &str = ".theme.css";
@@ -72,7 +73,7 @@ impl Dirs {
         self.home.join(DIR)
     }
 
-    fn mine(&self, slug: &str) -> PathBuf {
+    pub(crate) fn mine(&self, slug: &str) -> PathBuf {
         self.store().join(format!("{slug}{EXT}"))
     }
 
@@ -121,6 +122,7 @@ pub struct State {
     pub theme: Option<Id>,
     pub advanced: bool,
     pub song: bool,
+    pub each: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -199,7 +201,7 @@ impl From<FormatError> for StoreError {
     }
 }
 
-type Installed<'a> = &'a dyn Fn(&str) -> Option<String>;
+pub type Installed<'a> = &'a dyn Fn(&str) -> Option<String>;
 
 #[must_use]
 pub fn state(dirs: &Dirs) -> State {
@@ -211,6 +213,7 @@ pub fn state(dirs: &Dirs) -> State {
         theme: raw.get("theme").and_then(Value::as_str).and_then(Id::parse),
         advanced: raw.get("advanced").and_then(Value::as_bool) == Some(true),
         song: raw.get("song").and_then(Value::as_bool) == Some(true),
+        each: raw.get(EACH).and_then(Value::as_bool) == Some(true),
     }
 }
 
@@ -296,14 +299,15 @@ fn replaceable_look(dirs: &Dirs) -> Result<Option<String>, StoreError> {
     match look(dirs) {
         Ok(look) => Ok(image_of(&look)),
         Err(StoreError::Unreadable) => Err(StoreError::Unreadable),
-        Err(_) => {
-            let store = dirs.store();
-            let (stem, ext) = BROKEN_LOOK;
-            let kept = free_file(&store, stem, ext)?;
-            fs::rename(store.join(LOOK), kept).map_err(|_| StoreError::Save)?;
-            Ok(None)
-        }
+        Err(_) => set_aside(&dirs.store().join(LOOK), BROKEN_LOOK, dirs).map(|()| None),
     }
+}
+
+pub(crate) fn set_aside(from: &Path, stem: &str, dirs: &Dirs) -> Result<(), StoreError> {
+    if is_gone(from) {
+        return Ok(());
+    }
+    fs::rename(from, free_file(&dirs.store(), stem, TOML)?).map_err(|_| StoreError::Save)
 }
 
 fn free_file(folder: &Path, stem: &str, ext: &str) -> Result<PathBuf, StoreError> {
@@ -437,12 +441,48 @@ pub fn save(theme: &Theme, slug: Option<&str>, dirs: &Dirs) -> Result<String, St
 
 pub fn bake(dirs: &Dirs, installed: Installed) -> Result<String, StoreError> {
     let id = state(dirs).theme.ok_or(StoreError::Missing)?;
-    let theme = load(&id, dirs)?;
-    let mut baked = merge(&theme, &look(dirs)?);
-    baked.name = format!("{}{MINE}", capped(&theme.name, MAX_NAME - MINE.len()));
-    let slug = save(&baked, None, dirs)?;
+    let slug = save_over(&id, &look(dirs)?, dirs)?;
     select(Some(&Id::Mine(slug.clone())), dirs, installed)?;
     Ok(slug)
+}
+
+fn save_over(id: &Id, look: &Theme, dirs: &Dirs) -> Result<String, StoreError> {
+    let theme = load(id, dirs)?;
+    let mut baked = merge(&theme, look);
+    baked.name = format!("{}{MINE}", capped(&theme.name, MAX_NAME - MINE.len()));
+    save(&baked, None, dirs)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Safe {
+    Nothing,
+    Theme(String),
+    Aside,
+}
+
+pub(crate) fn make_safe(
+    theme: Option<&str>,
+    from: &Path,
+    stem: &str,
+    dirs: &Dirs,
+) -> Result<Safe, StoreError> {
+    if is_gone(from) {
+        return Ok(Safe::Nothing);
+    }
+    let saved = read_look(from).and_then(|text| {
+        let look = parse(text.as_bytes())?;
+        if look.wallpaper.is_none() && plain(&look) {
+            return Ok(Safe::Nothing);
+        }
+        let id = theme.and_then(Id::parse).ok_or(StoreError::Missing)?;
+        save_over(&id, &look, dirs).map(Safe::Theme)
+    });
+    match saved {
+        Err(StoreError::Unreadable) if open_plain(from).is_err() => Err(StoreError::Unreadable),
+        Err(StoreError::Save) => Err(StoreError::Save),
+        Err(_) => set_aside(from, stem, dirs).map(|()| Safe::Aside),
+        safe => safe,
+    }
 }
 
 pub fn add_bytes(bytes: &[u8], dirs: &Dirs) -> Result<Added, StoreError> {
@@ -567,15 +607,34 @@ pub struct Worn {
     pub look: Option<String>,
 }
 
+pub(crate) fn read_look(path: &Path) -> Result<String, StoreError> {
+    read_plain(path, MAX_TEXT)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .ok_or(StoreError::Unreadable)
+}
+
+pub(crate) fn held(stem: &str, dirs: &Dirs) -> PathBuf {
+    dirs.store().join(format!("{stem}{TOML}"))
+}
+
+pub(crate) fn live_look(dirs: &Dirs) -> Result<Option<String>, StoreError> {
+    let path = dirs.store().join(LOOK);
+    if is_gone(&path) {
+        return Ok(None);
+    }
+    read_look(&path).map(Some)
+}
+
+pub(crate) fn sound_look(dirs: &Dirs) -> Result<Option<String>, StoreError> {
+    replaceable_look(dirs)?;
+    live_look(dirs)
+}
+
 pub fn worn(dirs: &Dirs) -> Result<Worn, StoreError> {
-    let look = match read_plain(&dirs.store().join(LOOK), MAX_TEXT) {
-        Ok(bytes) => Some(String::from_utf8(bytes).map_err(|_| StoreError::Unreadable)?),
-        Err(error) if error.kind() == ErrorKind::NotFound => None,
-        Err(_) => return Err(StoreError::Unreadable),
-    };
     Ok(Worn {
         theme: state(dirs).theme.map(|id| id.to_string()),
-        look,
+        look: live_look(dirs)?,
     })
 }
 
@@ -599,7 +658,11 @@ pub fn wear(worn: &Worn, dirs: &Dirs, installed: Installed) -> Result<(), StoreE
 }
 
 pub fn hold(config: &str, look: Option<&str>, dirs: &Dirs) -> Result<(), StoreError> {
-    let path = dirs.store().join(format!("{HELD}{config}{TOML}"));
+    hold_as(&format!("{HELD}{config}"), look, dirs)
+}
+
+pub(crate) fn hold_as(stem: &str, look: Option<&str>, dirs: &Dirs) -> Result<(), StoreError> {
+    let path = held(stem, dirs);
     let before = read_plain(&path, MAX_TEXT)
         .ok()
         .and_then(|bytes| image_of(&parse(&bytes).ok()?));
@@ -798,6 +861,9 @@ pub fn delete(slug: &str, dirs: &Dirs) -> Result<(), StoreError> {
         return Err(StoreError::Missing);
     }
     let path = dirs.mine(slug);
+    if is_gone(&path) {
+        return Err(StoreError::Missing);
+    }
     let image = load(&Id::Mine(slug.to_owned()), dirs)
         .ok()
         .and_then(|theme| image_of(&theme));
@@ -807,6 +873,7 @@ pub fn delete(slug: &str, dirs: &Dirs) -> Result<(), StoreError> {
     if selected && matches!(look(dirs), Err(StoreError::Unreadable)) {
         return Err(StoreError::Unreadable);
     }
+    rescue(&id, &mut raw, dirs)?;
     fs::remove_file(&path).map_err(|error| match error.kind() {
         ErrorKind::NotFound => StoreError::Missing,
         _ => StoreError::Save,
@@ -1033,7 +1100,16 @@ fn names(dir: &Path) -> io::Result<Vec<String>> {
         .collect())
 }
 
-fn raw_state(dirs: &Dirs) -> Result<Map<String, Value>, StoreError> {
+pub fn each_on(dirs: &Dirs) -> Result<bool, StoreError> {
+    match read_plain(&dirs.store().join(STATE), MAX_STATE) {
+        Ok(_) => Ok(state(dirs).each),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) if error.kind() == ErrorKind::FileTooLarge => Ok(false),
+        Err(_) => Err(StoreError::Unreadable),
+    }
+}
+
+pub(crate) fn raw_state(dirs: &Dirs) -> Result<Map<String, Value>, StoreError> {
     let store = dirs.store();
     let path = store.join(STATE);
     match read_plain(&path, MAX_STATE) {
@@ -1051,7 +1127,7 @@ fn raw_state(dirs: &Dirs) -> Result<Map<String, Value>, StoreError> {
     Ok(Map::new())
 }
 
-fn save_state(raw: &Map<String, Value>, dirs: &Dirs) -> Result<(), StoreError> {
+pub(crate) fn save_state(raw: &Map<String, Value>, dirs: &Dirs) -> Result<(), StoreError> {
     let bytes = serde_json::to_vec_pretty(raw).map_err(|_| StoreError::Save)?;
     let store = folder(&dirs.store())?;
     write_atomic(&store.join(STATE), &bytes).map_err(|_| StoreError::Save)
@@ -1210,7 +1286,7 @@ fn free_slug(name: &str, dirs: &Dirs) -> Result<String, StoreError> {
         .ok_or(StoreError::Save)
 }
 
-fn is_gone(path: &Path) -> bool {
+pub(crate) fn is_gone(path: &Path) -> bool {
     matches!(fs::symlink_metadata(path), Err(error) if error.kind() == ErrorKind::NotFound)
 }
 

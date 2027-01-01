@@ -195,7 +195,7 @@ fn open_blocked() -> Option<()> {
     let body = page_body()?;
     root.insert(&body, None);
     let dialog = Dialog {
-        title: "Blocked by Privacy Shield".to_owned(),
+        title: "Blocked by Plumecord".to_owned(),
         subtitle: None,
         size: DialogSize::Small,
     };

@@ -3,9 +3,10 @@ use plumecord_sdk::Unavailable;
 use crate::Hook;
 use crate::sunbird::plugin::discord::{RequestError, Response, get};
 use crate::sunbird::plugin::entities::Message;
+use crate::sunbird::plugin::host::current_user;
 use crate::sunbird::plugin::json::Value as Json;
 use crate::sunbird::plugin::log::{Level, write};
-use crate::sunbird::plugin::stores::sql;
+use crate::sunbird::plugin::stores::{Cell, sql};
 use crate::sunbird::plugin::tweaks::{Held as Switch, take};
 use crate::sunbird::plugin::types::Icon;
 use crate::sunbird::plugin::ui::{
@@ -19,6 +20,7 @@ const ALSO_IN: &str = "channel-action";
 const TOP: &str = "Jump To Top";
 const FIRST: &str = "Jump To First Message";
 const LAST: &str = "Jump To Last Message";
+const MINE: &str = "Jump To My Last Message";
 
 const POST_OF: &str = "SELECT 1 FROM channels c \
     JOIN channels f ON f.k = substr(c.k, 1, 20) || ':' || ?2 \
@@ -26,6 +28,9 @@ const POST_OF: &str = "SELECT 1 FROM channels c \
     AND json_extract(CAST(c.v AS TEXT), '$.type') BETWEEN 10 AND 12 \
     AND CAST(json_extract(CAST(c.v AS TEXT), '$.parent_id') AS INTEGER) = CAST(?2 AS INTEGER) \
     AND json_extract(CAST(f.v AS TEXT), '$.type') IN (15, 16) LIMIT 1";
+
+const SERVER_OF: &str =
+    "SELECT CAST(substr(k, 1, 20) AS INTEGER) FROM channels WHERE k LIKE '%:' || ?1 LIMIT 1";
 
 const NO_HEADER: &str = "The bar over the chat was not found in this Discord version";
 const NO_LINKS: &str = "This Discord version has no way to jump to a message";
@@ -111,6 +116,62 @@ pub fn rows() -> Result<Rows, Unavailable> {
     })
 }
 
+pub fn mine() -> Result<Rows, Unavailable> {
+    let links = links()?;
+    let missing = |_| Unavailable::from(NO_MENUS);
+    let tag = u32::from(Hook::MyLast);
+    let menu = take(&format!("{ALSO_IN}-{tag}")).map_err(missing)?;
+    let action = add_menu_action(tag, MenuTarget::Channel, &row(MINE, false)).map_err(missing)?;
+    Ok(Rows {
+        links,
+        menus: vec![menu],
+        actions: vec![action],
+    })
+}
+
+pub async fn go_to_mine(clicked: u64) {
+    let channel = open_post(clicked).await.unwrap_or(clicked);
+    let Some(me) = current_user() else {
+        return;
+    };
+    let answer = get(format!("/channels/{channel}/messages?limit=100")).await;
+    let Some(newest) = answered(&answer) else {
+        return failed("messages", &answer);
+    };
+    let newest = newest.items();
+    let by_me = |message: &&Json| {
+        message
+            .get("author")
+            .and_then(|author| author.get("id")?.unsigned())
+            == Some(me)
+    };
+    if let Some(message) = newest.iter().find(by_me).and_then(id_of) {
+        return open(channel, message);
+    }
+    if newest.len() < 100 {
+        return toast("You haven't written anything here");
+    }
+    let place = server_with(channel).await.map_or_else(
+        || format!("/channels/{channel}/messages/search?"),
+        |server| format!("/guilds/{server}/messages/search?channel_id={channel}&"),
+    );
+    let answer = get(format!(
+        "{place}author_id={me}&sort_by=timestamp&sort_order=desc&include_nsfw=true"
+    ))
+    .await;
+    open_hit(channel, &answer, "You haven't written anything here");
+}
+
+async fn server_with(channel: u64) -> Option<u64> {
+    let found = sql(SERVER_OF.to_owned(), vec![format!("{channel:020}")])
+        .await
+        .ok()?;
+    match found.rows.first()?.first()? {
+        Cell::Integer(server) => u64::try_from(*server).ok().filter(|server| *server != 0),
+        _ => None,
+    }
+}
+
 pub fn is_in_server(message: &Message) -> bool {
     server_of(message).is_some()
 }
@@ -169,16 +230,24 @@ pub async fn go_by_author(message: &Message, end: End) {
          &sort_by=timestamp&sort_order={order}&include_nsfw=true"
     ))
     .await;
-    if let Ok(Response { status: 202, .. }) = &answer {
+    open_hit(
+        channel,
+        &answer,
+        "No messages found from this person in this channel",
+    );
+}
+
+fn open_hit(channel: u64, answer: &Result<Response, RequestError>, nothing: &str) {
+    if let Ok(Response { status: 202, .. }) = answer {
         toast("Discord is still getting its search ready, try again in a moment");
         return;
     }
-    match answered(&answer) {
+    match answered(answer) {
         Some(found) => match found.get("messages").as_ref().and_then(hit) {
             Some(message) => open(channel, message),
-            None => toast("No messages found from this person in this channel"),
+            None => toast(nothing),
         },
-        None => failed("search", &answer),
+        None => failed("search", answer),
     }
 }
 

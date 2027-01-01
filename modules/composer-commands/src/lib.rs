@@ -196,7 +196,13 @@ fn options(message: &str) -> Vec<CommandOption> {
     arguments
         .into_iter()
         .map(|argument| CommandOption {
-            description: argument.name.clone(),
+            description: argument.default.as_deref().map_or_else(
+                || "Goes into the text".to_owned(),
+                |default| match tags::short(default) {
+                    default if default.is_empty() => "Can stay empty".to_owned(),
+                    default => format!("{default}, if you leave it out"),
+                },
+            ),
             required: argument.default.is_none(),
             name: argument.name,
             kind: OptionKind::Text,
@@ -204,7 +210,7 @@ fn options(message: &str) -> Vec<CommandOption> {
         })
         .chain([CommandOption {
             name: EPHEMERAL.to_owned(),
-            description: "Whether the response should only be visible to you".to_owned(),
+            description: "Only you see it, nothing is sent".to_owned(),
             kind: OptionKind::Boolean,
             ..Default::default()
         }])
@@ -216,7 +222,10 @@ fn start(tag: &SavedTag) -> Result<Running, String> {
     declare_command(
         Hook::Run(id).into(),
         &tag.name,
-        &tag.name,
+        Some(tags::about(&tag.message))
+            .filter(|about| !about.is_empty())
+            .as_ref()
+            .unwrap_or(&tag.name),
         None,
         &CommandShape::Options(options(&tag.message)),
     )

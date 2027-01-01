@@ -97,6 +97,10 @@ pub fn convert(rule: &Rule, value: &Value, kind: Option<&SettingKind>) -> Result
         Value::String(find_rules(value.as_array().ok_or_else(no_match)?).to_string())
     } else if rule.json {
         Value::String(kept_whole(value).ok_or_else(no_match)?)
+    } else if rule.percent {
+        (value.as_f64().ok_or_else(no_match)? * 100.0)
+            .round()
+            .into()
     } else {
         value.clone()
     };

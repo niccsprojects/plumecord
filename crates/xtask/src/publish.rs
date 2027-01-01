@@ -917,6 +917,7 @@ fn build(args: &ReleaseArgs, root: &Path) -> Result<PathBuf, XtaskError> {
             version: version.clone(),
             serial,
             downgrade_from: Vec::new(),
+            notes: Some(args.notes.clone()),
             add_key: Vec::new(),
             revoke_key: Vec::new(),
             discord_build: Vec::new(),

@@ -43,20 +43,20 @@ const SWITCHES: [(&str, &str, &str, bool); 18] = [
     ),
     (
         INLINE_EDITS,
-        "Inline edits",
-        "Earlier versions show under the message. Off, click (edited)",
+        "Edits under the message",
+        "Earlier versions show in the chat. When off, click (edited) to see them",
         true,
     ),
     (
         SHOW_DIFFS,
-        "Show edit diffs",
+        "Mark what an edit changed",
         "Strikes out what an edit took away and underlines what is new",
         false,
     ),
     (
         SEPARATED_DIFFS,
-        "Separated diffs",
-        "The first version and the current one in a line each, with Show edit diffs",
+        "Old and new on their own lines",
+        "The first and the current version, each on a line. Needs Mark what an edit changed",
         false,
     ),
     (

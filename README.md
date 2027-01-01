@@ -4,18 +4,31 @@
 
 # Plumecord
 
-More than 100 extras for Discord's new Windows app, from a message logger to themes. Inspired by Vencord and Equicord.
+See deleted messages, control your music and give it your own look.
+
+More than 150 extras for Discord's new Windows app, each with its own switch.
 
 <a href="https://github.com/niccsprojects/plumecord/releases/latest/download/Plumecord-Setup.exe"><img src=".github/images/download.svg" alt="Download for Windows" height="56"></a>
 
 Only for Discord's new app, Phoenix. **[Do I have it?](#download)**
 
+<img src=".github/images/chat.webp" alt="A chat with a deleted message still there in red, the old text under an edited one, and a song with its lyrics above your name. The people in it are made up" width="800">
+
+<table>
+<tr>
+<td width="400"><b>Deleted messages stay</b><br>From the moment you turn it on</td>
+<td width="400"><b>Music above your name</b><br>With lyrics if you want</td>
+</tr>
+<tr>
+<td><b>Last message in your DMs</b><br>Read it without opening the chat</td>
+<td><b>Your own look</b><br>Themes, wallpapers and videos</td>
+</tr>
+</table>
+
 [![Latest release](https://img.shields.io/github/v/release/niccsprojects/plumecord?include_prereleases&label=Latest%20release)](https://github.com/niccsprojects/plumecord/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/niccsprojects/plumecord/Plumecord-Setup.exe?displayAssetName=false&label=Downloads&color=2ea043)](https://github.com/niccsprojects/plumecord/releases)
 
 **[Install](#install) · [Features](#features) · [Coming from Vencord](#coming-from-vencord) · [FAQ](#faq) · [Remove it](#remove) · [Bugs](#bugs)**
-
-<img src=".github/images/settings.png" alt="Discord with Plumecord's settings open, most features turned on" width="800">
 
 </div>
 
@@ -37,11 +50,11 @@ Discord decides who gets it. For now that's people with full Nitro (not Basic or
 1. Click the button. If your browser holds the file back, open its list of downloads and choose to keep the file. In Edge that's the three dots, **Keep**, **Show more** and **Keep anyway**
 2. Open `Plumecord-Setup.exe`. If a blue Windows window says it protected your PC, click **More info**, the small link in the text, and then **Run anyway** ([why, with a picture](#windows-warning))
 3. Read the note in the setup and click **Install**. Discord opens with Plumecord, the first start can take a minute. From then on, open Discord like you always do
-4. In the welcome window click **Pick Features** and turn on what you like. If you used Vencord or Equicord on this PC, you can bring your setup over instead
+4. A welcome window in Discord shows you a few things to try. Turn on what you like. If you used Vencord or Equicord on this PC, you can bring your setup over instead
 
 The green **Code** button at the top of this page only gives you the source code. GitHub builds the setup from exactly that code, and you can [check it yourself](SECURITY.md#how-releases-are-signed).
 
-Updates install by themselves. Right now Plumecord runs on 64-bit Windows 10 and 11. Support for everything Sunbird runs on is planned, so Linux, macOS, Android, iOS and Windows on Arm too.
+Updates install by themselves, and a small notice then shows you what's new. Right now Plumecord runs on 64-bit Windows 10 and 11. Support for everything Sunbird runs on is planned, so Linux, macOS, Android, iOS and Windows on Arm too.
 
 <details>
 <summary>Install with PowerShell</summary>
@@ -78,7 +91,7 @@ Plumecord keeps the messages others delete or edit, puts your own themes and wal
 
 In Discord the features sit in other groups than in the lists here. Type a feature's name into the search at the top of Discord's settings and click the result. Names of Vencord plugins work too.
 
-<p align="center"><img src=".github/images/features.png" alt="The page of one feature group, each feature with its own switch" width="800"></p>
+<p align="center"><img src=".github/images/settings.png" alt="The Features page in Discord's settings, with all groups, a search and what's new" width="800"></p>
 
 <details>
 <summary><b>Message logger</b> (2)</summary>
@@ -91,7 +104,7 @@ In Discord the features sit in other groups than in the lists here. Type a featu
 </details>
 
 <details>
-<summary><b>Messages</b> (34)</summary>
+<summary><b>Messages</b> (38)</summary>
 
 | Feature | What it does |
 |---|---|
@@ -99,7 +112,7 @@ In Discord the features sit in other groups than in the lists here. Type a featu
 | **Silent messages** | Send messages without a ping or sound |
 | **Text replace** | Replaces words in your messages as you send them |
 | **Send timestamps** | Send times that show in each reader's own time zone |
-| **No reply pings** | Your replies start with the ping turned off |
+| **No ping on your replies** | Your replies start with the ping turned off |
 | **Ctrl+Enter to send** | <kbd>Enter</kbd> starts a new line, <kbd>Ctrl</kbd>+<kbd>Enter</kbd> sends |
 | **Translate** | Translate messages, and your own before you send them |
 | **Character counter** | See how long your message is while you write it |
@@ -107,8 +120,11 @@ In Discord the features sit in other groups than in the lists here. Type a featu
 | **Message preview** | See your message as it will look before you send it |
 | **Custom commands** | Save texts as tags and send them with your own slash commands |
 | **Jump to** | Right-click a channel or DM to jump to its first or last message |
+| **Jump to your last message** | Right-click a channel or DM to jump to what you wrote last |
 | **Jump to top** | An arrow over the chat that jumps to its first message |
 | **Keep current channel** | Discord opens the channel you had open last |
+| **Recent chats with Ctrl+Tab** | Hold <kbd>Ctrl</kbd> and press <kbd>Tab</kbd> to pick one of your last chats |
+| **Your own shortcuts** | Set keys for lyrics, music, themes and more |
 | **Quick delete** | Delete your messages without the confirmation |
 | **View raw** | See and copy the raw text and data of messages and more |
 | **Message click actions** | Reply, edit or delete by clicking a message |
@@ -117,6 +133,7 @@ In Discord the features sit in other groups than in the lists here. Type a featu
 | **Show all message buttons** | Every message button without holding <kbd>Shift</kbd> |
 | **Pin without asking** | Pin and unpin messages without Discord's question |
 | **Full menu in search results** | Reply, edit and more when you right-click a result |
+| **Quote picture** | Turn a message into a picture with name and avatar |
 | **Hide messages** | Hide single messages and DMs, only on this PC |
 | **Hide media** | Hide a message's pictures, files and embeds on this PC |
 | **Export messages** | Save a message as a text file |
@@ -133,15 +150,20 @@ In Discord the features sit in other groups than in the lists here. Type a featu
 </details>
 
 <details>
-<summary><b>Look and reading</b> (9)</summary>
+<summary><b>Look and reading</b> (14)</summary>
 
 | Feature | What it does |
 |---|---|
-| **Themes** | Turns on the theme you pick, make or import on the Themes page. The wallpaper can take the colors of the song that plays |
+| **Themes** | Turns on the theme you pick, make or import on the Themes page. The wallpaper can take the colors of the song that plays, and each account can keep its own theme |
 | **Custom fonts** | Pick your own fonts for Discord |
-| **Client theme** | Tint Discord's greys with one color |
+| **Client theme** | Tint Discord's grays with one color |
 | **Emoji set** | Emoji in Apple's, Google's or another style |
 | **Message delay** | Show when a message arrived late |
+| **Tables** | Tables people type with `\|` and dashes show as real tables |
+| **Color codes** | Codes like `#FF0042` show in their color, and a click copies them |
+| **Tone indicators** | Point at a tag like `/srs` or `/j` to read what it means |
+| **Open all spoilers** | <kbd>Ctrl</kbd>-click one spoiler to open all of them in its message |
+| **Cover words you choose** | Your words look like a spoiler until you click them |
 | **No gap under code blocks** | Text under a code block starts right below it |
 | **Custom timestamps** | Show message times in your own format |
 | **Don't round times** | After 7.6 years it says 7 years ago, not 8 |
@@ -154,7 +176,7 @@ In Discord the features sit in other groups than in the lists here. Type a featu
 
 | Feature | What it does |
 |---|---|
-| **Show or hide embeds** | Take previews off a message or bring them back |
+| **Show or hide embeds** | Take previews off a message for everyone, or bring them back |
 | **Fix social embeds** | Working previews for X, Instagram and TikTok links you send |
 | **DeArrow** | YouTube titles and thumbnails without clickbait, by the community |
 | **Message link embeds** | Shows the message behind a message link |
@@ -196,12 +218,12 @@ In Discord the features sit in other groups than in the lists here. Type a featu
 | **Paste stickers** | Picked stickers wait in the message box until you send |
 | **Favorite GIFs first** | The GIF picker opens on your favorites |
 | **Who reacted** | Shows who reacted, right inside each reaction |
-| **Upload with one click** | Click the plus to upload a file, right click for its menu |
+| **Upload with one click** | Click the plus to upload a file, right-click it for its menu |
 
 </details>
 
 <details>
-<summary><b>Notifications</b> (10)</summary>
+<summary><b>Notifications</b> (11)</summary>
 
 | Feature | What it does |
 |---|---|
@@ -209,17 +231,18 @@ In Discord the features sit in other groups than in the lists here. Type a featu
 | **Notification volume** | Set how loud Discord's own sounds are |
 | **Notification title** | Windows notifications say who replied to whom, and where |
 | **One ping per DM** | Only the first unread message of a chat makes a sound |
-| **Reply ping control** | Choose whose replies ping you |
-| **Silence users** | People you pick no longer ping you |
+| **Reply ping control** | Only people you pick ping you when they reply to you |
+| **Silence people** | People you pick no longer ping you |
 | **Open account badge** | The taskbar badge counts only the account you have open |
 | **Better sessions** | Name your devices and see which ones are new |
 | **Removal alerts** | A banner when you lose a friend, server, group or role |
-| **Keyword notify** | Messages with your keywords ping you like a mention |
+| **Keyword pings** | Messages with your keywords ping you like a mention |
+| **Messages as cards** | New messages come up as small cards inside Discord |
 
 </details>
 
 <details>
-<summary><b>Voice and streaming</b> (13)</summary>
+<summary><b>Voice and streaming</b> (22)</summary>
 
 | Feature | What it does |
 |---|---|
@@ -230,22 +253,31 @@ In Discord the features sit in other groups than in the lists here. Type a featu
 | **Voice indicator** | An icon after the name of anyone in voice |
 | **Full size stream preview** | See what someone is streaming before you join |
 | **Music panel** | What's playing, with buttons, above your name |
+| **Share the song** | `/song` writes what's playing into your message box |
 | **Lyrics** | Words that follow the song, from the Music panel |
 | **Spotify tweaks** | Spotify keeps playing while you talk in voice |
+| **Noise suppression in the menu** | Pick Krisp, Standard or None from the microphone menu |
+| **Call log** | Who joined, left or moved while you were in the call |
+| **Voice badge on muted servers** | Muted servers also show when someone is in voice |
+| **Say who joins** | A voice tells you who joins, leaves or moves out of your call |
 | **Your own sounds** | Play your own files instead of Discord's sounds, or turn some off |
 | **Secret ringtone** | Calls always ring with one of Discord's two secret ringtones |
 | **Game activity button** | A button next to Mute that shows or hides the game you play |
 | **Idle time** | Choose when Discord sets you idle, or never |
+| **Activity icons** | Shows after the name what people play or listen to |
+| **Hide games and apps** | Pick games and apps that never show on your profile |
+| **Status presets** | Save custom statuses and set one again with a click |
+| **Status while you play** | Sets you to Do Not Disturb in a game, and back after it |
 
 </details>
 
 <details>
-<summary><b>People and servers</b> (32)</summary>
+<summary><b>People and servers</b> (44)</summary>
 
 | Feature | What it does |
 |---|---|
 | **Show usernames** | Usernames before nicknames in chat |
-| **Private names** | Give people a name that only you see |
+| **Private names and pictures** | Give people a name and a picture that only you see |
 | **Role colors everywhere** | Role colors in mentions, reactions, polls and voice |
 | **Name colors** | A steady color for names without a role color |
 | **Time zones** | See what time it is for the people you pick |
@@ -255,13 +287,18 @@ In Discord the features sit in other groups than in the lists here. Type a featu
 | **Typing in channel list** | See in the channel list where people are typing |
 | **Pictures in mentions** | Profile pictures before names, role icons after them |
 | **More tags on names** | Tags for server owners, admins, mods and webhooks |
+| **Roles in chat** | The highest role of someone next to their name in messages |
+| **Badges in chat** | Discord's profile badges next to names in messages |
 | **Owner crown** | The crown beside a server's owner in the member list |
 | **More in role menus** | See who has a role, copy its color, view its icon |
+| **Always animate** | Profile pictures and server icons move without pointing |
 | **Round status dots** | Every status dot is a full circle, told apart by its color |
 | **Typing tweaks** | Profile pictures and role colors where it says who is typing |
 | **Platform icons** | Shows if people are on desktop, phone, web or console |
 | **ReviewDB** | Read and write reviews of people and servers |
 | **Linked accounts on profiles** | Icons of someone's linked accounts on their profile |
+| **Community banners** | Banners from the USRBG list for people without their own |
+| **Profile colors from bios** | Shows the two profile colors some people hide in their bio |
 | **Mutual groups** | See which group chats you share with someone |
 | **Member count** | Total and online members above the member list |
 | **New server defaults** | Your notification settings for every server you join |
@@ -269,13 +306,20 @@ In Discord the features sit in other groups than in the lists here. Type a featu
 | **Server info** | A server's owner, age, boosts and more in one place |
 | **Permissions viewer** | See who may do what, and which role gives it |
 | **Show paused invites** | See when a server has paused its invites |
+| **Show hidden channels** | See channels you have no access to in the channel list |
+| **Forum defaults** | Forums open sorted and laid out the way you like |
 | **Friend and server counts** | Friends online or your server count under Home |
 | **Mark all as read** | A button that marks every server as read |
 | **Collapse channel list** | Fold the channel list away with a button or <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>B</kbd> |
-| **Better folders** | Open folders in a bar of their own, and close by themselves |
+| **Resize the member list** | Drag its left edge, as you do with the channel list |
+| **Better folders** | Open folders get a bar of their own and can close by themselves |
 | **Plain folder icons** | Closed folders show a folder, not four small server icons |
 | **Own folder icons** | Give a folder a picture or an emoji of your own |
 | **Hide servers** | Right-click a server or folder to hide it from the list |
+| **Unread counts** | See how many messages you haven't read in a channel |
+| **Plain channel names** | Channel names without emoji and decoration |
+| **Last message in DMs** | See the last message under each name, and how old it is |
+| **Unanswered DMs** | A small ghost on DMs where you didn't write back |
 
 </details>
 
@@ -302,7 +346,7 @@ In Discord the features sit in other groups than in the lists here. Type a featu
 | Feature | What it does |
 |---|---|
 | **Hide Nitro and Shop** | Removes Nitro, Shop, Quests and the Gift button |
-| **Hide message box buttons** | Gift, GIF, sticker and Apps buttons, each on its own |
+| **Hide message box buttons** | Hide the Gift, GIF, sticker and Apps buttons, each on its own |
 | **Hide request badges** | Removes the counts for requests and Nitro offers |
 | **Plain profiles** | No Nitro colors on other people's profiles |
 | **Fewer animations** | Messages appear and disappear without fading |
@@ -313,6 +357,8 @@ In Discord the features sit in other groups than in the lists here. Type a featu
 </details>
 
 ## Coming from Vencord
+
+Plumecord is inspired by Vencord and Equicord.
 
 > [!TIP]
 > Plumecord can take over your settings from Vencord, Equicord, Vesktop and Equibop. It shows you a list first, says when everything is there, and **Go Back** under General undoes it. Your old files stay as they are.

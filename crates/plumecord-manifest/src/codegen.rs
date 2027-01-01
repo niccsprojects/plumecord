@@ -121,8 +121,8 @@ fn host(out: &mut String, module: &Module, toggles: &[&Toggle]) {
     }
 
     #[allow(clippy::too_many_lines, reason = \"generated, one entry per toggle\")]
-    pub fn define(extra: Vec<crate::sunbird::plugin::settings::Spec>) {
-        let mut specs = vec![\n",
+    fn switches() -> Vec<crate::sunbird::plugin::settings::Spec> {
+        vec![\n",
     );
     for toggle in toggles {
         let _ = writeln!(
@@ -145,9 +145,27 @@ fn host(out: &mut String, module: &Module, toggles: &[&Toggle]) {
         );
     }
     out.push_str(
-        "        ];
+        "        ]
+    }
+
+    pub fn define(extra: Vec<crate::sunbird::plugin::settings::Spec>) {
+        let mut specs = switches();
         specs.extend(extra);
         crate::sunbird::plugin::settings::define(&specs);
+    }
+
+    pub fn define_page(extra: Vec<crate::sunbird::plugin::settings::Field>) {
+        let fields: Vec<_> = switches()
+            .into_iter()
+            .map(|spec| crate::sunbird::plugin::settings::Field {
+                key: spec.key,
+                title: spec.title,
+                description: spec.description,
+                kind: crate::sunbird::plugin::settings::FieldKind::Basic(spec.kind),
+            })
+            .chain(extra)
+            .collect();
+        crate::sunbird::plugin::settings::define_page(&fields);
     }
 
     pub fn report(status: &::plumecord_sdk::Status) {
@@ -179,7 +197,7 @@ fn module_macro(out: &mut String, module: &Module, starts: bool) {
         out,
         "macro_rules! module {{
     ($(tags: $tags:path,)? $(settings: $settings:ident,)? impl $($rest:tt)*) => {{
-        #[::sunbird_sdk::plugin($(tags: $tags,)? $(settings: $settings,)? grants: [{grants}], description: {}, version: {}, author: {}, enabled: {starts})]
+        #[::sunbird_sdk::plugin($(tags: $tags,)? $(settings: $settings,)? grants: [{grants}], description: {}, version: {}, author: {}, min_sunbird: \"2026.12.19.2012\", enabled: {starts})]
         impl $($rest)*
     }};
 }}",

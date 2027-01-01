@@ -605,3 +605,28 @@ scenario!(hidden_dms_stay_hidden_after_a_restart_when_asked, |app| {
     app.setting("HideMessages").switch(true);
     assert_eq!(hidden_dms(app), [Tweak::HiddenDm(dm)]);
 });
+
+scenario!(quote_picture_shows_the_real_name_and_face, |app| {
+    app.setting("Quoter").switch(true);
+    app.stored_by(
+        "edit-users",
+        r#"{"given":{"420":{"names":["Secret"],"real":"Rita"}}}"#,
+    );
+    app.web_bytes(CDN, 200, b"face");
+    let quoted = |avatar: &str| {
+        let message = Message::new(9).by(HER).saying("hello");
+        app.action_labeled("Quote Picture")
+            .press(&message.looking("Secret", avatar));
+    };
+    quoted("a_plume0123abcd1fxa_real");
+    quoted("plume0123abcd1fx0");
+    let sent = app.fetched();
+    let picture = |one: &&plugin_harness::Fetched| one.url.starts_with("plumecord:quote");
+    let pictures = sent.iter().filter(picture).collect::<Vec<_>>();
+    assert_eq!(pictures.len(), 2);
+    assert!(pictures.iter().all(|one| one.body.contains("Rita")));
+    assert!(sent.iter().all(|one| !one.url.contains("plume0")));
+    assert!(sent.iter().all(|one| !one.body.contains("Secret")));
+    assert!(sent.iter().any(|one| one.url.contains("/420/a_real.")));
+    assert!(sent.iter().any(|one| one.url.contains("/embed/avatars/0.")));
+});

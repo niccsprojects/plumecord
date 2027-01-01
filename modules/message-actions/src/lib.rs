@@ -4,6 +4,7 @@ mod files;
 mod hiding;
 mod local;
 mod quick;
+mod quotes;
 mod replies;
 mod transfer;
 mod unfurl;
@@ -39,6 +40,7 @@ include!(concat!(env!("OUT_DIR"), "/module.rs"));
 
 plumecord_sdk::fields!(crate::sunbird::plugin);
 plumecord_sdk::json!(crate::sunbird::plugin);
+plumecord_sdk::parts!(crate::sunbird::plugin);
 plumecord_sdk::rows!(crate::sunbird::plugin);
 plumecord_sdk::relationships!(crate::sunbird::plugin);
 
@@ -85,6 +87,12 @@ enum Hook {
     ShowDms,
     VeilDms,
     DmEye,
+    Quote,
+    QuoteDialog,
+    QuotePart,
+    QuoteGray,
+    QuoteCopy,
+    QuotePaste,
 }
 
 #[expect(
@@ -303,6 +311,9 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
             .map(Held::Hiding)
             .map_err(Unavailable),
         Toggle::HideMedia => hiding::media_hooks().map(Held::Hiding).map_err(Unavailable),
+        Toggle::Quoter => message_row(Hook::Quote, "Quote Picture", "Image")
+            .map(Held::Row)
+            .map_err(Unavailable),
         Toggle::FindReply => replies::hooks().map(Held::Replies).map_err(Unavailable),
         Toggle::ShowMessageEmbeds => unfurl::rows().map(Held::Embeds).map_err(Unavailable),
     }
@@ -332,6 +343,9 @@ fn sync() -> Status {
     }
     if !is_on(Toggle::FindReply) {
         replies::forget();
+    }
+    if !is_on(Toggle::Quoter) {
+        quotes::close();
     }
     status
 }
@@ -581,6 +595,7 @@ module! {
             settings.extend(replies::settings());
             settings.extend(transfer::settings());
             settings.extend(quick::settings());
+            settings.extend(quotes::settings());
             host::define(settings);
             host::report(&sync());
             hiding::started();
@@ -614,6 +629,7 @@ module! {
         async fn account_switched(_user: u64) {
             hiding::forget_copies();
             replies::forget();
+            quotes::close();
             host::report(&sync());
             dms::sync();
             if is_on(Toggle::FindReply) {
@@ -693,6 +709,7 @@ module! {
                 Hook::CopyTooLarge => transfer::has_text_file(message, true),
                 Hook::HideMessage | Hook::HideButton => true,
                 Hook::Mention => quick::can_mention(message),
+                Hook::Quote => quotes::shown(message),
                 _ => false,
             }
         }
@@ -707,6 +724,7 @@ module! {
                 Hook::RemoveEmbed => unfurl::remove(message),
                 Hook::CopyFile => transfer::copy_text_file(message).await,
                 Hook::Mention => quick::mention(message),
+                Hook::Quote => quotes::open(message).await,
                 _ => {}
             }
         }
@@ -714,6 +732,8 @@ module! {
         async fn ui_event(tag: Hook, event: UiEvent, _place: Place) {
             if tag == Hook::DmEye && matches!(event, UiEvent::Press) {
                 dms::look();
+            } else {
+                quotes::event(tag, event).await;
             }
         }
 

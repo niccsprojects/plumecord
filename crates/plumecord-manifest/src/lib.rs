@@ -4,6 +4,7 @@ mod codegen;
 mod error;
 mod index;
 mod model;
+mod news;
 mod validate;
 
 pub use codegen::codegen;
@@ -14,6 +15,7 @@ pub use index::{Index, build_index};
 pub use model::{
     Backend, Grant, Module, ModuleId, Risk, Rule, Source, Status, Tier, Toggle, ToggleId, Upstream,
 };
+pub use news::{About, NEWS_FILE, News, is_newer};
 #[cfg(feature = "toml")]
 pub use validate::parse;
 pub use validate::{

@@ -400,7 +400,8 @@ fn rule_problem(rule: &Rule) -> Option<&'static str> {
         + usize::from(rule.split.is_some())
         + usize::from(rule.lines)
         + usize::from(rule.bundle)
-        + usize::from(rule.json);
+        + usize::from(rule.json)
+        + usize::from(rule.percent);
     (converters > 1 || converters == 1 && rule.to.is_none()).then_some("one converter per rule")
 }
 

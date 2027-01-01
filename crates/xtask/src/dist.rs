@@ -5,19 +5,22 @@ use std::process::Command;
 
 use clap::ValueEnum;
 use plumecord_discovery::{DiscordChannel, PhoenixInstall, find_installs, installed_builds};
-use plumecord_manifest::{Backend, Index, Module, Source, Status, Upstream, build_index, parse};
+use plumecord_manifest::{
+    Backend, Index, Module, NEWS_FILE, News, Source, Status, Upstream, build_index, parse,
+};
 use plumecord_update::pinned::{CI, REVOKED};
 use plumecord_update::{DISCORD_BUILDS, DiscordBuilds, TrustStore, asset_name};
 use semver::Version;
 
 use crate::compat::TABLES;
-use crate::discord::{Sigscan, build_sigscan};
+use crate::discord::{NEWS, Sigscan, build_sigscan};
 use crate::locators::{read_u16, read_u32};
 use crate::module::{
     crate_names, crates, refuse_sending, refuse_sends, refuse_unsafe, verify_reach,
 };
 use crate::new_module::sunbird_plugin_grants;
 use crate::notices::{THIRD_PARTY, third_party};
+use crate::publish::news;
 use crate::reach::implied;
 use crate::release::{build_manifest, carry_keys, key_changes, write_manifest};
 use crate::source::{SOURCE, source_text, write_archive};
@@ -605,6 +608,18 @@ pub fn dist(args: &DistArgs, trust: &TrustStore) -> Result<(), XtaskError> {
     dist_from(args, trust, None)
 }
 
+fn news_of(args: &DistArgs) -> Result<Option<News>, XtaskError> {
+    let Some(path) = &args.notes else {
+        return Ok(None);
+    };
+    let text = fs::read(path).map_err(io_err(path.display().to_string()))?;
+    let points = news(&String::from_utf8_lossy(&text))?;
+    Ok((points != [NEWS]).then(|| News {
+        version: args.version.to_string(),
+        points,
+    }))
+}
+
 pub fn dist_from(
     args: &DistArgs,
     trust: &TrustStore,
@@ -613,6 +628,7 @@ pub fn dist_from(
     if trust.keys().is_empty() {
         return Err(XtaskError::Unpinned);
     }
+    let news = news_of(args)?;
     let keys = carry_keys(key_changes(&args.add_key, &args.revoke_key)?, CI, REVOKED);
     let root = std::path::absolute(root()).map_err(io_err("repository root"))?;
     let commit = clean_commit(&root)?;
@@ -650,6 +666,17 @@ pub fn dist_from(
     let modules_json = files.join("modules.json");
     fs::write(&modules_json, index.to_json())
         .map_err(io_err(modules_json.display().to_string()))?;
+    if let Some(news) = &news {
+        let path = files.join(NEWS_FILE);
+        fs::write(&path, news.json()).map_err(io_err(path.display().to_string()))?;
+        let (about, others) = news.sorted(&index);
+        for point in about {
+            println!("News of a feature: {}", point.title);
+        }
+        for point in others {
+            println!("News of its own: {point}");
+        }
+    }
     let pin = read_pin(&root.join("vendor/sunbird.pin"))?;
     let source = source_text(&args.version, &commit, &pin, &own, &bundled);
     write_legal(&root, &files, &notices, &source)?;

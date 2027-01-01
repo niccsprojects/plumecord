@@ -1,3 +1,4 @@
+mod chat_marks;
 mod name_colors;
 mod platforms;
 mod presence;
@@ -57,6 +58,10 @@ plumecord_sdk::tags! {
         TagRole,
         TagServer,
         TagRoom,
+        ChatRoles,
+        ChatBadges,
+        HideRole,
+        ShowRole,
         NamePicked,
         NameSteady,
         NameRow,
@@ -76,6 +81,7 @@ plumecord_sdk::tags! {
         ZoneSearch,
         ZoneRemove,
         ZoneBack,
+        ZoneBots,
         ..Row
     }
 }
@@ -87,6 +93,8 @@ enum Held {
     Roles(roles::Menu),
     NameColors(Option<Action>),
     TimeZones(Action),
+    ChatRoles(Vec<(Switch, Action)>),
+    ChatBadges,
 }
 
 thread_local! {
@@ -112,6 +120,12 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
             .map(|()| Held::Platforms)
             .map_err(Unavailable),
         Toggle::MoreUserTags => tags::enable().map(Held::Switch).map_err(Unavailable),
+        Toggle::ShowRolesInChat => tags::enable_roles()
+            .map(|()| Held::ChatRoles(roles::hiding()))
+            .map_err(Unavailable),
+        Toggle::ShowBadgesInChat => tags::enable_badges()
+            .map(|()| Held::ChatBadges)
+            .map_err(Unavailable),
         Toggle::BetterRoleContext => roles::enable().map(Held::Roles).map_err(Unavailable),
         Toggle::ForceOwnerCrown => switch(
             "force-owner-crown",
@@ -120,6 +134,10 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
         Toggle::MentionAvatars => switch(
             "mention-avatars",
             "the mentions in messages were not found in this Discord version",
+        ),
+        Toggle::AlwaysAnimate => switch(
+            "always-animate",
+            "the moving pictures were not found in this Discord version",
         ),
         Toggle::ColorSighted => switch(
             "round-status-dots",
@@ -188,6 +206,7 @@ module! {
             let mut settings = platforms::settings();
             settings.push(at_symbol());
             settings.extend(tags::settings());
+            settings.extend(chat_marks::settings());
             settings.extend(roles::settings());
             settings.extend(typing::settings());
             settings.extend(name_colors::settings());
@@ -211,7 +230,7 @@ module! {
 
         async fn account_switched(user: u64) {
             name_colors::close();
-            time_zones::close();
+            time_zones::switched();
             platforms::switched(user);
             tags::switched();
             role_members::close();
@@ -233,7 +252,11 @@ module! {
 
         fn render(tag: Hook, id: u64) -> Option<Rendered> {
             match tag {
-                Hook::TagMessages | Hook::TagLists | Hook::TagProfiles => tags::render(tag, id),
+                Hook::TagMessages
+                | Hook::TagLists
+                | Hook::TagProfiles
+                | Hook::ChatRoles
+                | Hook::ChatBadges => tags::render(tag, id),
                 Hook::NamePicked | Hook::NameSteady => name_colors::render(tag, id),
                 Hook::ZoneCard | Hook::ZoneBeside => time_zones::render(tag, id),
                 _ => platforms::render(tag, id),
@@ -245,6 +268,7 @@ module! {
                 Hook::TagAsk => tags::ask().await,
                 Hook::Supplemental => platforms::settled(id).await,
                 Hook::ZoneTick => time_zones::tick(id).await,
+                Hook::ZoneBots => time_zones::learn_bots(id).await,
                 _ => platforms::ask().await,
             }
         }
@@ -273,7 +297,13 @@ module! {
         }
 
         fn menu_action_visible(tag: Hook, _target: MenuTarget, id: u64) -> bool {
-            matches!(tag, Hook::NameRow | Hook::ZoneRow) || roles::shows(tag, id)
+            match tag {
+                Hook::NameRow => true,
+                Hook::ZoneRow => time_zones::fits(id),
+                Hook::HideRole => tags::hides(id) == Some(false),
+                Hook::ShowRole => tags::hides(id) == Some(true),
+                _ => roles::shows(tag, id),
+            }
         }
 
         async fn menu_action(tag: Hook, _child: Option<u32>, _target: MenuTarget, id: u64) {
@@ -283,6 +313,11 @@ module! {
                 time_zones::pick(id).await;
             } else if tag == Hook::ViewMembers {
                 role_members::show(id).await;
+            } else if matches!(tag, Hook::HideRole | Hook::ShowRole) {
+                if !chat_marks::hide(id, tag == Hook::HideRole) {
+                    write(Level::Warn, "roles in chat: the hidden roles were not saved");
+                }
+                tags::sync();
             } else {
                 roles::press(tag, id);
             }

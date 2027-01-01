@@ -1,3 +1,4 @@
+mod forums;
 mod hidden;
 mod info;
 mod paused;
@@ -11,6 +12,7 @@ use plumecord_sdk::{Status, Switchboard, Unavailable};
 use sunbird::plugin::gateway::Payload;
 use sunbird::plugin::log::{Level, write};
 use sunbird::plugin::settings::Value;
+use sunbird::plugin::tweaks::Held as Switch;
 use sunbird::plugin::types::Place;
 use sunbird::plugin::ui::{Action, MenuTarget, Rendered};
 
@@ -52,10 +54,12 @@ enum Held {
     Paused(paused::Hooks),
     Hidden(hidden::Hooks),
     Permissions(Vec<Action>),
+    Forums,
 }
 
 thread_local! {
     static SWITCHBOARD: RefCell<Switchboard<Toggle, Held>> = RefCell::new(Switchboard::new());
+    static FORUMS: RefCell<Vec<Switch>> = const { RefCell::new(Vec::new()) };
 }
 
 fn is_on(toggle: Toggle) -> bool {
@@ -75,6 +79,7 @@ fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
         Toggle::PermissionsViewer => {
             return permissions::enable().map(Held::Permissions);
         }
+        Toggle::OverrideForumDefaults => forums::found().map(|()| Held::Forums),
         Toggle::ServerInfo => info::row().map(Held::Info),
         Toggle::ShowHiddenThings => paused::hooks().map(Held::Paused),
         Toggle::ShowHiddenChannels => hidden::hooks().map(Held::Hidden),
@@ -93,6 +98,12 @@ fn sync() -> Status {
     if !is_on(Toggle::ShowHiddenThings) {
         paused::forget();
     }
+    let chosen = if is_on(Toggle::OverrideForumDefaults) {
+        forums::chosen()
+    } else {
+        Vec::new()
+    };
+    drop(FORUMS.replace(chosen));
     let applied = SWITCHBOARD.with_borrow(|switchboard| {
         if let Some(Held::Hidden(hooks)) = switchboard.held(Toggle::ShowHiddenChannels) {
             return hooks.apply();
@@ -120,6 +131,7 @@ module! {
         async fn init() -> Result<(), String> {
             let mut settings = vec![info::sorting()];
             settings.extend(hidden::settings());
+            settings.extend(forums::settings());
             host::define(settings);
             host::report(&sync());
             load().await;

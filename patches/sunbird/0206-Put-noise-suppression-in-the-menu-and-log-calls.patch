@@ -1,0 +1,3195 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Plumecord <plumecord@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 00:00:00 +0100
+Subject: [PATCH 206/210] Put noise suppression in the menu and log calls
+
+Copyright 2026 Plumecord contributors. Licensed under EUPL-1.2.
+---
+ crates/runtime-desktop/src/muted_badge.rs     |  61 ++
+ crates/runtime-desktop/src/narrator.rs        | 506 ++++++++++++++
+ crates/runtime-desktop/src/narrator/play.rs   | 159 +++++
+ crates/runtime-desktop/src/narrator/speech.rs | 295 +++++++++
+ crates/runtime-desktop/src/narrator/words.rs  |  93 +++
+ crates/runtime-desktop/src/noise_menu.rs      | 409 ++++++++++++
+ crates/runtime-desktop/src/voice_line.rs      |  33 +-
+ crates/runtime/src/narrator.rs                |  29 +
+ crates/runtime/src/platform.rs                | 359 +++++++++-
+ crates/runtime/src/voice.rs                   | 114 +++-
+ crates/sigs/src/locate/muted_badge.rs         |  90 +++
+ crates/sigs/src/locate/noise_menu.rs          | 617 ++++++++++++++++++
+ plugins/voice-indicator/src/lib.rs            |   2 +-
+ 13 files changed, 2746 insertions(+), 21 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/muted_badge.rs
+ create mode 100644 crates/runtime-desktop/src/narrator.rs
+ create mode 100644 crates/runtime-desktop/src/narrator/play.rs
+ create mode 100644 crates/runtime-desktop/src/narrator/speech.rs
+ create mode 100644 crates/runtime-desktop/src/narrator/words.rs
+ create mode 100644 crates/runtime-desktop/src/noise_menu.rs
+ create mode 100644 crates/runtime/src/narrator.rs
+ create mode 100644 crates/sigs/src/locate/muted_badge.rs
+ create mode 100644 crates/sigs/src/locate/noise_menu.rs
+
+diff --git a/crates/runtime-desktop/src/muted_badge.rs b/crates/runtime-desktop/src/muted_badge.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1039041ade77a171e6e54c36b93506d612ec683c
+--- /dev/null
++++ b/crates/runtime-desktop/src/muted_badge.rs
+@@ -0,0 +1,61 @@
++use std::{
++   ffi::c_void,
++   sync::{
++      OnceLock,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++   },
++};
++
++use phoenix_hook::image::Image;
++
++type MutedFn = unsafe extern "C" fn(*const c_void, u64) -> bool;
++
++static MUTED: OnceLock<MutedFn> = OnceLock::new();
++static READY: AtomicBool = AtomicBool::new(false);
++static ENABLED: AtomicBool = AtomicBool::new(false);
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = match crate::located::MUTED_BADGE.get(ix) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("voice badge: {err}, muted servers stay without one");
++         return;
++      },
++   };
++   // SAFETY: the locator checked that this function takes the store and a
++   // server's id and answers in `al`.
++   let _ = MUTED.set(unsafe { std::mem::transmute::<usize, MutedFn>(found.muted) });
++   // SAFETY: the detour takes the question's exact arguments, `MUTED` is set
++   // before the call can reach it, and a late write stops the other threads.
++   let hooked = unsafe {
++      crate::hook_call::<MutedFn>(
++         image,
++         found.site,
++         detour as *const () as usize,
++         "voice badge",
++      )
++   };
++   if hooked.is_some() {
++      READY.store(true, Ordering::Release);
++      log::info!("voice badge: hooked the muted check @ {:#x}", found.site);
++   }
++}
++
++pub fn ready() -> bool {
++   READY.load(Ordering::Acquire)
++}
++
++pub fn enable(on: bool) {
++   ENABLED.store(on, Ordering::Relaxed);
++}
++
++unsafe extern "C" fn detour(store: *const c_void, server: u64) -> bool {
++   if ENABLED.load(Ordering::Relaxed) {
++      return false;
++   }
++   // SAFETY: `install` sets it first, and Discord's own arguments go through.
++   unsafe { MUTED.wait()(store, server) }
++}
+diff --git a/crates/runtime-desktop/src/narrator.rs b/crates/runtime-desktop/src/narrator.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2ee63a4bdb101d14ed7adcf6953a65df63d56fc3
+--- /dev/null
++++ b/crates/runtime-desktop/src/narrator.rs
+@@ -0,0 +1,506 @@
++use std::{
++   collections::{
++      HashSet,
++      VecDeque,
++   },
++   panic::{
++      self,
++      AssertUnwindSafe,
++   },
++   sync::{
++      Arc,
++      Condvar,
++      Mutex,
++      MutexGuard,
++      PoisonError,
++   },
++   time::{
++      Duration,
++      Instant,
++   },
++};
++
++use phoenix_runtime::{
++   alerts,
++   clock,
++   markup::{
++      Mention,
++      Names,
++   },
++   private_names,
++   store,
++   voice::{
++      self,
++      Room,
++   },
++};
++use serde::Deserialize;
++use windows::Win32::System::Com::{
++   COINIT_MULTITHREADED,
++   CoInitializeEx,
++   CoUninitialize,
++};
++
++mod play;
++mod speech;
++mod words;
++
++const MODULE: &str = "voice-essentials";
++const WORKS: &str = "narratorWorks";
++const NO_VOICE: &str = "narratorNoVoice";
++const NO_SOUND: &str = "narratorNoSound";
++const TRY_NO_VOICE: &str = "Windows has no voice installed. Add one in the Windows settings";
++const TRY_NO_SOUND: &str = "Couldn't play the voice. Check your output device";
++const GATHERS: Duration = Duration::from_millis(500);
++const SETTLES: Duration = Duration::from_secs(2);
++const TOO_OLD: Duration = Duration::from_secs(6);
++const NAMED: usize = 2;
++const CROWD: usize = 20;
++const MOST_LINES: usize = 6;
++const STAGE: &str = "13";
++
++#[derive(Clone, Debug, Default, Deserialize)]
++#[serde(default)]
++#[expect(
++   clippy::struct_excessive_bools,
++   reason = "each is a setting of its own"
++)]
++struct Options {
++   voice:      String,
++   volume:     f32,
++   speed:      f64,
++   join:       String,
++   leave:      String,
++   moved:      String,
++   many:       String,
++   own:        bool,
++   mute:       bool,
++   muted:      String,
++   unmuted:    String,
++   deafened:   String,
++   undeafened: String,
++   quiet:      bool,
++   latin:      bool,
++}
++
++struct Shared {
++   on:      bool,
++   runs:    bool,
++   tries:   bool,
++   changed: bool,
++   options: Option<Arc<Options>>,
++   says:    Option<&'static str>,
++}
++
++static SHARED: Mutex<Shared> = Mutex::new(Shared {
++   on:      false,
++   runs:    false,
++   tries:   false,
++   changed: false,
++   options: None,
++   says:    None,
++});
++static WAKES: Condvar = Condvar::new();
++
++fn shared() -> MutexGuard<'static, Shared> {
++   SHARED.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++pub fn voices() -> Vec<(String, String)> {
++   speech::voices()
++      .into_iter()
++      .map(|voice| (voice.id, voice.name))
++      .collect()
++}
++
++pub fn options(json: &str) -> bool {
++   let Ok(options) = serde_json::from_str::<Options>(json) else {
++      return false;
++   };
++   shared().options = Some(Arc::new(options));
++   true
++}
++
++pub fn hold(on: bool) {
++   let mut shared = shared();
++   if shared.on == on {
++      return;
++   }
++   shared.on = on;
++   voice::watch(on.then_some(changed as fn()));
++   if on {
++      start(&mut shared);
++   } else {
++      shared.says = None;
++   }
++   drop(shared);
++   WAKES.notify_all();
++}
++
++pub fn try_it() -> bool {
++   let mut shared = shared();
++   if shared.options.is_none() {
++      return false;
++   }
++   shared.tries = true;
++   start(&mut shared);
++   let runs = shared.runs;
++   drop(shared);
++   WAKES.notify_all();
++   runs
++}
++
++fn changed() {
++   shared().changed = true;
++   WAKES.notify_all();
++}
++
++fn start(shared: &mut Shared) {
++   if shared.runs {
++      return;
++   }
++   let thread = std::thread::Builder::new()
++      .name("plumecord-narrator".to_owned())
++      .spawn(|| {
++         if panic::catch_unwind(AssertUnwindSafe(work)).is_err() {
++            log::error!("narrator: it panicked, off until it is turned on again");
++            let mut shared = self::shared();
++            shared.runs = false;
++            shared.tries = false;
++         }
++      });
++   match thread {
++      Ok(_) => shared.runs = true,
++      Err(err) => log::warn!("narrator: no thread to speak on: {err}"),
++   }
++}
++
++struct Com(bool);
++
++impl Com {
++   fn new() -> Self {
++      // SAFETY: the first COM call of this thread, undone when it ends.
++      Self(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
++   }
++}
++
++impl Drop for Com {
++   fn drop(&mut self) {
++      if self.0 {
++         // SAFETY: pairs the call in `new`, and every object is gone by now.
++         unsafe { CoUninitialize() };
++      }
++   }
++}
++
++fn work() {
++   let _com = Com::new();
++   let mut call = Call {
++      room:    voice::own_room(),
++      entered: None,
++      stage:   false,
++      lines:   VecDeque::new(),
++   };
++   call.stage = call.room.as_ref().is_some_and(is_stage);
++   loop {
++      let (options, tries) = {
++         let mut shared = shared();
++         while shared.on && !shared.tries && !shared.changed && call.lines.is_empty() {
++            shared = WAKES.wait(shared).unwrap_or_else(PoisonError::into_inner);
++         }
++         let tries = std::mem::take(&mut shared.tries);
++         let options = shared.options.clone().unwrap_or_default();
++         if !shared.on && !tries {
++            shared.runs = false;
++            return;
++         }
++         (options, tries)
++      };
++      if tries {
++         let line = words::line(&options.join, &own_name(&options), "");
++         if let Some(says) = say(&line, &options, || true) {
++            tell(says, true);
++         }
++         continue;
++      }
++      if shared().changed {
++         std::thread::sleep(GATHERS);
++         shared().changed = false;
++         call.look(&options);
++      }
++      let Some(line) = call.lines.pop_front() else {
++         continue;
++      };
++      let goes_on = || {
++         let on = shared().on;
++         on && (line.own || !options.quiet || !deafened())
++      };
++      if line.at.elapsed() < TOO_OLD
++         && goes_on()
++         && !alerts::sounds_off()
++         && let Some(says) = say(&line.text, &options, goes_on)
++      {
++         tell(says, false);
++      }
++   }
++}
++
++struct Line {
++   text: String,
++   own:  bool,
++   at:   Instant,
++}
++
++struct Call {
++   room:    Option<Room>,
++   entered: Option<Instant>,
++   stage:   bool,
++   lines:   VecDeque<Line>,
++}
++
++impl Call {
++   fn add(&mut self, text: String, own: bool) {
++      if !text.is_empty() {
++         if self.lines.len() == MOST_LINES {
++            self.lines.pop_front();
++         }
++         self.lines.push_back(Line {
++            text,
++            own,
++            at: Instant::now(),
++         });
++      }
++   }
++
++   fn look(&mut self, options: &Options) {
++      let before = std::mem::replace(&mut self.room, voice::own_room());
++      let now = self.room.clone();
++      let same = |now: &Room| {
++         before
++            .as_ref()
++            .is_some_and(|before| before.channel == now.channel)
++      };
++      let Some(now) = now else {
++         self.lines.clear();
++         if let Some(before) = before.filter(|_| options.own) {
++            self.own(&options.leave, &before, options);
++         }
++         return;
++      };
++      if !same(&now) {
++         self.lines.clear();
++         self.entered = Some(Instant::now());
++         self.stage = is_stage(&now);
++         if options.own {
++            let words = if before.is_some() {
++               &options.moved
++            } else {
++               &options.join
++            };
++            self.own(words, &now, options);
++         }
++         return;
++      }
++      let Some(before) = before else {
++         return;
++      };
++      if options.mute {
++         let (was, is) = (before.me, now.me);
++         let words = if was.deafened != is.deafened {
++            if is.deafened {
++               &options.deafened
++            } else {
++               &options.undeafened
++            }
++         } else if was.muted == is.muted {
++            ""
++         } else if is.muted {
++            &options.muted
++         } else {
++            &options.unmuted
++         };
++         self.add(words::line(words, "", ""), true);
++      }
++      let settles = self.entered.is_some_and(|at| at.elapsed() < SETTLES);
++      if settles || self.stage || now.people.len() > CROWD || options.quiet && now.me.deafened {
++         return;
++      }
++      self.others(&before.people, &now, options);
++   }
++
++   fn own(&mut self, words: &str, room: &Room, options: &Options) {
++      let channel = channel_name(room.channel, options);
++      self.add(words::line(words, &own_name(options), &channel), true);
++   }
++
++   fn others(&mut self, before: &HashSet<u64>, now: &Room, options: &Options) {
++      if *before == now.people {
++         return;
++      }
++      let Some(avoided) = database().and_then(|database| store::avoided(&database)) else {
++         return;
++      };
++      let told = |user: &u64| !avoided.contains(user);
++      let joined: Vec<u64> = now.people.difference(before).copied().filter(told).collect();
++      let gone: Vec<u64> = before.difference(&now.people).copied().filter(told).collect();
++      let (moved, left): (Vec<_>, Vec<_>) = gone
++         .into_iter()
++         .map(|user| (user, voice::channel_of(user)))
++         .partition(|(_, channel)| channel.is_some());
++      let left: Vec<u64> = left.into_iter().map(|(user, _)| user).collect();
++      self.several(&joined, &options.join, None, now, options);
++      self.several(&left, &options.leave, None, now, options);
++      let mut rooms: Vec<u64> = moved.iter().filter_map(|(_, channel)| *channel).collect();
++      rooms.sort_unstable();
++      rooms.dedup();
++      for room in rooms {
++         let users: Vec<u64> = moved
++            .iter()
++            .filter(|(_, channel)| *channel == Some(room))
++            .map(|(user, _)| *user)
++            .collect();
++         self.several(&users, &options.moved, Some(room), now, options);
++      }
++   }
++
++   fn several(
++      &mut self,
++      users: &[u64],
++      words: &str,
++      to: Option<u64>,
++      now: &Room,
++      options: &Options,
++   ) {
++      if users.is_empty() || words.is_empty() {
++         return;
++      }
++      let channel = channel_name(to.unwrap_or(now.channel), options);
++      if users.len() > NAMED {
++         let many = options.many.replace("{count}", &users.len().to_string());
++         self.add(words::line(words, &many, &channel), false);
++         return;
++      }
++      for name in names(users, now.guild) {
++         let name = words::named(&speech::plain_letters(&name), options.latin);
++         self.add(words::line(words, &name, &channel), false);
++      }
++   }
++}
++
++fn database() -> Option<std::path::PathBuf> {
++   store::database(&phoenix_runtime::state()?.files_dir()).ok()
++}
++
++fn names(users: &[u64], guild: Option<u64>) -> Vec<String> {
++   let Some(database) = database() else {
++      return vec![String::new(); users.len()];
++   };
++   let asked: Vec<Mention> = users.iter().copied().map(Mention::User).collect();
++   let shown = Names::read(&database, &asked, None).users;
++   let here = guild
++      .map(|_| Names::read(&database, &asked, guild).users)
++      .unwrap_or_default();
++   let given = private_names::given();
++   users
++      .iter()
++      .map(|user| {
++         let shown = shown.get(user);
++         shown
++            .filter(|name| given.get(user) == Some(*name))
++            .or_else(|| here.get(user))
++            .or(shown)
++            .cloned()
++            .unwrap_or_default()
++      })
++      .collect()
++}
++
++fn own_name(options: &Options) -> String {
++   let guild = voice::own_room().and_then(|room| room.guild);
++   let name = phoenix_runtime::current_user()
++      .and_then(|user| names(&[user], guild).pop())
++      .unwrap_or_default();
++   words::named(&speech::plain_letters(&name), options.latin)
++}
++
++fn channel_name(channel: u64, options: &Options) -> String {
++   let name = database()
++      .and_then(|database| {
++         Names::read(&database, &[Mention::Channel(channel)], None)
++            .channels
++            .remove(&channel)
++      })
++      .unwrap_or_default();
++   let name = words::clean(&speech::plain_letters(&name), options.latin);
++   if name.is_empty() {
++      "channel".to_owned()
++   } else {
++      name
++   }
++}
++
++fn is_stage(room: &Room) -> bool {
++   const KIND: &str = "SELECT CAST(json_extract(CAST(v AS TEXT), '$.type') AS TEXT) AS kind FROM \
++                       channels WHERE k LIKE ? LIMIT 1";
++   database()
++      .and_then(|database| store::query(&database, KIND, &[format!("%:{:020}", room.channel)]).ok())
++      .and_then(|rows| Some(rows.first("kind")?.text()? == STAGE))
++      .unwrap_or_default()
++}
++
++fn deafened() -> bool {
++   voice::own_room().is_some_and(|room| room.me.deafened)
++}
++
++fn say(line: &str, options: &Options, goes_on: impl Fn() -> bool) -> Option<&'static str> {
++   if line.is_empty() {
++      return None;
++   }
++   let voices = speech::voices();
++   if voices.is_empty() {
++      return Some(NO_VOICE);
++   }
++   let voice = voices
++      .iter()
++      .find(|voice| voice.id == options.voice)
++      .or_else(|| speech::fitting(&voices, &clock::language()));
++   let samples = match speech::samples(line, voice.map(|voice| voice.id.as_str()), options.speed) {
++      Ok(samples) => samples,
++      Err(err) => {
++         log::warn!("narrator: the voice doesn't speak: {}", err.code());
++         return Some(NO_VOICE);
++      },
++   };
++   let played = play::play(
++      &samples,
++      (options.volume / 100.0).clamp(0.0, 1.0),
++      alerts::output_device().as_deref(),
++      goes_on,
++   );
++   Some(match played {
++      Ok(()) => WORKS,
++      Err(err) => {
++         log::warn!("narrator: nothing plays: {}", err.code());
++         NO_SOUND
++      },
++   })
++}
++
++fn tell(says: &'static str, tried: bool) {
++   if tried {
++      match says {
++         NO_VOICE => phoenix_ui_desktop::toast(TRY_NO_VOICE),
++         NO_SOUND => phoenix_ui_desktop::toast(TRY_NO_SOUND),
++         _ => {},
++      }
++   }
++   let new = {
++      let mut shared = shared();
++      let known = shared.says.unwrap_or(WORKS);
++      shared.says = Some(says);
++      shared.on && known != says
++   };
++   if new {
++      phoenix_runtime::press(MODULE, says);
++   }
++}
+diff --git a/crates/runtime-desktop/src/narrator/play.rs b/crates/runtime-desktop/src/narrator/play.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2cac0d59c82cb2e3e40855893a0c0d4cf7b56c26
+--- /dev/null
++++ b/crates/runtime-desktop/src/narrator/play.rs
+@@ -0,0 +1,159 @@
++use std::time::{
++   Duration,
++   Instant,
++};
++
++use windows::{
++   Win32::{
++      Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
++      Media::Audio::{
++         AUDCLNT_SHAREMODE_SHARED,
++         AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
++         AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
++         DEVICE_STATE_ACTIVE,
++         IAudioClient,
++         IAudioRenderClient,
++         IMMDevice,
++         IMMDeviceEnumerator,
++         MMDeviceEnumerator,
++         WAVE_FORMAT_PCM,
++         WAVEFORMATEX,
++         eConsole,
++         eRender,
++      },
++      System::Com::{
++         CLSCTX_ALL,
++         CoCreateInstance,
++         CoTaskMemFree,
++         STGM_READ,
++      },
++   },
++   core::Result,
++};
++
++use super::speech::RATE;
++
++const HELD: i64 = 4_000_000;
++const STEP: Duration = Duration::from_millis(100);
++const LATE: Duration = Duration::from_secs(3);
++const CHANNELS: u16 = 2;
++
++pub fn play(
++   samples: &[i16],
++   volume: f32,
++   device: Option<&str>,
++   mut goes_on: impl FnMut() -> bool,
++) -> Result<()> {
++   let format = WAVEFORMATEX {
++      wFormatTag:      WAVE_FORMAT_PCM as u16,
++      nChannels:       CHANNELS,
++      nSamplesPerSec:  RATE,
++      nAvgBytesPerSec: RATE * 4,
++      nBlockAlign:     4,
++      wBitsPerSample:  16,
++      cbSize:          0,
++   };
++   // SAFETY: COM runs on this thread, and the format outlives the call that
++   // reads it.
++   let (client, render, room) = unsafe {
++      let all: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
++      let speaker = match device.and_then(|wanted| chosen(&all, wanted)) {
++         Some(speaker) => speaker,
++         None => all.GetDefaultAudioEndpoint(eRender, eConsole)?,
++      };
++      let client: IAudioClient = speaker.Activate(CLSCTX_ALL, None)?;
++      client.Initialize(
++         AUDCLNT_SHAREMODE_SHARED,
++         AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
++         HELD,
++         0,
++         &raw const format,
++         None,
++      )?;
++      let render: IAudioRenderClient = client.GetService()?;
++      let room = client.GetBufferSize()?;
++      (client, render, room)
++   };
++   let ends = Instant::now() + length(samples.len()) + LATE;
++   let mut left = samples;
++   let mut started = false;
++   loop {
++      // SAFETY: as above.
++      let waiting = unsafe { client.GetCurrentPadding()? };
++      if left.is_empty() && waiting == 0 || Instant::now() >= ends || !goes_on() {
++         break;
++      }
++      let count = left.len().min(room.saturating_sub(waiting) as usize);
++      if count > 0 {
++         let (now, later) = left.split_at(count);
++         write(&render, now, volume)?;
++         left = later;
++      }
++      if !started {
++         // SAFETY: as above.
++         unsafe { client.Start()? };
++         started = true;
++      }
++      std::thread::sleep(STEP);
++   }
++   // SAFETY: as above.
++   unsafe { client.Stop() }
++}
++
++#[expect(clippy::cast_precision_loss, reason = "a few seconds of samples")]
++fn length(samples: usize) -> Duration {
++   Duration::from_secs_f32(samples as f32 / RATE as f32)
++}
++
++fn write(render: &IAudioRenderClient, samples: &[i16], volume: f32) -> Result<()> {
++   let count = u32::try_from(samples.len()).unwrap_or_default();
++   // SAFETY: the buffer holds `count` frames of two samples each until it is
++   // released, and nobody else has it in that time.
++   unsafe {
++      let out = render.GetBuffer(count)?.cast::<[i16; 2]>();
++      for (at, &sample) in samples.iter().enumerate() {
++         #[expect(
++            clippy::cast_possible_truncation,
++            reason = "a sample made quieter stays one"
++         )]
++         let sample = (f32::from(sample) * volume) as i16;
++         out.add(at).write_unaligned([sample; 2]);
++      }
++      render.ReleaseBuffer(count, 0)
++   }
++}
++
++fn chosen(all: &IMMDeviceEnumerator, wanted: &str) -> Option<IMMDevice> {
++   // SAFETY: COM runs on this thread.
++   let devices = unsafe { all.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) }.ok()?;
++   // SAFETY: as above.
++   let count = unsafe { devices.GetCount() }.ok()?;
++   (0..count)
++      // SAFETY: as above.
++      .filter_map(|at| unsafe { devices.Item(at) }.ok())
++      .find(|device| {
++         names(device)
++            .iter()
++            .flatten()
++            .any(|name| !name.is_empty() && wanted.contains(name.as_str()))
++      })
++}
++
++fn names(device: &IMMDevice) -> [Option<String>; 2] {
++   let shown = PKEY_Device_FriendlyName;
++   // SAFETY: COM runs on this thread. The id is the caller's to free, and it is
++   // read before that.
++   unsafe {
++      let id = device.GetId().ok().and_then(|id| {
++         let text = id.to_string().ok();
++         CoTaskMemFree(Some(id.0.cast_const().cast()));
++         text
++      });
++      let name = device
++         .OpenPropertyStore(STGM_READ)
++         .and_then(|store| store.GetValue(&raw const shown))
++         .map(|name| name.to_string())
++         .ok();
++      [id, name]
++   }
++}
+diff --git a/crates/runtime-desktop/src/narrator/speech.rs b/crates/runtime-desktop/src/narrator/speech.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9d32ad21528e6a9a77ba62d881d9fc9eeec39011
+--- /dev/null
++++ b/crates/runtime-desktop/src/narrator/speech.rs
+@@ -0,0 +1,295 @@
++use std::ffi::c_void;
++
++use windows::{
++   Win32::{
++      Foundation::HGLOBAL,
++      Globalization::{
++         LocaleNameToLCID,
++         NormalizationKC,
++         NormalizeString,
++      },
++      Media::{
++         Audio::{
++            WAVE_FORMAT_PCM,
++            WAVEFORMATEX,
++         },
++         Speech::{
++            ISpObjectToken,
++            ISpStream,
++            ISpVoice,
++            SPF_IS_NOT_XML,
++            SpObjectToken,
++            SpStream,
++            SpVoice,
++         },
++      },
++      System::{
++         Com::{
++            CLSCTX_ALL,
++            CoCreateInstance,
++            STREAM_SEEK_SET,
++            StructuredStorage::CreateStreamOnHGlobal,
++         },
++         Registry::{
++            HKEY,
++            HKEY_LOCAL_MACHINE,
++            KEY_READ,
++            REG_VALUE_TYPE,
++            RRF_RT_REG_SZ,
++            RegCloseKey,
++            RegEnumKeyExW,
++            RegGetValueW,
++            RegOpenKeyExW,
++         },
++      },
++   },
++   core::{
++      GUID,
++      HSTRING,
++      PCWSTR,
++      PWSTR,
++      Result,
++      w,
++   },
++};
++
++pub const RATE: u32 = 22_050;
++const WAVE_FORMAT_EX: GUID = GUID::from_u128(0xC31A_DBAE_527F_4FF5_A230_F62B_B61F_F70C);
++const PLACES: [&str; 2] = [
++   r"SOFTWARE\Microsoft\Speech_OneCore\Voices\Tokens",
++   r"SOFTWARE\Microsoft\Speech\Voices\Tokens",
++];
++const MAKER: &str = "Microsoft ";
++const MOST_VOICES: u32 = 200;
++const MOST_BYTES: usize = RATE as usize * 2 * 20;
++const FASTEST: f64 = 3.0;
++const SILENT: u16 = 150;
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Voice {
++   pub id:       String,
++   pub name:     String,
++   pub language: u32,
++}
++
++struct Key(HKEY);
++
++impl Drop for Key {
++   fn drop(&mut self) {
++      // SAFETY: opened by `Key::open` and closed only here.
++      let _ = unsafe { RegCloseKey(self.0) };
++   }
++}
++
++impl Key {
++   fn open(path: &str) -> Option<Self> {
++      let mut key = HKEY::default();
++      // SAFETY: the path ends in a zero, and `key` is a live slot.
++      unsafe {
++         RegOpenKeyExW(
++            HKEY_LOCAL_MACHINE,
++            &HSTRING::from(path),
++            None,
++            KEY_READ,
++            &raw mut key,
++         )
++      }
++      .is_ok()
++      .then_some(Self(key))
++   }
++
++   fn child(&self, at: u32) -> Option<String> {
++      let mut name = [0; 256];
++      let mut len = 256;
++      // SAFETY: the name has room for `len` units.
++      unsafe {
++         RegEnumKeyExW(
++            self.0,
++            at,
++            Some(PWSTR(name.as_mut_ptr())),
++            &raw mut len,
++            None,
++            None,
++            None,
++            None,
++         )
++      }
++      .is_ok()
++      .then(|| String::from_utf16_lossy(&name[..len as usize]))
++   }
++
++   fn text(&self, child: &str, value: PCWSTR) -> Option<String> {
++      let mut text = [0u16; 512];
++      let mut size = 1024;
++      let mut kind = REG_VALUE_TYPE::default();
++      // SAFETY: both names end in a zero, and `text` has room for `size` bytes.
++      unsafe {
++         RegGetValueW(
++            self.0,
++            &HSTRING::from(child),
++            value,
++            RRF_RT_REG_SZ,
++            Some(&raw mut kind),
++            Some(text.as_mut_ptr().cast()),
++            Some(&raw mut size),
++         )
++      }
++      .is_ok()
++      .then(|| {
++         let len = text.iter().position(|&unit| unit == 0).unwrap_or(0);
++         String::from_utf16_lossy(&text[..len])
++      })
++      .filter(|text| !text.is_empty())
++   }
++}
++
++pub fn voices() -> Vec<Voice> {
++   let mut found: Vec<Voice> = Vec::new();
++   for place in PLACES {
++      let Some(key) = Key::open(place) else {
++         continue;
++      };
++      for child in (0..MOST_VOICES).map_while(|at| key.child(at)) {
++         let Some(name) = key.text(&child, PCWSTR::null()) else {
++            continue;
++         };
++         let language = key
++            .text(&format!(r"{child}\Attributes"), w!("Language"))
++            .and_then(|all| u32::from_str_radix(all.split(';').next()?.trim(), 16).ok())
++            .unwrap_or_default();
++         let name = name.replace(" Desktop", "");
++         let known =
++            |voice: &Voice| voice.language == language && speaker(&voice.name) == speaker(&name);
++         if !found.iter().any(known) {
++            found.push(Voice {
++               id: format!(r"HKEY_LOCAL_MACHINE\{place}\{child}"),
++               name,
++               language,
++            });
++         }
++      }
++   }
++   if found.iter().all(|voice| voice.name.starts_with(MAKER)) {
++      for voice in &mut found {
++         voice.name.drain(..MAKER.len());
++      }
++   }
++   found.sort_by(|one, other| one.name.cmp(&other.name));
++   found
++}
++
++fn speaker(name: &str) -> &str {
++   name.split_once(" - ").map_or(name, |(speaker, _)| speaker)
++}
++
++pub fn fitting<'a>(voices: &'a [Voice], language: &str) -> Option<&'a Voice> {
++   const PRIMARY: u32 = 0x3FF;
++   // SAFETY: the name ends in a zero and is only read.
++   let wanted = unsafe { LocaleNameToLCID(&HSTRING::from(language), 0) };
++   if wanted == 0 {
++      return None;
++   }
++   voices
++      .iter()
++      .find(|voice| voice.language == wanted)
++      .or_else(|| {
++         voices
++            .iter()
++            .find(|voice| voice.language & PRIMARY == wanted & PRIMARY)
++      })
++}
++
++pub fn plain_letters(text: &str) -> String {
++   let wide: Vec<u16> = text.encode_utf16().collect();
++   if wide.is_empty() {
++      return String::new();
++   }
++   let mut out = vec![0; wide.len() * 4 + 32];
++   // SAFETY: both slices are live for the call and carry their lengths.
++   let len = unsafe { NormalizeString(NormalizationKC, &wide, Some(&mut out)) };
++   usize::try_from(len)
++      .ok()
++      .filter(|&len| len > 0)
++      .and_then(|len| out.get(..len))
++      .map_or_else(|| text.to_owned(), String::from_utf16_lossy)
++}
++
++fn rate(percent: f64) -> i32 {
++   #[expect(
++      clippy::cast_possible_truncation,
++      reason = "clamped to a few steps first"
++   )]
++   let rate = (10.0 * (percent / 100.0).max(0.01).log(FASTEST))
++      .round()
++      .clamp(-10.0, 10.0) as i32;
++   rate
++}
++
++pub fn samples(text: &str, voice: Option<&str>, speed: f64) -> Result<Vec<i16>> {
++   let format = WAVEFORMATEX {
++      wFormatTag:      WAVE_FORMAT_PCM as u16,
++      nChannels:       1,
++      nSamplesPerSec:  RATE,
++      nAvgBytesPerSec: RATE * 2,
++      nBlockAlign:     2,
++      wBitsPerSample:  16,
++      cbSize:          0,
++   };
++   let kind = WAVE_FORMAT_EX;
++   let mut bytes = Vec::new();
++   // SAFETY: COM runs on the caller's thread. Every string ends in a zero, the
++   // format outlives the call that copies it, and `Read` writes at most as many
++   // bytes as the piece has room for.
++   unsafe {
++      let memory = CreateStreamOnHGlobal(HGLOBAL::default(), true)?;
++      let stream: ISpStream = CoCreateInstance(&SpStream, None, CLSCTX_ALL)?;
++      stream.SetBaseStream(&memory, &raw const kind, &raw const format)?;
++      let speaker: ISpVoice = CoCreateInstance(&SpVoice, None, CLSCTX_ALL)?;
++      if let Some(voice) = voice {
++         let token: ISpObjectToken = CoCreateInstance(&SpObjectToken, None, CLSCTX_ALL)?;
++         token.SetId(PCWSTR::null(), &HSTRING::from(voice), false)?;
++         speaker.SetVoice(&token)?;
++      }
++      speaker.SetOutput(&stream, true)?;
++      speaker.SetRate(rate(speed))?;
++      #[expect(clippy::cast_sign_loss, reason = "a flag of its own")]
++      let plain = SPF_IS_NOT_XML.0 as u32;
++      speaker.Speak(&HSTRING::from(text), plain, None)?;
++      memory.Seek(0, STREAM_SEEK_SET, None)?;
++      let mut piece = [0u8; 16_384];
++      while bytes.len() < MOST_BYTES {
++         let mut read = 0;
++         memory
++            .Read(
++               piece.as_mut_ptr().cast::<c_void>(),
++               piece.len() as u32,
++               Some(&raw mut read),
++            )
++            .ok()?;
++         if read == 0 {
++            break;
++         }
++         bytes.extend_from_slice(&piece[..read as usize]);
++      }
++      let _ = stream.Close();
++   }
++   let samples: Vec<i16> = bytes
++      .as_chunks::<2>()
++      .0
++      .iter()
++      .map(|pair| i16::from_le_bytes(*pair))
++      .collect();
++   Ok(spoken(&samples).to_vec())
++}
++
++fn spoken(samples: &[i16]) -> &[i16] {
++   const AROUND: usize = RATE as usize / 50;
++   let loud = |sample: &i16| sample.unsigned_abs() > SILENT;
++   let (Some(first), Some(last)) = (
++      samples.iter().position(loud),
++      samples.iter().rposition(loud),
++   ) else {
++      return &[];
++   };
++   &samples[first.saturating_sub(AROUND)..(last + AROUND).min(samples.len())]
++}
+diff --git a/crates/runtime-desktop/src/narrator/words.rs b/crates/runtime-desktop/src/narrator/words.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..fd469af7bcc782b0caedab3b89aabc33fd8e4890
+--- /dev/null
++++ b/crates/runtime-desktop/src/narrator/words.rs
+@@ -0,0 +1,93 @@
++const LONGEST_NAME: usize = 30;
++const LONGEST_LINE: usize = 200;
++const NOBODY: &str = "Someone";
++const NAMES: [&str; 4] = ["{{USER}}", "{{DISPLAY_NAME}}", "{{NICKNAME}}", "{name}"];
++const CHANNELS: [&str; 2] = ["{{CHANNEL}}", "{channel}"];
++
++const fn is_latin(letter: char) -> bool {
++   matches!(letter, '\0'..='\u{24f}' | '\u{1e00}'..='\u{1eff}')
++}
++
++const fn is_mark(letter: char) -> bool {
++   matches!(
++      letter,
++      '\u{300}'..='\u{36f}' | '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
++   )
++}
++
++pub fn clean(text: &str, latin: bool) -> String {
++   let mut plain = String::new();
++   let (mut last, mut times) = (' ', 0);
++   for letter in text.chars().filter(|letter| !is_mark(*letter)) {
++      let said = letter.is_numeric()
++         || letter.is_alphabetic() && (!latin || is_latin(letter))
++         || matches!(letter, '\'' | '\u{2019}' | '-');
++      let letter = if said { letter } else { ' ' };
++      times = if letter == last { times + 1 } else { 1 };
++      last = letter;
++      if times <= 2 || letter.is_numeric() {
++         plain.push(letter);
++      }
++   }
++   let letters = plain.chars().any(char::is_alphabetic);
++   let mut short = String::new();
++   for word in plain.split_whitespace() {
++      let word = if letters {
++         without_numbers(word)
++      } else {
++         word.to_owned()
++      };
++      let word = word.trim_matches('-');
++      if word.is_empty() {
++         continue;
++      }
++      let free = LONGEST_NAME.saturating_sub(short.chars().count() + 1);
++      if short.is_empty() {
++         short.extend(word.chars().take(LONGEST_NAME));
++      } else if word.chars().count() <= free {
++         short.push(' ');
++         short.push_str(word);
++      } else {
++         break;
++      }
++   }
++   short
++}
++
++fn without_numbers(word: &str) -> String {
++   const LONGEST: usize = 4;
++   let mut kept = String::new();
++   let mut digits = String::new();
++   for letter in word.chars().chain([' ']) {
++      if letter.is_ascii_digit() {
++         digits.push(letter);
++         continue;
++      }
++      if digits.len() <= LONGEST {
++         kept.push_str(&digits);
++      }
++      digits.clear();
++      kept.push(letter);
++   }
++   kept.trim_end().to_owned()
++}
++
++pub fn named(name: &str, latin: bool) -> String {
++   let name = clean(name, latin);
++   if name.chars().any(char::is_alphanumeric) {
++      name
++   } else {
++      NOBODY.to_owned()
++   }
++}
++
++pub fn line(words: &str, name: &str, channel: &str) -> String {
++   let mut line = words.to_owned();
++   for (marks, text) in [(&NAMES[..], name), (&CHANNELS[..], channel)] {
++      for mark in marks {
++         line = line.replace(mark, text);
++      }
++   }
++   let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
++   line.chars().take(LONGEST_LINE).collect()
++}
+diff --git a/crates/runtime-desktop/src/noise_menu.rs b/crates/runtime-desktop/src/noise_menu.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..970a83d0ace4f3fc7027add0fb831ac1cdea21c4
+--- /dev/null
++++ b/crates/runtime-desktop/src/noise_menu.rs
+@@ -0,0 +1,409 @@
++use std::{
++   ffi::c_void,
++   mem::{
++      self,
++      MaybeUninit,
++   },
++   panic,
++   ptr,
++   sync::{
++      Mutex,
++      OnceLock,
++      PoisonError,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++   },
++   time::{
++      Duration,
++      Instant,
++   },
++};
++
++use phoenix_hook::image::Image;
++use phoenix_runtime::alerts::{
++   self,
++   Noise,
++};
++use phoenix_sigs::locate::noise_menu::{
++   KrispCheck,
++   NoiseMode,
++   PanelMenu,
++};
++
++use crate::{
++   context_menu::{
++      self,
++      Label,
++      PanelChoice,
++      RawMenuVec,
++   },
++   gpui::{
++      self,
++      RcFnVtbl,
++   },
++   redraw,
++};
++
++type ItemsFn =
++   unsafe extern "C" fn(*mut RawMenuVec, usize, *const c_void, usize, usize) -> *mut RawMenuVec;
++type SubmenuFn = unsafe extern "C" fn(
++   *mut RawMenuVec,
++   usize,
++   *const u8,
++   usize,
++   usize,
++   usize,
++) -> *mut RawMenuVec;
++type ClickFn = unsafe extern "C" fn(usize, *const u8, usize, usize) -> u8;
++type SetProfileFn = unsafe extern "C" fn(u8, *mut c_void);
++type SetFn = unsafe extern "C" fn(*mut c_void, u32, *mut u8, *const c_void);
++type SessionFn = unsafe extern "C" fn(*mut Session, *const c_void, *mut c_void) -> *mut Session;
++type EngineFn = unsafe extern "C" fn(*const Session) -> *const c_void;
++type AvailableFn = unsafe extern "C" fn(*const c_void) -> u8;
++type ReleaseFn = unsafe extern "C" fn(*mut Session);
++
++#[repr(C, align(16))]
++struct Session([u8; 0x80]);
++
++const ROW: &str = "pc-noise";
++const AFTER: &str = "input-profiles";
++const NO_KRISP: &str = "Krisp isn't available right now";
++const REDRAWS: u8 = 0;
++const FRESH: Duration = Duration::from_secs(1);
++const SAVING: Duration = Duration::from_secs(2);
++const KRISP: u8 = 0;
++const TITLE: Label = Label::new(
++   "NOISE_SUPPRESSION",
++   0x2E3D_8AB5_8921_C4B7,
++   "Noise Suppression",
++);
++const CHOICES: [(&str, Label); 3] = [
++   (
++      "pc-noise-krisp",
++      Label::new("USER_SETTINGS_NOISE_CANCELLATION_KRISP", 0x51F1_FEDC_CE0D_DAAD, "Krisp"),
++   ),
++   (
++      "pc-noise-standard",
++      Label::new(
++         "USER_SETTINGS_NOISE_CANCELLATION_STANDARD",
++         0x88DC_C200_1F98_77A9,
++         "Standard",
++      ),
++   ),
++   (
++      "pc-noise-none",
++      Label::new("USER_SETTINGS_NOISE_CANCELLATION_DISABLED", 0x8FA5_6C3A_9700_46C2, "None"),
++   ),
++];
++
++static MODE: OnceLock<NoiseMode> = OnceLock::new();
++static PANEL: OnceLock<PanelMenu> = OnceLock::new();
++static PANEL_ITEMS: OnceLock<ItemsFn> = OnceLock::new();
++static PANEL_MISSED: AtomicBool = AtomicBool::new(false);
++static PANEL_SUBMENU: RcFnVtbl = RcFnVtbl::for_u64(panel_submenu as *const c_void);
++static PANEL_CLICK: RcFnVtbl = RcFnVtbl::for_u64(panel_click as *const c_void);
++static ITEMS: OnceLock<ItemsFn> = OnceLock::new();
++static SUBMENU: OnceLock<SubmenuFn> = OnceLock::new();
++static CLICK: OnceLock<ClickFn> = OnceLock::new();
++static CUSTOM: OnceLock<u8> = OnceLock::new();
++static ENABLED: AtomicBool = AtomicBool::new(false);
++static CHOSEN: Mutex<Option<(u8, Instant)>> = Mutex::new(None);
++static READ: Mutex<Option<(Instant, Option<Noise>)>> = Mutex::new(None);
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   match crate::located::NOISE_MODE.get(ix) {
++      Ok(mode) => {
++         let _ = MODE.set(mode);
++      },
++      Err(err) => {
++         log::warn!("microphone menu: {err}, no noise suppression in it");
++         return;
++      },
++   }
++   install_shared(image, ix);
++   PANEL_MISSED.store(!install_panel(image, ix), Ordering::Relaxed);
++}
++
++fn install_panel(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) -> bool {
++   let found = match crate::located::PANEL_MENU.get(ix) {
++      Ok(Some(found)) => found,
++      Ok(None) => return true,
++      Err(err) => {
++         log::warn!("microphone menu: {err}, no noise suppression in the user panel's");
++         return false;
++      },
++   };
++   if !context_menu::makes_panel_rows() {
++      log::warn!("microphone menu: this build has no panel submenu to copy");
++      return false;
++   }
++   let _ = PANEL.set(found);
++   // SAFETY: `sigs` checked that the builder takes what the detour forwards.
++   let items = unsafe {
++      crate::hook_sret::<ItemsFn>(
++         image,
++         found.items,
++         panel_detour as *const () as usize,
++         "microphone menu: panel rows hook failed",
++      )
++   };
++   items.is_some_and(|items| PANEL_ITEMS.set(items).is_ok())
++}
++
++fn install_shared(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   if !context_menu::makes_submenus() {
++      log::warn!("microphone menu: this build has no submenu to copy");
++      return;
++   }
++   let found = match crate::located::NOISE_MENU.get(ix) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("microphone menu: {err}, no noise suppression in it");
++         return;
++      },
++   };
++   // SAFETY: `sigs` checked that these functions take what the detours
++   // forward. The rows go in last, once their submenu and click have answers.
++   unsafe {
++      let Some(click) = crate::hook::<ClickFn>(
++         image,
++         found.click,
++         click_detour as *const () as usize,
++         "microphone menu: click hook failed",
++      ) else {
++         return;
++      };
++      let _ = CLICK.set(click);
++      let _ = CUSTOM.set(found.custom);
++      let Some(submenu) = crate::hook_sret::<SubmenuFn>(
++         image,
++         found.submenu,
++         submenu_detour as *const () as usize,
++         "microphone menu: submenu hook failed",
++      ) else {
++         return;
++      };
++      let _ = SUBMENU.set(submenu);
++      if let Some(items) = crate::hook_sret::<ItemsFn>(
++         image,
++         found.items,
++         items_detour as *const () as usize,
++         "microphone menu: rows hook failed",
++      ) {
++         let _ = ITEMS.set(items);
++      }
++   }
++}
++
++pub fn ready() -> bool {
++   (ITEMS.get().is_some() || PANEL_ITEMS.get().is_some())
++      && !PANEL_MISSED.load(Ordering::Relaxed)
++      && gpui::allocator().is_some()
++}
++
++pub fn enable(on: bool) {
++   ENABLED.store(on, Ordering::Relaxed);
++}
++
++unsafe extern "C" fn items_detour(
++   out: *mut RawMenuVec,
++   kind: usize,
++   conn: *const c_void,
++   a3: usize,
++   s0: usize,
++) -> *mut RawMenuVec {
++   // SAFETY: Discord's own arguments.
++   let out = unsafe { ITEMS.wait()(out, kind, conn, a3, s0) };
++   if ENABLED.load(Ordering::Relaxed) {
++      let _ = panic::catch_unwind(|| {
++         // SAFETY: `out` is the list Discord just built and nobody else has yet.
++         unsafe { context_menu::add_submenu_after(out, AFTER, ROW, &TITLE.text()) }
++      });
++   }
++   out
++}
++
++unsafe extern "C" fn panel_detour(
++   out: *mut RawMenuVec,
++   kind: usize,
++   volumes: *const c_void,
++   app: usize,
++   s0: usize,
++) -> *mut RawMenuVec {
++   // SAFETY: Discord's own arguments.
++   let out = unsafe { PANEL_ITEMS.wait()(out, kind, volumes, app, s0) };
++   if ENABLED.load(Ordering::Relaxed)
++      && let Some(found) = PANEL.get()
++   {
++      let _ = panic::catch_unwind(|| {
++         // SAFETY: `out` is the list Discord just built and nobody else has
++         // yet, and `panel_submenu` builds one of the same rows.
++         unsafe {
++            context_menu::add_panel_submenu(
++               out,
++               found.profile,
++               ROW,
++               &TITLE.text(),
++               &PANEL_SUBMENU,
++            );
++         }
++      });
++   }
++   out
++}
++
++unsafe extern "C" fn panel_submenu(out: *mut RawMenuVec, _data: *const u64) -> *mut RawMenuVec {
++   // SAFETY: `out` is the return slot, which holds nothing yet.
++   unsafe { out.write(RawMenuVec::EMPTY) };
++   let _ = panic::catch_unwind(|| {
++      let Some(found) = PANEL.get() else { return };
++      let current = current();
++      for (mode, (id, label)) in (0_u8..).zip(&CHOICES) {
++         let choice = PanelChoice {
++            id,
++            label: label.text(),
++            look: (found.style, current == Some(mode)),
++            value: u64::from(mode),
++            handler: &PANEL_CLICK,
++            click_tag: found.click_tag,
++         };
++         // SAFETY: `out` is the empty list written above, and `panel_click`
++         // reads the one word it is given.
++         unsafe { context_menu::add_panel_choice(out, &choice) };
++      }
++   });
++   out
++}
++
++unsafe extern "C" fn panel_click(
++   data: *const u64,
++   _a1: *const c_void,
++   _a2: *const c_void,
++   _a3: *const c_void,
++) {
++   let _ = panic::catch_unwind(|| {
++      if data.is_null() {
++         return;
++      }
++      // SAFETY: `data` is the word `add_panel_choice` stored.
++      let Ok(mode) = u8::try_from(unsafe { data.read_unaligned() }) else {
++         return;
++      };
++      choose(mode, PANEL.get().map(|panel| panel.custom));
++   });
++}
++
++unsafe extern "C" fn submenu_detour(
++   out: *mut RawMenuVec,
++   kind: usize,
++   id: *const u8,
++   len: usize,
++   s0: usize,
++   s1: usize,
++) -> *mut RawMenuVec {
++   // SAFETY: Discord passes the open row's id as a string.
++   if unsafe { std::slice::from_raw_parts(id, len) } != ROW.as_bytes() {
++      // SAFETY: Discord's own arguments.
++      return unsafe { SUBMENU.wait()(out, kind, id, len, s0, s1) };
++   }
++   // SAFETY: `out` is the return slot, which holds nothing yet.
++   unsafe { out.write(RawMenuVec::EMPTY) };
++   let _ = panic::catch_unwind(|| {
++      let current = current();
++      for (mode, (id, label)) in (0..).zip(&CHOICES) {
++         // SAFETY: `out` is the empty list written above.
++         unsafe { context_menu::add_choice(out, id, &label.text(), current == Some(mode)) };
++      }
++   });
++   out
++}
++
++unsafe extern "C" fn click_detour(kind: usize, id: *const u8, a2: usize, a3: usize) -> u8 {
++   // SAFETY: Discord passes the clicked row's 24-byte id.
++   let ours = unsafe { context_menu::inline_text(id) }.and_then(|id| {
++      (0..)
++         .zip(&CHOICES)
++         .find_map(|(mode, (choice, _))| (choice.as_bytes() == id).then_some(mode))
++   });
++   let Some(mode) = ours else {
++      // SAFETY: Discord's own arguments.
++      return unsafe { CLICK.wait()(kind, id, a2, a3) };
++   };
++   let _ = panic::catch_unwind(|| choose(mode, CUSTOM.get().copied()));
++   REDRAWS
++}
++
++fn choose(mode: u8, custom: Option<u8>) {
++   let (Some(found), Some(alloc)) = (MODE.get().copied(), gpui::allocator()) else {
++      return;
++   };
++   let to_custom = custom.filter(|_| !alerts::noise().is_some_and(|noise| noise.custom));
++   let sent = redraw::with_app(Box::new(move |app| {
++      log::debug!("microphone menu: pick {mode} runs");
++      // SAFETY: on the UI thread with the live app, as for the check below.
++      if mode == KRISP && !unsafe { has_krisp(&found.krisp, app) } {
++         log::debug!("microphone menu: Discord has no Krisp right now");
++         crate::builtins::toast_later(NO_KRISP.to_owned());
++         return;
++      }
++      // SAFETY: these are the calls Discord's own voice page makes after a
++      // pick, on the UI thread with the live app. `set` takes a boxed closure:
++      // one byte from Discord's own allocator, which it frees, and the table
++      // the page passes with that byte.
++      unsafe {
++         if let Some(custom) = to_custom {
++            let set_profile = mem::transmute::<usize, SetProfileFn>(found.profile);
++            set_profile(custom, app);
++         }
++         let set = mem::transmute::<usize, SetFn>(found.set);
++         let data = alloc(align_of::<u8>(), size_of::<u8>());
++         data.write(mode);
++         set(app, found.changed, data, found.mode as *const c_void);
++      }
++      *CHOSEN.lock().unwrap_or_else(PoisonError::into_inner) = Some((mode, Instant::now()));
++   }));
++   if !sent {
++      log::warn!("microphone menu: Discord takes no change yet");
++   }
++}
++
++/// # Safety
++/// `app` is the live app, on the UI thread.
++unsafe fn has_krisp(check: &KrispCheck, app: *mut c_void) -> bool {
++   let mut held = MaybeUninit::<Session>::uninit();
++   // SAFETY: `sigs` read these four calls from Discord's voice page, checked
++   // that a session fits in `held` and that its getter ignores the second
++   // argument. The session is given back once, after its last use.
++   unsafe {
++      let session = mem::transmute::<usize, SessionFn>(check.session);
++      let engine = mem::transmute::<usize, EngineFn>(check.engine);
++      let available = mem::transmute::<usize, AvailableFn>(check.available);
++      let release = mem::transmute::<usize, ReleaseFn>(check.release);
++      session(held.as_mut_ptr(), ptr::null(), app);
++      let has = available(engine(held.as_ptr())) != 0;
++      release(held.as_mut_ptr());
++      has
++   }
++}
++
++fn current() -> Option<u8> {
++   let chosen = *CHOSEN.lock().unwrap_or_else(PoisonError::into_inner);
++   match chosen {
++      Some((mode, at)) if at.elapsed() < SAVING => Some(mode),
++      _ => saved()?.mode,
++   }
++}
++
++fn saved() -> Option<Noise> {
++   let mut read = READ.lock().unwrap_or_else(PoisonError::into_inner);
++   if let Some((at, noise)) = *read
++      && at.elapsed() < FRESH
++   {
++      return noise;
++   }
++   let noise = alerts::noise();
++   *read = Some((Instant::now(), noise));
++   noise
++}
+diff --git a/crates/runtime-desktop/src/voice_line.rs b/crates/runtime-desktop/src/voice_line.rs
+index 30f01173d1826302df99c112ea55d78c0a2aaaf1..a474a06a1d58af4f8013a1ff9ff4689fd51b189d 100644
+--- a/crates/runtime-desktop/src/voice_line.rs
++++ b/crates/runtime-desktop/src/voice_line.rs
+@@ -29,12 +29,12 @@ type TypographyFn = unsafe extern "C" fn(*mut c_void, u16, bool) -> *mut c_void;
+ static CHILD: OnceLock<ChildFn> = OnceLock::new();
+ static FOUND: OnceLock<VoicePanel> = OnceLock::new();
+ static ENABLED: AtomicBool = AtomicBool::new(false);
+-static LINE: Mutex<Option<(u64, String)>> = Mutex::new(None);
++static LINES: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
+ 
+ const CONNECTED: u32 = 0xFF73_C48B;
+ 
+-fn line() -> std::sync::MutexGuard<'static, Option<(u64, String)>> {
+-   LINE.lock().unwrap_or_else(PoisonError::into_inner)
++fn lines() -> std::sync::MutexGuard<'static, Vec<(u64, String)>> {
++   LINES.lock().unwrap_or_else(PoisonError::into_inner)
+ }
+ 
+ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+@@ -77,14 +77,25 @@ pub fn takes(panel: &PanelSpec) -> bool {
+ }
+ 
+ pub fn set(id: u64, text: Option<&str>) {
+-   let mut line = line();
+-   let ours = line.as_ref().is_some_and(|(held, _)| *held == id);
+-   let next = text.map(|text| (id, text.to_owned()));
+-   if *line == next || next.is_none() && !ours {
+-      return;
++   let mut lines = lines();
++   let at = lines.iter().position(|(held, _)| *held == id);
++   match (at, text) {
++      (None, None) => return,
++      (Some(at), None) => {
++         lines.remove(at);
++      },
++      (None, Some(text)) => lines.push((id, text.to_owned())),
++      (Some(at), Some(text)) => {
++         if lines[at].1 == text {
++            return;
++         }
++         text.clone_into(&mut lines[at].1);
++         if at + 1 < lines.len() {
++            return;
++         }
++      },
+    }
+-   *line = next;
+-   drop(line);
++   drop(lines);
+    if text.is_some() {
+       told!("a line is there to draw");
+    }
+@@ -113,7 +124,7 @@ unsafe extern "C" fn child(column: *mut c_void, channel: *mut c_void) -> *mut c_
+       return column;
+    }
+    std::panic::catch_unwind(|| {
+-      let text = line().as_ref().map(|(_, text)| text.clone())?;
++      let text = lines().last().map(|(_, text)| text.clone())?;
+       let Some(node) = node(&text) else {
+          told!("the line could not be built");
+          return None;
+diff --git a/crates/runtime/src/narrator.rs b/crates/runtime/src/narrator.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2e3b468c3f04624c2b067753b90a60db2e40f047
+--- /dev/null
++++ b/crates/runtime/src/narrator.rs
+@@ -0,0 +1,29 @@
++const MODULE: &str = "voice-essentials";
++const KEY: &str = "plumecord:narrator/";
++const VOICES: &str = "voices";
++const OPTIONS: &str = "options";
++const TRY: &str = "try";
++
++fn asked<'key>(plugin: &str, key: &'key str) -> Option<&'key str> {
++   key.strip_prefix(KEY).filter(|_| plugin == MODULE)
++}
++
++pub fn read(plugin: &str, key: &str) -> Option<Option<String>> {
++   let what = asked(plugin, key)?;
++   let voices = crate::platform()
++      .filter(|_| what == VOICES)
++      .and_then(|platform| serde_json::to_string(&platform.narrator_voices()).ok());
++   Some(voices)
++}
++
++pub fn set(plugin: &str, key: &str, json: &str) -> Option<bool> {
++   let what = asked(plugin, key)?;
++   let done = crate::platform().is_some_and(|platform| {
++      match what {
++         OPTIONS => platform.set_narrator(json),
++         TRY => platform.try_narrator(),
++         _ => false,
++      }
++   });
++   Some(done)
++}
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index e6357b239d5a5603c4ef4e76ed904319644441ff..d2b7e72aff28ef5798f3e931900df6bd180cb793 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -182,6 +182,7 @@ pub enum Tweak {
+    /// Open server folders show in a column beside the server rail.
+    FolderColumn,
+    FolderKeepIcons,
++   ResizeMemberList,
+    /// The server rail runs across the window.
+    HorizontalServers(RowLook),
+    /// Keeps the profile popout's role list drawn whole.
+@@ -218,6 +219,11 @@ pub enum Tweak {
+    CtrlEnterSend,
+    StickerPaste,
+    PlainLinkPaste,
++   PlainChannelNames,
++   SpacedChannelNames,
++   ChannelNameKept(u64),
++   UnreadCounts,
++   ForumDefault(ForumDefault),
+    /// A GIF chosen in the picker goes into the message box instead of being
+    /// sent.
+    GifPaste,
+@@ -227,6 +233,11 @@ pub enum Tweak {
+    MessageSound,
+    MessageTitle,
+    OriginalImages,
++   AlwaysAnimate,
++   ProfileBanners,
++   ProfileBannersFirst,
++   BioColors,
++   BioColorsFirst,
+    OriginalImagesInChat,
+    NoMosaic,
+    InlineVideo,
+@@ -259,6 +270,9 @@ pub enum Tweak {
+    SkipPinConfirm,
+    QuickReply,
+    VoiceLine,
++   NoiseMenu,
++   MutedBadge,
++   Narrator,
+    FoldMessages,
+    QuickReplyNoPing,
+    QuickReplyPing,
+@@ -288,6 +302,9 @@ pub enum Tweak {
+    ChannelAction(u32),
+    HiddenChannels(HiddenChannels),
+    HiddenChannelsAway(u64),
++   ChatSwitcher(ChatSwitcher),
++   MessageCards(MessageCards),
++   OwnKey(KeyAction, FixedKeys),
+    HideServer(u64),
+    HideFolder(u64),
+    PlaceRow(u32, RowPlace),
+@@ -313,12 +330,18 @@ pub enum Tweak {
+    ClientTheme(u32),
+    CodeTheme(CodeLook),
+    Music(MusicLook),
+-   Lyrics(bool),
++   Lyrics(LyricsLook),
+    ClearLyrics,
++   SongToBox(SongToBox),
+    WholeRelativeTimes,
+    MessageTimes(u32),
+    CharacterCount(bool),
+    NoCodeBlockGap,
++   MessageTables,
++   ColorCodes,
++   ToneTips,
++   RevealAllSpoilers,
++   CoverWords(u32),
+    FavoriteEmojiFirst,
+    GifFavoritesFirst,
+    TypingNames,
+@@ -589,8 +612,134 @@ impl FromStr for HiddenChannels {
+    }
+ }
+ 
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum KeyAction {
++   Lyrics,
++   Play,
++   Next,
++   Previous,
++   Channels,
++   Theme,
++   Streamer,
++   Settings,
++}
++
++impl KeyAction {
++   const ALL: [(Self, &'static str); 8] = [
++      (Self::Lyrics, "lyrics"),
++      (Self::Play, "play"),
++      (Self::Next, "next"),
++      (Self::Previous, "previous"),
++      (Self::Channels, "channels"),
++      (Self::Theme, "theme"),
++      (Self::Streamer, "streamer"),
++      (Self::Settings, "settings"),
++   ];
++
++   #[must_use]
++   pub fn named(name: &str) -> Option<Self> {
++      Self::ALL
++         .into_iter()
++         .find_map(|(action, called)| (called == name).then_some(action))
++   }
++
++   #[must_use]
++   pub fn name(self) -> &'static str {
++      Self::ALL
++         .into_iter()
++         .find_map(|(action, called)| (action == self).then_some(called))
++         .unwrap_or_default()
++   }
++}
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub struct MessageCards {
++   pub top:     bool,
++   pub left:    bool,
++   pub seconds: u8,
++}
++
++impl FromStr for MessageCards {
++   type Err = ();
++
++   fn from_str(look: &str) -> Result<Self, ()> {
++      let mut parts = look.split('-');
++      let (Some(edge), Some(side), Some(seconds), None) =
++         (parts.next(), parts.next(), parts.next(), parts.next())
++      else {
++         return Err(());
++      };
++      Ok(Self {
++         top:     match edge {
++            "top" => true,
++            "bottom" => false,
++            _ => return Err(()),
++         },
++         left:    match side {
++            "left" => true,
++            "right" => false,
++            _ => return Err(()),
++         },
++         seconds: seconds
++            .parse()
++            .ok()
++            .filter(|seconds| (1..=60).contains(seconds))
++            .ok_or(())?,
++      })
++   }
++}
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum SwitcherKey {
++   Tab,
++   Q,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub struct ChatSwitcher {
++   pub dms_only: bool,
++   pub key:      SwitcherKey,
++}
++
++impl FromStr for ChatSwitcher {
++   type Err = ();
++
++   fn from_str(look: &str) -> Result<Self, ()> {
++      let (chats, key) = look.split_once('-').ok_or(())?;
++      Ok(Self {
++         dms_only: match chats {
++            "dms" => true,
++            "all" => false,
++            _ => return Err(()),
++         },
++         key:      match key {
++            "tab" => SwitcherKey::Tab,
++            "q" => SwitcherKey::Q,
++            _ => return Err(()),
++         },
++      })
++   }
++}
++
+ /// The name of [`Tweak::HorizontalServers`] before its [`RowLook`].
+ const HORIZONTAL_SERVERS: &str = "horizontal-servers";
++#[derive(Clone, Default, PartialEq, Eq, serde::Deserialize)]
++#[serde(deny_unknown_fields, default)]
++pub struct CustomStatus {
++   pub text:          String,
++   pub emoji_name:    Option<String>,
++   pub emoji_id:      Option<u64>,
++   pub expires_at_ms: Option<u64>,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum ForumDefault {
++   Active,
++   Posted,
++   List,
++   Gallery,
++}
++
+ /// Where [`Tweak::RoleColors`] colors names.
+ #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+ pub enum RoleColorPlace {
+@@ -644,6 +793,9 @@ const EMOJI_SET: &str = "emoji-set-";
+ const CLIENT_THEME: &str = "client-theme-";
+ const CODE_THEME: &str = "code-theme-";
+ const MUSIC: &str = "music-";
++const LYRICS: &str = "lyrics-";
++const SONG_TO_BOX: &str = "song-to-box-";
++const COVER_WORDS: &str = "cover-words-";
+ const MESSAGE_TIMES: &str = "message-times-";
+ const REPLY_PING_LISTED: &str = "reply-ping-listed-";
+ const BLUR_MEDIA_NOT: &str = "blur-media-not-";
+@@ -651,8 +803,12 @@ const BLUR_MEDIA: &str = "blur-media-";
+ const FOLD_MESSAGE: &str = "fold-message-";
+ const REPLY_PAGE: &str = "reply-page-";
+ const HIDDEN_DM: &str = "hidden-dm-";
++const CHANNEL_NAME_KEPT: &str = "channel-name-kept-";
+ const HIDDEN_CHANNELS_AWAY: &str = "hidden-channels-away-";
+ const HIDDEN_CHANNELS: &str = "hidden-channels-";
++const OWN_KEY: &str = "own-key-";
++const MESSAGE_CARDS: &str = "message-cards-";
++const CHAT_SWITCHER: &str = "chat-switcher-";
+ const HIDE_SERVER: &str = "hide-server-";
+ const HIDE_FOLDER: &str = "hide-folder-";
+ const BUTTON_IN: &str = "button-in-";
+@@ -679,6 +835,7 @@ impl FromStr for Tweak {
+          "collapse-channels" => Self::CollapseChannels,
+          "folder-column" => Self::FolderColumn,
+          "folder-keep-icons" => Self::FolderKeepIcons,
++         "resize-member-list" => Self::ResizeMemberList,
+          "expand-profile-roles" => Self::ExpandProfileRoles,
+          "stay-after-forward" => Self::StayAfterForward,
+          "no-delete-confirm" => Self::NoDeleteConfirm,
+@@ -693,8 +850,6 @@ impl FromStr for Tweak {
+          "wheel-line-height" => Self::WheelLineHeight,
+          "middle-click-autoscroll" => Self::MiddleClickAutoscroll,
+          "no-animation-message-fade" => Self::NoAnimationMessageFade,
+-         "lyrics-0" => Self::Lyrics(false),
+-         "lyrics-1" => Self::Lyrics(true),
+          "lyrics-clear" => Self::ClearLyrics,
+          "role-color-mentions" => Self::RoleColors(RoleColorPlace::Mentions),
+          "role-color-member-list" => Self::RoleColors(RoleColorPlace::MemberList),
+@@ -707,12 +862,24 @@ impl FromStr for Tweak {
+          "gif-paste" => Self::GifPaste,
+          "sticker-paste" => Self::StickerPaste,
+          "plain-link-paste" => Self::PlainLinkPaste,
++         "plain-channel-names" => Self::PlainChannelNames,
++         "spaced-channel-names" => Self::SpacedChannelNames,
++         "unread-counts" => Self::UnreadCounts,
++         "forum-sort-active" => Self::ForumDefault(ForumDefault::Active),
++         "forum-sort-posted" => Self::ForumDefault(ForumDefault::Posted),
++         "forum-layout-list" => Self::ForumDefault(ForumDefault::List),
++         "forum-layout-gallery" => Self::ForumDefault(ForumDefault::Gallery),
+          "no-rpc-server" => Self::NoRpcServer,
+          "streamer-mode-while-streaming" => Self::StreamerModeWhileStreaming,
+          "open-account-badge" => Self::OpenAccountBadge,
+          "message-sound" => Self::MessageSound,
+          "message-title" => Self::MessageTitle,
+          "original-images" => Self::OriginalImages,
++         "always-animate" => Self::AlwaysAnimate,
++         "profile-banners" => Self::ProfileBanners,
++         "profile-banners-first" => Self::ProfileBannersFirst,
++         "bio-colors" => Self::BioColors,
++         "bio-colors-first" => Self::BioColorsFirst,
+          "original-images-in-chat" => Self::OriginalImagesInChat,
+          "no-mosaic" => Self::NoMosaic,
+          "inline-video" => Self::InlineVideo,
+@@ -744,6 +911,9 @@ impl FromStr for Tweak {
+          "skip-pin-confirm" => Self::SkipPinConfirm,
+          "quick-reply" => Self::QuickReply,
+          "voice-line" => Self::VoiceLine,
++         "noise-menu" => Self::NoiseMenu,
++         "muted-badge" => Self::MutedBadge,
++         "narrator" => Self::Narrator,
+          "fold-messages" => Self::FoldMessages,
+          "quick-reply-no-ping" => Self::QuickReplyNoPing,
+          "quick-reply-ping" => Self::QuickReplyPing,
+@@ -754,6 +924,10 @@ impl FromStr for Tweak {
+          "character-count" => Self::CharacterCount(true),
+          "character-count-plain" => Self::CharacterCount(false),
+          "no-code-block-gap" => Self::NoCodeBlockGap,
++         "message-tables" => Self::MessageTables,
++         "color-codes" => Self::ColorCodes,
++         "tone-tips" => Self::ToneTips,
++         "reveal-all-spoilers" => Self::RevealAllSpoilers,
+          "favorite-emoji-first" => Self::FavoriteEmojiFirst,
+          "typing-names" => Self::TypingNames,
+          "typing-avatars" => Self::TypingAvatars,
+@@ -824,15 +998,36 @@ impl FromStr for Tweak {
+             if let Some(reply) = name.strip_prefix(REPLY_PAGE) {
+                return reply.parse().map(Self::ReplyPage);
+             }
++            if let Some(song) = name.strip_prefix(SONG_TO_BOX) {
++               return song.parse().map(Self::SongToBox);
++            }
+             if let Some(channel) = name.strip_prefix(HIDDEN_DM) {
+                return channel.parse().map(Self::HiddenDm).map_err(drop);
+             }
++            if let Some(channel) = name.strip_prefix(CHANNEL_NAME_KEPT) {
++               return channel.parse().map(Self::ChannelNameKept).map_err(drop);
++            }
+             if let Some(server) = name.strip_prefix(HIDDEN_CHANNELS_AWAY) {
+                return server.parse().map(Self::HiddenChannelsAway).map_err(drop);
+             }
+             if let Some(shown) = name.strip_prefix(HIDDEN_CHANNELS) {
+                return shown.parse().map(Self::HiddenChannels);
+             }
++            if let Some((action, keys)) = name
++               .strip_prefix(OWN_KEY)
++               .and_then(|key| key.split_once('-'))
++            {
++               return KeyAction::named(action)
++                  .zip(ShortcutSpec::parse(keys).as_ref().and_then(FixedKeys::new))
++                  .map(|(action, keys)| Self::OwnKey(action, keys))
++                  .ok_or(());
++            }
++            if let Some(look) = name.strip_prefix(MESSAGE_CARDS) {
++               return look.parse().map(Self::MessageCards);
++            }
++            if let Some(look) = name.strip_prefix(CHAT_SWITCHER) {
++               return look.parse().map(Self::ChatSwitcher);
++            }
+             if let Some(server) = name.strip_prefix(HIDE_SERVER) {
+                return server.parse().map(Self::HideServer).map_err(drop);
+             }
+@@ -879,6 +1074,13 @@ impl FromStr for Tweak {
+             if let Some(look) = name.strip_prefix(MUSIC) {
+                return look.parse().map(Self::Music);
+             }
++            if let Some(look) = name.strip_prefix(LYRICS) {
++               return look.parse().map(Self::Lyrics);
++            }
++            if let Some(words) = name.strip_prefix(COVER_WORDS) {
++               let words = crate::covered::Words::read(words);
++               return Ok(Self::CoverWords(crate::covered::keep(words)));
++            }
+             if let Some(formats) = name.strip_prefix(MESSAGE_TIMES) {
+                return crate::moment::Formats::read(formats)
+                   .map(crate::moment::keep)
+@@ -965,6 +1167,49 @@ impl FromStr for MusicLook {
+    }
+ }
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct LyricsLook {
++   pub in_row: bool,
++   pub above:  bool,
++}
++
++impl FromStr for LyricsLook {
++   type Err = ();
++
++   fn from_str(name: &str) -> Result<Self, ()> {
++      let (in_row, above) = match name {
++         "0-0" => (false, false),
++         "0-1" => (false, true),
++         "1-0" => (true, false),
++         "1-1" => (true, true),
++         _ => return Err(()),
++      };
++      Ok(Self { in_row, above })
++   }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct SongToBox {
++   pub browsers: bool,
++   pub channel:  u64,
++}
++
++impl FromStr for SongToBox {
++   type Err = ();
++
++   fn from_str(name: &str) -> Result<Self, ()> {
++      let (browsers, channel) = name.split_once('-').ok_or(())?;
++      Ok(Self {
++         browsers: match browsers {
++            "0" => false,
++            "1" => true,
++            _ => return Err(()),
++         },
++         channel:  channel.parse().map_err(drop)?,
++      })
++   }
++}
++
+ /// What plays in place of one of Discord's bundled sounds.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum SoundSource {
+@@ -1047,6 +1292,7 @@ pub enum Decoration {
+    EmbedButton,
+    VoiceCard,
+    DeviceRow,
++   DmRow,
+    /// Above a message's content, by message id: each piece's text an earlier
+    /// version, drawn dimmed in the body's type with Discord's "(edited)".
+    MessageEdits,
+@@ -1075,11 +1321,17 @@ pub struct Glyph {
+ impl Glyph {
+    pub const PRESS: &'static str = "sunbird:press";
+    pub const TAG: &'static str = "sunbird:tag";
++   pub const CHIP: &'static str = "sunbird:chip";
++   pub const UNREAD: &'static str = "sunbird:unread";
++   pub const UNREAD_MUTED: &'static str = "sunbird:unread-muted";
+    pub const ACCOUNT: &'static str = "sunbird:account/";
+    pub const VERIFIED: &'static str = "sunbird:verified";
+    pub const OPENS: &'static str = "sunbird:opens";
+    pub const USERNAME: &'static str = "sunbird:username/";
+    pub const CARD: &'static str = "sunbird:card/";
++   pub const LINE: &'static str = "sunbird:line";
++   pub const SPARE_LINE: &'static str = "sunbird:spare-line";
++   pub const BESIDE: &'static str = "sunbird:beside";
+ }
+ 
+ /// One run of what a wasm decorator drew. Colors are 32-bit ARGB.
+@@ -1254,6 +1506,41 @@ impl ShortcutSpec {
+    }
+ }
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct FixedKeys {
++   key:   [u8; 16],
++   len:   usize,
++   ctrl:  bool,
++   shift: bool,
++   alt:   bool,
++}
++
++impl FixedKeys {
++   #[must_use]
++   pub fn new(keys: &ShortcutSpec) -> Option<Self> {
++      let name = keys.key.as_bytes();
++      let mut key = [0; 16];
++      key.get_mut(..name.len())?.copy_from_slice(name);
++      Some(Self {
++         key,
++         len: name.len(),
++         ctrl: keys.ctrl,
++         shift: keys.shift,
++         alt: keys.alt,
++      })
++   }
++
++   #[must_use]
++   pub fn spec(&self) -> ShortcutSpec {
++      ShortcutSpec {
++         key:   String::from_utf8_lossy(&self.key[..self.len]).into(),
++         ctrl:  self.ctrl,
++         shift: self.shift,
++         alt:   self.alt,
++      }
++   }
++}
++
+ /// A wasm plugin's profile tab, as platforms see it.
+ #[derive(Clone, Debug)]
+ pub struct WasmTab {
+@@ -1998,6 +2285,48 @@ pub trait Platform: Sync {
+       Err(DiscordError::NotOnThisPlatform)
+    }
+ 
++   fn hidden_apps(&self) -> Option<Vec<u64>> {
++      None
++   }
++
++   fn hide_apps(&self, _apps: Vec<u64>) {}
++
++   fn playing_ready(&self) -> bool {
++      false
++   }
++
++   fn watch_games(&self, _on: bool) {}
++
++   fn playing(&self) -> Option<crate::playing::Live> {
++      None
++   }
++
++   fn status_now(&self) -> Option<crate::playing::Status> {
++      None
++   }
++
++   fn listen_again(&self) {}
++
++   fn caught_up(&self) -> bool {
++      false
++   }
++
++   fn set_status(
++      &self,
++      _account: u64,
++      _status: crate::playing::Status,
++   ) -> Result<(), DiscordError> {
++      Err(DiscordError::NotOnThisPlatform)
++   }
++
++   fn custom_status_ready(&self) -> bool {
++      false
++   }
++
++   fn set_custom_status(&self, _status: &CustomStatus) -> Result<(), DiscordError> {
++      Err(DiscordError::NotOnThisPlatform)
++   }
++
+    fn pastes_gifs(&self) -> bool {
+       false
+    }
+@@ -2047,6 +2376,8 @@ pub trait Platform: Sync {
+ 
+    fn account_switched(&self) {}
+ 
++   fn account_in_front(&self, _user: u64) {}
++
+    fn front_store(&self, _seen: &[usize]) -> FrontStore {
+       FrontStore::Untracked
+    }
+@@ -2063,6 +2394,10 @@ pub trait Platform: Sync {
+       None
+    }
+ 
++   fn quote_picture(&self, _path: &str, _body: &[u8]) -> Option<(u16, Vec<u8>)> {
++      None
++   }
++
+    /// Whether a client signed in as `user` runs now, which tells the account
+    /// Discord's switcher names from one it no longer runs. False where the
+    /// platform can't tell.
+@@ -2213,6 +2548,12 @@ pub trait Platform: Sync {
+ 
+    fn forget_picture(&self, _address: &str) {}
+ 
++   fn pick_person_picture(&self, _user: u64) -> Result<Option<String>, UiRefusal> {
++      Err(UiRefusal::NotOnThisPlatform)
++   }
++
++   fn forget_person_picture(&self, _user: u64, _mark: &str) {}
++
+    /// Draws the picture at `url`, an `http(s)` URL the plugin may load, in
+    /// place of server folder `folder`'s icons as picture `id`, until
+    /// [`Self::unmount`] takes `id` down. The latest picture for a folder
+@@ -2377,6 +2718,18 @@ pub trait Platform: Sync {
+       Err(UiRefusal::NotOnThisPlatform)
+    }
+ 
++   fn narrator_voices(&self) -> Vec<(String, String)> {
++      Vec::new()
++   }
++
++   fn set_narrator(&self, _options: &str) -> bool {
++      false
++   }
++
++   fn try_narrator(&self) -> bool {
++      false
++   }
++
+    /// Turns double taps on messages on or off. On, each reaches [`crate::wasm_double_tap`].
+    fn double_taps(&self, _on: bool) -> Result<(), UiRefusal> {
+       Err(UiRefusal::NotOnThisPlatform)
+diff --git a/crates/runtime/src/voice.rs b/crates/runtime/src/voice.rs
+index 7d4db27b61c695fb96f2d7bb2d7920e715541ca6..5e47e2c98dfd77ebee2ae030dde1ba31a11da461 100644
+--- a/crates/runtime/src/voice.rs
++++ b/crates/runtime/src/voice.rs
+@@ -2,6 +2,12 @@ use std::{
+    collections::{
+       HashMap,
+       HashSet,
++      VecDeque,
++   },
++   hash::{
++      DefaultHasher,
++      Hash as _,
++      Hasher as _,
+    },
+    sync::{
+       LazyLock,
+@@ -28,6 +34,7 @@ struct Call {
+    guild:    Option<u64>,
+    channel:  u64,
+    since:    Option<u64>,
++   session:  Option<u64>,
+    now:      Person,
+ }
+ 
+@@ -41,13 +48,25 @@ pub struct Person {
+    pub streams:         bool,
+ }
+ 
++#[derive(Clone, Debug)]
++pub struct Room {
++   pub guild:   Option<u64>,
++   pub channel: u64,
++   pub me:      Person,
++   pub people:  HashSet<u64>,
++}
++
+ static CALLS: LazyLock<Mutex<HashMap<u64, Call>>> = LazyLock::new(Mutex::default);
++static WATCHES: Mutex<Option<fn()>> = Mutex::new(None);
++static SESSIONS: Mutex<VecDeque<u64>> = Mutex::new(VecDeque::new());
++const MOST_SESSIONS: usize = 32;
+ 
+ #[derive(serde::Deserialize)]
+ struct State<'a> {
+    user_id:      Option<&'a str>,
+    guild_id:     Option<&'a str>,
+    channel_id:   Option<&'a str>,
++   session_id:   Option<&'a str>,
+    self_stream:  Option<bool>,
+    self_video:   Option<bool>,
+    self_mute:    Option<bool>,
+@@ -76,9 +95,33 @@ fn calls() -> std::sync::MutexGuard<'static, HashMap<u64, Call>> {
+    CALLS.lock().unwrap_or_else(PoisonError::into_inner)
+ }
+ 
++pub fn watch(changed: Option<fn()>) {
++   *WATCHES.lock().unwrap_or_else(PoisonError::into_inner) = changed;
++}
++
++fn watcher() -> Option<fn()> {
++   *WATCHES.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
+ pub fn update(json: &str) {
+    if let Ok(state) = serde_json::from_str::<State>(json) {
+-      follow(&mut calls(), &state, None, Some(now()));
++      let user = id(state.user_id);
++      let watch = watcher().map(|changed| (changed, crate::current_user()));
++      let mut calls = calls();
++      let at = |calls: &HashMap<u64, Call>, user: Option<u64>| {
++         calls.get(&user?).map(|call| call.channel)
++      };
++      let before = at(&calls, user);
++      follow(&mut calls, &state, None, Some(now()));
++      let after = at(&calls, user);
++      let changed = watch.filter(|&(_, me)| {
++         let here = at(&calls, me);
++         user == me || before != after && here.is_some() && (before == here || after == here)
++      });
++      drop(calls);
++      if let Some((changed, _)) = changed {
++         changed();
++      }
+       tell(&state);
+    }
+ }
+@@ -119,6 +162,10 @@ fn read(json: &str, whole: bool) {
+             drop_missing(&mut calls, &carrier);
+          }
+          carry(&mut calls, &carrier);
++         drop(calls);
++         if let Some(changed) = watcher() {
++            changed();
++         }
+       },
+       Err(err) => {
+          log::debug!(
+@@ -140,6 +187,9 @@ struct Gone<'a> {
+ pub fn gone(json: &str) {
+    if let Ok(gone) = serde_json::from_str::<Gone>(json) {
+       end(&mut calls(), &gone);
++      if let Some(changed) = watcher() {
++         changed();
++      }
+    }
+ }
+ 
+@@ -186,6 +236,28 @@ fn drop_missing(calls: &mut HashMap<u64, Call>, carrier: &Carrier<'_>) {
+    }
+ }
+ 
++fn hashed(session: &str) -> u64 {
++   let mut hasher = DefaultHasher::new();
++   session.hash(&mut hasher);
++   hasher.finish()
++}
++
++pub(crate) fn signed_in(session: &str) {
++   let session = hashed(session);
++   let mut sessions = SESSIONS.lock().unwrap_or_else(PoisonError::into_inner);
++   if !sessions.contains(&session) {
++      if sessions.len() == MOST_SESSIONS {
++         sessions.pop_front();
++      }
++      sessions.push_back(session);
++   }
++}
++
++fn from_here(call: &Call) -> bool {
++   let sessions = SESSIONS.lock().unwrap_or_else(PoisonError::into_inner);
++   sessions.is_empty() || call.session.is_none_or(|session| sessions.contains(&session))
++}
++
+ fn id(text: Option<&str>) -> Option<u64> {
+    text?.parse().ok()
+ }
+@@ -232,6 +304,10 @@ fn next(
+          .and_then(|call| call.since)
+          .or_else(|| joined(&state.connected_at).filter(|&at| at <= now))
+          .or(seen.filter(|_| known.is_none())),
++      session: state
++         .session_id
++         .map(hashed)
++         .or_else(|| known.and_then(|call| call.session)),
+       now: Person {
+          muted:           state.self_mute == Some(true) || state.mute == Some(true),
+          server_muted:    state.mute == Some(true),
+@@ -268,8 +344,10 @@ pub fn answer(key: &str) -> Option<Option<String>> {
+       return Some(guild.map(|guild| in_server(&calls(), guild)));
+    }
+    if let Some(user) = key.strip_prefix(STATE_KEY) {
+-      let call = user.parse().ok().and_then(|user: u64| calls().get(&user).copied());
+-      return Some(call.map(state));
++      let user = user.parse::<u64>().ok();
++      let call = user.and_then(|user| calls().get(&user).copied());
++      let own = user.is_some() && user == crate::current_user();
++      return Some(call.map(|call| state(call, own && from_here(&call))));
+    }
+    if let Some(user) = key.strip_prefix(STREAM_KEY) {
+       let call = user.parse().ok().and_then(|user: u64| calls().get(&user).copied());
+@@ -297,6 +375,30 @@ pub fn own_channel() -> Option<u64> {
+    calls().get(&user).map(|call| call.channel)
+ }
+ 
++#[must_use]
++pub fn own_room() -> Option<Room> {
++   let user = crate::current_user()?;
++   let calls = calls();
++   let own = calls.get(&user).copied().filter(from_here)?;
++   let people = calls
++      .iter()
++      .filter(|&(&other, call)| other != user && call.channel == own.channel)
++      .map(|(&other, _)| other)
++      .collect();
++   drop(calls);
++   Some(Room {
++      guild: own.guild,
++      channel: own.channel,
++      me: own.now,
++      people,
++   })
++}
++
++#[must_use]
++pub fn channel_of(user: u64) -> Option<u64> {
++   calls().get(&user).map(|call| call.channel)
++}
++
+ pub fn occupied(guild: u64) -> Vec<u64> {
+    let mut channels = calls()
+       .values()
+@@ -328,14 +430,14 @@ fn in_server(calls: &HashMap<u64, Call>, guild: u64) -> String {
+    format!("{{{}}}", people.join(","))
+ }
+ 
+-fn state(call: Call) -> String {
++fn state(call: Call, here: bool) -> String {
+    let guild = call
+       .guild
+       .map(|guild| format!(r#""guild_id":"{guild}","#))
+       .unwrap_or_default();
+    format!(
+-      r#"{{{guild}"channel_id":"{}","muted":{},"deafened":{}}}"#,
+-      call.channel, call.now.muted, call.now.deafened
++      r#"{{{guild}"channel_id":"{}","muted":{},"deafened":{},"camera":{},"streams":{},"here":{here}}}"#,
++      call.channel, call.now.muted, call.now.deafened, call.now.camera, call.now.streams
+    )
+ }
+ 
+diff --git a/crates/sigs/src/locate/muted_badge.rs b/crates/sigs/src/locate/muted_badge.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f3616d299c13bce73c0759937501092813b30653
+--- /dev/null
++++ b/crates/sigs/src/locate/muted_badge.rs
+@@ -0,0 +1,90 @@
++use std::collections::BTreeSet;
++
++use iced_x86::{
++   FlowControl,
++   Mnemonic,
++   OpKind,
++   Register,
++};
++
++use super::{
++   abi::{
++      Abi,
++      Arg::{
++         Ptr,
++         Scalar,
++      },
++   },
++   noise_menu::insns,
++};
++use crate::{
++   Found,
++   index::{
++      Index,
++      Isa,
++   },
++   only,
++};
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct MutedBadge {
++   pub site:  usize,
++   pub muted: usize,
++}
++
++const STILL_MUTED: &[u8] = b"\x48\x39\x51\x08\x0F\x97\xC0\x22\x01\xC3";
++const QUESTION: usize = 0x80;
++const STAGE: u16 = 13;
++const ANSWER: usize = 0x40;
++
++pub fn muted_badge(ix: &Index<'_>) -> Found<MutedBadge> {
++   if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
++      return Err("the voice badge is only known on Windows".to_owned());
++   }
++   let mut found = BTreeSet::new();
++   for leaf in ix.image.find_bytes(STILL_MUTED) {
++      for muted in ix.funcs(ix.call_sites(leaf)).iter() {
++         if muted.size() > QUESTION {
++            continue;
++         }
++         for site in ix.call_sites(muted.start) {
++            if picks_badge(ix, site) {
++               found.insert((site, muted.start));
++            }
++         }
++      }
++   }
++   let (site, muted) = only(
++      found.into_iter().collect(),
++      "the voice badge's question whether a server is muted",
++   )?;
++   Abi::plain(&[Ptr, Scalar]).check(ix, "server muted", muted)?;
++   Ok(MutedBadge { site, muted })
++}
++
++fn picks_badge(ix: &Index<'_>, site: usize) -> bool {
++   let Some(func) = ix.function(site) else {
++      return false;
++   };
++   let stage = insns(ix, func.start, site - func.start).iter().any(|insn| {
++      insn.mnemonic() == Mnemonic::Cmp
++         && insn.op0_kind() == OpKind::Memory
++         && insn.op1_kind() == OpKind::Immediate8to16
++         && insn.immediate16() == STAGE
++   });
++   let after = insns(ix, site, ANSWER);
++   let answer = after
++      .iter()
++      .skip(1)
++      .take_while(|insn| insn.flow_control() == FlowControl::Next)
++      .last();
++   stage
++      && after
++         .first()
++         .is_some_and(|call| call.mnemonic() == Mnemonic::Call)
++      && answer.is_some_and(|insn| {
++         insn.mnemonic() == Mnemonic::Test
++            && insn.op0_register() == Register::AL
++            && insn.op1_register() == Register::AL
++      })
++}
+diff --git a/crates/sigs/src/locate/noise_menu.rs b/crates/sigs/src/locate/noise_menu.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..81f6dd6784bf130d583c767435ea9f0dfb0314b6
+--- /dev/null
++++ b/crates/sigs/src/locate/noise_menu.rs
+@@ -0,0 +1,617 @@
++use iced_x86::{
++   Decoder,
++   DecoderOptions,
++   Instruction,
++   Mnemonic,
++   OpKind,
++   Register,
++};
++
++use super::{
++   abi::{
++      Abi,
++      Arg::{
++         Ptr,
++         Scalar,
++      },
++   },
++   hookable,
++   menu::{
++      self,
++      MessageMenu,
++      SubmenuLayout,
++      imm,
++   },
++   regs_of,
++   stack_arity,
++};
++use crate::{
++   Found,
++   index::{
++      Func,
++      Index,
++      Isa,
++      Op,
++      flow::Val,
++   },
++   only,
++};
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct NoiseMenu {
++   pub items:   usize,
++   pub submenu: usize,
++   pub click:   usize,
++   pub custom:  u8,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct NoiseMode {
++   pub set:     usize,
++   pub mode:    usize,
++   pub changed: u32,
++   pub profile: usize,
++   pub krisp:   KrispCheck,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct KrispCheck {
++   pub session:   usize,
++   pub engine:    usize,
++   pub available: usize,
++   pub release:   usize,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct PanelMenu {
++   pub items:     usize,
++   pub profile:   usize,
++   pub custom:    u8,
++   pub style:     u8,
++   pub click_tag: u64,
++}
++
++const DEEP: usize = 3;
++const FEW: usize = 64;
++const SESSION: usize = 0x80;
++const NEAR: usize = 40;
++const LAST_ARG_FIRST: &[u8] = &[0x48, 0x8B, 0x4C, 0x24, 0x28, 0xE9];
++const ONE_ARG_DOWN: &[u8] = &[0x89, 0xD1, 0x4C, 0x89, 0xC2, 0xE9];
++const WORD: usize = size_of::<u64>();
++const LEAF: usize = 0x30;
++const PROFILES: u8 = 3;
++const FORWARDED: usize = 5;
++
++pub fn noise_menu(ix: &Index<'_>, new: usize) -> Found<NoiseMenu> {
++   if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
++      return Err("the microphone menu is only known on Windows".to_owned());
++   }
++   let row = ix
++      .literal(b"input-profiles")
++      .and(&ix.literal(b"call-input-volume"))
++      .filter(|func| func.calls().contains(&new))
++      .one("the audio menu's rows")?;
++   let items = list(ix, &row)?;
++   let near = ix
++      .funcs(row.calls())
++      .filter(|func| ix.call_sites(func.start).len() <= FEW)
++      .callers();
++   let named = |id: &[u8], what: &str| {
++      let found = near
++         .iter()
++         .filter(|func| spells(func, id))
++         .map(|func| func.start)
++         .collect();
++      only(found, what)
++   };
++   let submenu = named(b"input-profiles", "the audio menu's submenu")?;
++   let click = named(b"voice-settings", "the audio menu's click handler")?;
++   for func in [items, submenu, click] {
++      hookable(ix, func)?;
++   }
++   Abi::sret(&[Scalar, Ptr, Ptr]).check(ix, "audio menu rows", items)?;
++   Abi::sret(&[Scalar, Ptr, Scalar]).check(ix, "audio menu submenu", submenu)?;
++   Abi::plain(&[Scalar, Ptr, Ptr, Ptr]).check(ix, "audio menu click", click)?;
++   let custom = custom(ix, &ix.func(click)?)?;
++   Ok(NoiseMenu {
++      items,
++      submenu,
++      click,
++      custom,
++   })
++}
++
++pub fn noise_mode(ix: &Index<'_>) -> Found<NoiseMode> {
++   if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
++      return Err("the noise suppression setter is only known on Windows".to_owned());
++   }
++   let mode = mode_change(ix)?;
++   let pick = page_pick(ix, mode)?;
++   let (set, profile, session) = voice_actions(ix, &pick)?;
++   let krisp = KrispCheck {
++      session,
++      engine: pick.engine,
++      available: pick.available,
++      release: pick.release,
++   };
++   Abi::plain(&[Ptr, Scalar, Ptr, Ptr]).check(ix, "noise suppression setter", set)?;
++   Abi::plain(&[Scalar, Ptr]).check(ix, "input profile setter", profile)?;
++   session_fits(ix, session)?;
++   Ok(NoiseMode {
++      set,
++      mode,
++      changed: pick.changed,
++      profile,
++      krisp,
++   })
++}
++
++struct PagePick {
++   set_slot:     usize,
++   profile_slot: usize,
++   session_slot: usize,
++   changed:      u32,
++   engine:       usize,
++   available:    usize,
++   release:      usize,
++}
++
++fn page_pick(ix: &Index<'_>, mode: usize) -> Found<PagePick> {
++   let page = ix
++      .literal(b"voice_noise_suppression_setting")
++      .filter(|func| func.loads().contains(&mode))
++      .one("the voice page's change")?;
++   let code = insns(ix, page.start, page.size());
++   let takes = |insn: &Instruction, targets: &[usize]| {
++      insn.mnemonic() == Mnemonic::Lea
++         && insn.is_ip_rel_memory_operand()
++         && usize::try_from(insn.ip_rel_memory_address()).is_ok_and(|at| targets.contains(&at))
++   };
++   let site = |targets: &[usize], what: &str| {
++      let found = (0..code.len()).filter(|&at| takes(&code[at], targets)).collect();
++      only(found, what)
++   };
++   let next_action = |from: usize| {
++      (from..code.len().min(from + NEAR))
++         .find(|&at| is_call(&code[at]) && code[at].op0_kind() == OpKind::Memory)
++   };
++
++   let passes = site(&[mode], "the voice page's noise suppression")?;
++   let set = next_action(passes).ok_or("the voice page sends no noise suppression")?;
++   let changed = code[passes..set]
++      .iter()
++      .find(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.op0_register() == Register::EDX
++            && insn.op1_kind() == OpKind::Immediate32
++      })
++      .map(Instruction::immediate32)
++      .ok_or("the voice page names no changed settings")?;
++
++   let named = site(
++      &ix.text(b"voice_input_profile_setting"),
++      "the voice page's input profile",
++   )?;
++   let profile = next_action(named).ok_or("the voice page sends no input profile")?;
++
++   let test = (passes.saturating_sub(NEAR)..passes)
++      .rev()
++      .find(|&at| {
++         code[at].mnemonic() == Mnemonic::Test
++            && code[at].op0_register() == Register::AL
++            && code[at].op1_register() == Register::AL
++      })
++      .ok_or("the voice page doesn't ask for Krisp")?;
++   let before = (test.saturating_sub(NEAR)..test)
++      .rev()
++      .filter(|&at| is_call(&code[at]))
++      .take(3)
++      .collect::<Vec<_>>();
++   let [available, engine, session] = before[..] else {
++      return Err("the voice page asks for Krisp another way".to_owned());
++   };
++   let release = (test..passes)
++      .find(|&at| is_call(&code[at]))
++      .ok_or("the voice page keeps its voice session")?;
++   let callee = |at: usize| direct(&code[at]).ok_or("the voice page's Krisp check is indirect");
++   let slot = |at: usize| slot_called(&code, at).ok_or("the voice page's actions have no slot");
++   Ok(PagePick {
++      set_slot: slot(set)?,
++      profile_slot: slot(profile)?,
++      session_slot: slot(session)?,
++      changed,
++      engine: callee(engine)?,
++      available: callee(available)?,
++      release: callee(release)?,
++   })
++}
++
++fn voice_actions(ix: &Index<'_>, pick: &PagePick) -> Found<(usize, usize, usize)> {
++   let word = |at: usize| ix.image.read_usize(at);
++   let jumps = |leaf: usize, head: &[u8]| {
++      if ix.image.read(leaf, head.len())? != head {
++         return None;
++      }
++      insns(ix, leaf, LEAF)
++         .iter()
++         .find(|insn| insn.mnemonic() == Mnemonic::Jmp)
++         .and_then(target)
++   };
++   let mut found = ix
++      .image
++      .find_bytes(LAST_ARG_FIRST)
++      .into_iter()
++      .flat_map(|leaf| {
++         ix.pointers_to(leaf)
++            .into_iter()
++            .map(move |entry| (leaf, entry))
++      })
++      .filter_map(|(leaf, entry)| {
++         let table = entry.checked_sub(pick.set_slot)?;
++         let set = jumps(leaf, LAST_ARG_FIRST)?;
++         let profile = jumps(word(table + pick.profile_slot)?, ONE_ARG_DOWN)?;
++         let session = word(table + pick.session_slot)?;
++         (word(table + 2 * WORD) == Some(WORD)).then_some((set, profile, session))
++      })
++      .collect::<Vec<_>>();
++   found.sort_unstable();
++   found.dedup();
++   only(found, "the voice page's actions")
++}
++
++fn session_fits(ix: &Index<'_>, session: usize) -> Found<()> {
++   let func = ix.func(session)?;
++   let code = insns(ix, func.start, func.size());
++   let own = |reg: Register| matches!(reg.full_register(), Register::RSP | Register::RBP);
++   let fits = code
++      .iter()
++      .filter(|insn| {
++         insn.op0_kind() == OpKind::Memory && !is_call(insn) && !own(insn.memory_base())
++      })
++      .all(|insn| {
++         usize::try_from(insn.memory_displacement64())
++            .is_ok_and(|at| at + insn.memory_size().size() <= SESSION)
++      });
++   let alone = code
++      .iter()
++      .take_while(|insn| !is_call(insn))
++      .all(|insn| {
++         (0..insn.op_count()).all(|op| {
++            insn.op_kind(op) != OpKind::Register
++               || insn.op_register(op).full_register() != Register::RDX
++         }) && insn.memory_base() != Register::RDX
++            && insn.memory_index() != Register::RDX
++      });
++   if fits && alone {
++      Ok(())
++   } else {
++      Err("the voice session is of another kind".to_owned())
++   }
++}
++
++fn is_call(insn: &Instruction) -> bool {
++   insn.mnemonic() == Mnemonic::Call
++}
++
++fn target(insn: &Instruction) -> Option<usize> {
++   (insn.op0_kind() == OpKind::NearBranch64)
++      .then(|| usize::try_from(insn.near_branch_target()).ok())
++      .flatten()
++}
++
++fn direct(insn: &Instruction) -> Option<usize> {
++   is_call(insn).then(|| target(insn)).flatten()
++}
++
++fn slot_called(code: &[Instruction], call: usize) -> Option<usize> {
++   let written = |reg: Register, before: usize| {
++      (before.saturating_sub(NEAR)..before).rev().find(|&at| {
++         code[at].mnemonic() == Mnemonic::Mov
++            && code[at].op0_kind() == OpKind::Register
++            && code[at].op0_register() == reg
++      })
++   };
++   let mut at = written(Register::RAX, call)?;
++   if code[at].op1_kind() == OpKind::Register {
++      at = written(code[at].op1_register(), at)?;
++   }
++   let load = &code[at];
++   let on_table = load.op1_kind() == OpKind::Memory
++      && load.memory_index() == Register::None
++      && !load.is_ip_rel_memory_operand()
++      && !matches!(load.memory_base(), Register::RSP | Register::RBP);
++   on_table
++      .then(|| usize::try_from(load.memory_displacement64()).ok())
++      .flatten()
++}
++
++pub fn panel_menu(
++   ix: &Index<'_>,
++   message: &MessageMenu,
++   submenu: &SubmenuLayout,
++   new: usize,
++) -> Found<Option<PanelMenu>> {
++   if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
++      return Ok(None);
++   }
++   let rows = ix
++      .literal(b"voice-settings")
++      .and(&ix.literal(b"spatial-audio"))
++      .filter(|func| !func.calls().contains(&new));
++   if rows.is_empty() {
++      return Ok(None);
++   }
++   let rows = rows.one("the user panel's audio menu")?;
++   if !rows.calls().contains(&message.vec_push.callee())
++      || message.vec_push.size() != message.layout.size
++   {
++      return Err("the user panel's audio menu has rows of another kind".to_owned());
++   }
++   let profile = ix
++      .funcs(rows.calls())
++      .filter(|func| func.calls().contains(&message.props_new))
++      .iter()
++      .filter_map(|func| menu::submenu_made(ix, func))
++      .filter_map(|(layout, vtable)| (layout == *submenu).then_some(vtable))
++      .collect();
++   let profile = only(profile, "the input profile row")?;
++   let list = lists(ix, menu::closure_call(ix, profile)?, message.with_id)?;
++   let custom = custom(ix, &list)?;
++   let style = style(ix, &list)?;
++   let clicks = ix
++      .funcs(list.calls())
++      .filter(|func| func.calls().contains(&message.props_new))
++      .iter()
++      .filter_map(|func| menu::action_made(func, &message.layout))
++      .collect();
++   let (click_tag, click) = only(clicks, "the input profile's choices")?;
++   sets_profile(ix, menu::closure_call(ix, click)?)?;
++
++   hookable(ix, rows.start)?;
++   if stack_arity(ix, &rows).is_some_and(|args| args > FORWARDED) {
++      return Err("the user panel's audio menu takes more arguments".to_owned());
++   }
++   if !takes_half(ix, &rows, Register::RDX) {
++      return Err("the user panel's audio menu takes no small kind".to_owned());
++   }
++   Abi::sret(&[Ptr, Ptr, Ptr]).check(ix, "panel menu rows", rows.start)?;
++   Ok(Some(PanelMenu {
++      items: rows.start,
++      profile,
++      custom,
++      style,
++      click_tag,
++   }))
++}
++
++fn takes_half(ix: &Index<'_>, func: &Func<'_>, arg: Register) -> bool {
++   insns(ix, func.start, func.size())
++      .iter()
++      .take_while(|insn| insn.mnemonic() != Mnemonic::Call)
++      .find(|insn| {
++         (0..insn.op_count()).any(|op| {
++            insn.op_kind(op) == OpKind::Register && insn.op_register(op).full_register() == arg
++         }) || insn.memory_base() == arg
++            || insn.memory_index() == arg
++      })
++      .is_some_and(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.op0_kind() == OpKind::Register
++            && insn.op0_register().full_register() != arg
++            && insn.op1_register().size() <= size_of::<u32>()
++      })
++}
++
++fn lists<'ix>(ix: &'ix Index<'ix>, build: usize, with_id: usize) -> Found<Func<'ix>> {
++   let mut at = ix.func(build)?;
++   for _ in 0..DEEP {
++      if at.calls().contains(&with_id) {
++         return Ok(at);
++      }
++      let below = ix
++         .funcs(at.calls())
++         .filter(|func| func.start != at.start && reaches(ix, func, with_id));
++      at = ix.func(below.one("the input profile's list")?.start)?;
++   }
++   Err("the input profile's rows were not found".to_owned())
++}
++
++fn reaches(ix: &Index<'_>, func: &Func<'_>, target: usize) -> bool {
++   let calls = func.calls();
++   calls.contains(&target)
++      || calls
++         .iter()
++         .filter_map(|&callee| ix.func(callee).ok())
++         .any(|below| below.calls().contains(&target))
++}
++
++fn custom(ix: &Index<'_>, list: &Func<'_>) -> Found<u8> {
++   let loads = list.loads();
++   let near = |texts: usize, index: usize| {
++      let word = ix.image.read(texts + index * size_of::<i32>(), size_of::<i32>())?;
++      let offset = isize::try_from(i32::from_le_bytes(word.try_into().ok()?)).ok()?;
++      texts.checked_add_signed(offset)
++   };
++   let is_custom = |lens: usize, texts: usize, at: u8| -> Option<bool> {
++      let index = usize::from(at);
++      let len = usize::from(*ix.image.read(lens + index, 1)?.first()?);
++      let names = |text: Option<usize>| {
++         text.and_then(|text| ix.image.read(text, len)) == Some(b"custom".as_slice())
++      };
++      Some(names(near(texts, index)) || names(ix.image.read_usize(texts + index * WORD)))
++   };
++   let found = loads
++      .iter()
++      .flat_map(|&lens| loads.iter().map(move |&texts| (lens, texts)))
++      .filter(|(lens, texts)| lens != texts)
++      .flat_map(|(lens, texts)| (0..PROFILES).map(move |at| (lens, texts, at)))
++      .filter(|&(lens, texts, at)| is_custom(lens, texts, at) == Some(true))
++      .map(|(.., at)| at)
++      .collect();
++   only(found, "the custom input profile")
++}
++
++fn style(ix: &Index<'_>, list: &Func<'_>) -> Found<u8> {
++   let found = insns(ix, list.start, list.size())
++      .iter()
++      .filter(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.op0_register() == Register::R8L
++            && insn.op1_kind() == OpKind::Immediate8
++      })
++      .map(Instruction::immediate8)
++      .collect();
++   only(found, "the input profile's row style")
++}
++
++fn sets_profile(ix: &Index<'_>, click: usize) -> Found<()> {
++   let click = ix.func(click)?;
++   let steps = click.steps();
++   let regs = regs_of(ix, &steps);
++   let second = ix.isa.arg(1).ok_or("no argument registers")?;
++   let stack = |at: usize, reg: u8| {
++      match regs[at][usize::from(reg)] {
++         Val::Stack(slot) => Some(slot),
++         _ => None,
++      }
++   };
++   let (at, set) = steps
++      .iter()
++      .enumerate()
++      .find_map(|(at, step)| {
++         match step.op {
++            Op::Call(callee) => Some((at, callee)),
++            _ => None,
++         }
++      })
++      .ok_or("the input profile's click calls nothing")?;
++   let lent = stack(at, second).ok_or("the input profile's click lends no choice")?;
++   let one_byte = steps[..at].iter().enumerate().any(|(index, step)| {
++      matches!(step.op, Op::Store { base, offset, size: 1, .. }
++         if stack(index, base).is_some_and(|slot| slot + offset == lent))
++   });
++   let voice = ix
++      .literal(b"discord_desktop_voice::voice::VoiceUi")
++      .iter()
++      .any(|func| func.start == set);
++   if !one_byte || !voice {
++      return Err("the input profile's click changes something else".to_owned());
++   }
++   Ok(())
++}
++
++fn list(ix: &Index<'_>, row: &Func<'_>) -> Found<usize> {
++   let mut level = vec![row.start];
++   for _ in 0..DEEP {
++      let above = ix
++         .funcs(level.iter().flat_map(|&start| ix.call_sites(start)))
++         .iter()
++         .map(|func| func.start)
++         .filter(|start| !level.contains(start))
++         .collect::<Vec<_>>();
++      let asked = |start: usize| {
++         ix.func(start).is_ok_and(|func| {
++            func
++               .callers()
++               .iter()
++               .any(|caller| !ix.pointers_to(caller.start).is_empty())
++         })
++      };
++      let found = above.iter().copied().filter(|&start| asked(start)).collect::<Vec<_>>();
++      if !found.is_empty() {
++         return only(found, "the audio menu's list");
++      }
++      level = above;
++   }
++   Err("no menu asks for the audio menu's rows".to_owned())
++}
++
++fn spells(func: &Func<'_>, id: &[u8]) -> bool {
++   let word = |at: usize| {
++      id.get(at..at + WORD)
++         .and_then(|bytes| bytes.try_into().ok())
++         .map(u64::from_le_bytes)
++   };
++   let (Some(first), Some(last)) = (word(0), id.len().checked_sub(WORD).and_then(word)) else {
++      return false;
++   };
++   let steps = func.steps();
++   [first, last]
++      .iter()
++      .all(|&word| steps.iter().any(|step| imm(step.op) == Some(word)))
++}
++
++fn mode_change(ix: &Index<'_>) -> Found<usize> {
++   let mut found = ix
++      .literal(b"voice_noise_suppression_setting")
++      .iter()
++      .flat_map(Func::loads)
++      .filter(|&vtable| {
++         let word = |slot: usize| ix.image.read_usize(vtable + slot * WORD);
++         (word(0), word(1), word(2)) == (Some(0), Some(1), Some(1))
++            && word(3).is_some_and(|call| changes_mode(ix, call))
++      })
++      .collect::<Vec<_>>();
++   found.sort_unstable();
++   found.dedup();
++   only(found, "the noise suppression change")
++}
++
++pub(super) fn insns(ix: &Index<'_>, at: usize, most: usize) -> Vec<Instruction> {
++   ix.image.read(at, most).map_or_else(Vec::new, |code| {
++      Decoder::with_ip(64, code, at as u64, DecoderOptions::NONE)
++         .into_iter()
++         .collect()
++   })
++}
++
++fn changes_mode(ix: &Index<'_>, call: usize) -> bool {
++   const HEAD: usize = 7;
++   let head = insns(ix, call, HEAD);
++   let [load, jump] = head[..] else { return false };
++   let reads = load.mnemonic() == Mnemonic::Mov
++      && load.op0_register() == Register::CL
++      && load.op1_kind() == OpKind::Memory
++      && load.memory_base() == Register::RCX
++      && load.memory_displacement64() == 0;
++   if !reads || jump.mnemonic() != Mnemonic::Jmp || jump.op0_kind() != OpKind::NearBranch64 {
++      return false;
++   }
++   let Some(func) = usize::try_from(jump.near_branch_target())
++      .ok()
++      .and_then(|at| ix.function(at))
++   else {
++      return false;
++   };
++   let body = insns(ix, func.start, func.size());
++   let stores = body
++      .iter()
++      .filter(|insn| {
++         insn.mnemonic() == Mnemonic::Mov
++            && insn.op0_kind() == OpKind::Memory
++            && insn.op1_register().size() == 1
++      })
++      .map(Instruction::memory_displacement64)
++      .collect::<Vec<_>>();
++   let [krisp, standard] = stores[..] else { return false };
++   let [flags] = func.calls()[..] else { return false };
++   standard == krisp + 1 && is_order(ix, flags)
++}
++
++fn is_order(ix: &Index<'_>, flags: usize) -> bool {
++   let body = insns(ix, flags, LEAF);
++   let mut tests = body
++      .iter()
++      .take_while(|insn| insn.mnemonic() != Mnemonic::Ret)
++      .filter(|insn| matches!(insn.mnemonic(), Mnemonic::Test | Mnemonic::Cmp));
++   let (Some(krisp), Some(standard), None) = (tests.next(), tests.next(), tests.next()) else {
++      return false;
++   };
++   krisp.mnemonic() == Mnemonic::Test
++      && krisp.op0_register() == Register::DL
++      && krisp.op1_register() == Register::DL
++      && standard.mnemonic() == Mnemonic::Cmp
++      && standard.op0_register() == Register::DL
++      && standard.op1_kind() == OpKind::Immediate8
++      && standard.immediate8() == 1
++}
+diff --git a/plugins/voice-indicator/src/lib.rs b/plugins/voice-indicator/src/lib.rs
+index 5b47124f9bad38836d949f4ec289be8fd46a66a0..1ae1a2fb9e6e3b6eab2d55ee8f5b3336da5f7aaf 100644
+--- a/plugins/voice-indicator/src/lib.rs
++++ b/plugins/voice-indicator/src/lib.rs
+@@ -67,7 +67,7 @@ struct Options {
+    #[setting(
+       key = "memberList",
+       title = "Show in the member list",
+-      description = "Next to each member's name, and in the DM list",
++      description = "Next to each name, also in the DM list and on the Friends page",
+       default = true
+    )]
+    member_list:     bool,

@@ -404,6 +404,11 @@ pub fn moves(bytes: &[u8]) -> bool {
     sniff(bytes).is_some_and(|kind| timeline(bytes, kind).is_some())
 }
 
+#[must_use]
+pub fn frames(bytes: &[u8], kind: Kind) -> Option<usize> {
+    timeline(bytes, kind).map(|timeline| timeline.delays.len())
+}
+
 fn timeline(bytes: &[u8], kind: Kind) -> Option<anim::Timeline> {
     catch_unwind(AssertUnwindSafe(|| anim::timeline(bytes, kind)))
         .ok()
@@ -1241,6 +1246,11 @@ fn strip_of(bytes: &[u8]) -> Option<Strip> {
         && u64::from(strip.columns) * u64::from(strip.cell.0 + 2) <= u64::from(sheet_w)
         && u64::from(rows) * u64::from(strip.cell.1 + 2) <= u64::from(sheet_h);
     (fits && (2..=MAX_FRAMES).contains(&count)).then_some(strip)
+}
+
+#[must_use]
+pub fn picture_png(rgb: &[u8], size: (u32, u32)) -> Option<Vec<u8>> {
+    rgb_png(rgb, size, Compression::Balanced)
 }
 
 pub(crate) fn rgb_png(

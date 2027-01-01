@@ -74,6 +74,11 @@ pub struct BuildArgs {
         help = "Discord channels whose newest build this release has to support"
     )]
     pub channel: Vec<DiscordChannel>,
+    #[arg(
+        long,
+        help = "What is new, one line for each point, shown once after the update"
+    )]
+    pub notes: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -219,6 +224,7 @@ fn built(
             version: args.next.version.clone(),
             serial: args.next.serial,
             downgrade_from: Vec::new(),
+            notes: args.notes.clone(),
             add_key: Vec::new(),
             revoke_key: Vec::new(),
             discord_build: builds,
@@ -462,6 +468,7 @@ fn build_test(args: &TestArgs) -> Result<(), XtaskError> {
             version: Version::parse(&version).map_err(|err| fail(err.to_string()))?,
             serial: 1,
             downgrade_from: Vec::new(),
+            notes: None,
             add_key: Vec::new(),
             revoke_key: Vec::new(),
             discord_build: Vec::new(),

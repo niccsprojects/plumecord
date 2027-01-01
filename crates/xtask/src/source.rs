@@ -88,6 +88,7 @@ pub fn source_text(
          \n\
          Plumecord's own plugins\n\
          \x20 modules.json\n\
+         \x20 news.json, only in versions with notes\n\
          {}\
          \n\
          Under their own licences, see THIRD-PARTY.txt\n\

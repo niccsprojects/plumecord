@@ -218,7 +218,12 @@ fn sessions(list: &[Json]) -> (Vec<String>, Clients) {
 
 pub fn settings() -> Vec<Spec> {
     [
-        (LISTS, "Lists", "Member list and DM list", true),
+        (
+            LISTS,
+            "Lists",
+            "Member and DM list and the Friends page",
+            true,
+        ),
         (PROFILES, "Profiles", "Next to the name", true),
         (MESSAGES, "Messages", "Next to the author's name", true),
         (SHOW_BOTS, "Bots", "Icons on bots too", false),

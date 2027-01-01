@@ -1,23 +1,31 @@
+mod counts;
+mod dms;
 mod folders;
 mod hide;
 mod icons;
+mod names;
 mod nodes;
+mod tally;
+mod words;
 
 use std::cell::RefCell;
 
 use exports::sunbird::plugin::ui_handler::Event as UiEvent;
 use plumecord_sdk::{Status, Switchboard, ToggleSet, Unavailable};
+use sunbird::plugin::discord::Request;
+use sunbird::plugin::entities::Body;
 use sunbird::plugin::gateway::Payload;
 use sunbird::plugin::settings::{Spec, Value};
 use sunbird::plugin::tweaks::{Held as Switch, take};
 use sunbird::plugin::types::Place;
-use sunbird::plugin::ui::{Action, MenuTarget};
+use sunbird::plugin::ui::{Action, MenuTarget, Rendered};
 
 include!(concat!(env!("OUT_DIR"), "/module.rs"));
 
 plumecord_sdk::fields!(crate::sunbird::plugin);
 plumecord_sdk::json!(crate::sunbird::plugin);
 plumecord_sdk::parts!(crate::sunbird::plugin);
+plumecord_sdk::relationships!(crate::sunbird::plugin);
 plumecord_sdk::rows!(crate::sunbird::plugin);
 
 plumecord_sdk::tags! {
@@ -39,6 +47,27 @@ plumecord_sdk::tags! {
         IconTyped,
         IconGone,
         IconDone,
+        Peek,
+        Unanswered,
+        LookUp,
+        Minute,
+        Said,
+        Edited,
+        Deleted,
+        Opened,
+        SignedIn,
+        Blocked,
+        Leave,
+        Mark,
+        Count,
+        CountSaid,
+        CountDeleted,
+        CountRead,
+        CountNewest,
+        CountPeople,
+        CountReady,
+        KeepName,
+        CleanName,
         ..Pick
     }
 }
@@ -104,6 +133,7 @@ const FOLDERS: [Part; 7] = [
 ];
 
 const PLAIN_ICONS: &str = "plain-folder-icons";
+const MEMBER_LIST: &str = "resize-member-list";
 const NOT_HERE: &str = "Not in this Discord version yet";
 
 #[derive(Default)]
@@ -118,8 +148,10 @@ enum Slot {
 enum Held {
     Parts,
     Plain(Switch),
+    MemberList(Switch),
     Hiding(hide::Hooks),
     Icons(Action),
+    Counts(counts::Counts),
 }
 
 thread_local! {
@@ -135,6 +167,9 @@ fn settings(missing: [bool; FOLDERS.len()]) -> Vec<Spec> {
             let about = if missing { NOT_HERE } else { part.about };
             fields::switch(part.key, part.title, about, part.on)
         })
+        .chain(dms::settings())
+        .chain(counts::settings())
+        .chain(names::settings())
         .collect()
 }
 
@@ -146,15 +181,32 @@ fn is_on(toggle: Toggle) -> bool {
     SWITCHBOARD.with_borrow(|switchboard| switchboard.is_on(toggle))
 }
 
+fn counts(use_them: impl FnOnce(&counts::Counts)) {
+    SWITCHBOARD.with_borrow(|switchboard| {
+        if let Some(Held::Counts(counts)) = switchboard.held(Toggle::UnreadCountBadge) {
+            use_them(counts);
+        }
+    });
+}
+
 fn enable(toggle: Toggle) -> Result<Held, Unavailable> {
     match toggle {
         Toggle::PlainFolderIcon => take(PLAIN_ICONS).map(Held::Plain).map_err(|_| {
             "The folder icons were not found in this Discord version, so they stay as they are"
                 .into()
         }),
+        Toggle::ResizeMemberList => take(MEMBER_LIST).map(Held::MemberList).map_err(|_| {
+            "The member list's edge was not found in this Discord version, so its width stays"
+                .into()
+        }),
         Toggle::BetterFolders => Ok(Held::Parts),
         Toggle::HideServers => hide::hooks().map(Held::Hiding).map_err(Unavailable),
         Toggle::CustomFolderIcons => icons::menu_row().map(Held::Icons).map_err(Unavailable),
+        Toggle::UnreadCountBadge => counts::hooks().map(Held::Counts).map_err(Unavailable),
+        Toggle::CleanChannelName => names::found().map(|()| Held::Parts).map_err(Unavailable),
+        Toggle::MessagePeek | Toggle::Ghosted => {
+            dms::row().map(|()| Held::Parts).map_err(Unavailable)
+        }
     }
 }
 
@@ -200,6 +252,11 @@ fn sync() -> Status {
     } else {
         icons::stop();
     }
+    if !is_on(Toggle::UnreadCountBadge) {
+        counts::forget();
+    }
+    names::sync(is_on(Toggle::CleanChannelName));
+    dms::sync();
     status
 }
 
@@ -218,6 +275,7 @@ module! {
         async fn setting_changed(_key: String, _value: Value) {
             let was = is_on(Toggle::HideServers);
             host::report(&sync());
+            counts(counts::Counts::redraw);
             if !was {
                 hide::refresh().await;
             }
@@ -226,18 +284,74 @@ module! {
         async fn account_switched(_user: u64) {
             hide::close();
             icons::close();
+            dms::switched();
+            counts::switched();
             host::report(&sync());
             hide::refresh().await;
         }
 
         async fn gateway_event(tag: Hook, payload: &Payload) {
-            hide::heard(tag, payload).await;
+            match tag {
+                Hook::Said
+                | Hook::Edited
+                | Hook::Deleted
+                | Hook::Opened
+                | Hook::SignedIn
+                | Hook::Blocked => dms::heard(tag, payload).await,
+                Hook::CountSaid
+                | Hook::CountDeleted
+                | Hook::CountRead
+                | Hook::CountNewest
+                | Hook::CountPeople
+                | Hook::CountReady => counts::heard(tag, payload),
+                _ => hide::heard(tag, payload).await,
+            }
+        }
+
+        fn render(tag: Hook, id: u64) -> Option<Rendered> {
+            if tag == Hook::Count {
+                return counts::render(id);
+            }
+            dms::render(tag, id)
+        }
+
+        async fn discord_response(tag: Hook, request: Request, status: u16, _body: &Body) {
+            if tag == Hook::CountRead {
+                counts::own_request(&request, status);
+            }
+        }
+
+        async fn deferred(tag: Hook, id: u64) {
+            match tag {
+                Hook::LookUp => dms::load().await,
+                Hook::Minute => dms::minute(id).await,
+                Hook::Count => {
+                    counts::gather().await;
+                    counts(counts::Counts::redraw_changed);
+                }
+                Hook::CountReady if is_on(Toggle::UnreadCountBadge) => {
+                    if counts::learn(id).await {
+                        counts(counts::Counts::redraw);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        fn menu_action_visible(tag: Hook, _target: MenuTarget, id: u64) -> bool {
+            match tag {
+                Hook::KeepName | Hook::CleanName => names::row_shown(tag, id),
+                _ => dms::row_shown(tag, id),
+            }
         }
 
         async fn menu_action(tag: Hook, _child: Option<u32>, _target: MenuTarget, id: u64) {
             match tag {
                 Hook::HideServer => hide::hide(hide::Place::Server(id)).await,
                 Hook::HideFolder => hide::hide(hide::Place::Folder(id)).await,
+                Hook::Leave => dms::skip(id, true),
+                Hook::Mark => dms::skip(id, false),
+                Hook::KeepName | Hook::CleanName => names::keep(id, tag == Hook::KeepName),
                 Hook::FolderIcon => {
                     hide::close();
                     icons::open(id).await;

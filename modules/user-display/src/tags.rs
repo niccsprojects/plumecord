@@ -1,9 +1,12 @@
 use std::cell::RefCell;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use plumecord_sdk::Overwrite;
 use sunbird_sdk::Decoration;
 
+use crate::chat_marks::{self, Named};
 use crate::fields::{self, switch};
 use crate::host::hold;
 use crate::json::{flag, items, unsigned};
@@ -47,6 +50,10 @@ const PEOPLE: &str = "SELECT asked.value, json_extract(CAST(m.v AS TEXT), '$.rol
     json_extract(CAST(u.v AS TEXT), '$.bot') FROM json_each(?2) asked \
     LEFT JOIN members m ON m.k = ?1 || ':' || printf('%020d', asked.value) \
     LEFT JOIN users u ON u.k = printf('%020d', asked.value)";
+const FLAGS: &str = "SELECT k, json_extract(CAST(v AS TEXT), '$.public_flags') FROM users \
+    WHERE k IN (SELECT printf('%020d', value) FROM json_each(?1))";
+const BADGES_FIRST: i32 = 1;
+const ROLES_NEXT: i32 = 2;
 
 const EVENTS: [(Hook, &str); 13] = [
     (Hook::TagNote, "MESSAGE_CREATE"),
@@ -155,30 +162,46 @@ struct Note {
     bot: bool,
     webhook: bool,
     followed: bool,
+    flags: Option<u64>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
+enum Shown {
+    Tag(Tag),
+    Role(Rc<Named>, bool),
+    Badges(u64),
+}
+
+#[derive(Clone, PartialEq, Eq)]
 enum Answer {
     Wait,
-    Known(Option<Tag>),
+    Known(Option<Shown>),
+}
+
+impl Answer {
+    const NOTHING: Self = Self::Known(None);
 }
 
 #[derive(Default)]
 struct State {
     look: Option<Look>,
+    roles: Option<chat_marks::Look>,
     decorators: Vec<(Hook, Decorator)>,
     say_bot: Option<Switch>,
     no_app: Option<Switch>,
     events: Vec<Subscription>,
     rooms: HashMap<u64, Option<Room>>,
     servers: HashMap<u64, Server>,
+    named: HashMap<u64, Rc<Named>>,
     people: HashMap<(u64, u64), Person>,
+    flags: HashMap<u64, u64>,
     notes: HashMap<u64, Option<Note>>,
     drawn: HashMap<(Hook, u64), Answer>,
     open: Option<u64>,
     ask_notes: HashSet<u64>,
     ask_rooms: HashSet<u64>,
     ask_people: HashSet<(u64, u64)>,
+    ask_flags: HashSet<u64>,
     asking: bool,
 }
 
@@ -190,11 +213,14 @@ impl State {
     fn forget(&mut self) {
         self.rooms.clear();
         self.servers.clear();
+        self.named.clear();
         self.people.clear();
+        self.flags.clear();
         self.notes.clear();
         self.ask_notes.clear();
         self.ask_rooms.clear();
         self.ask_people.clear();
+        self.ask_flags.clear();
         self.refresh(|_, _| true);
     }
 
@@ -204,62 +230,123 @@ impl State {
         }
     }
 
-    fn answer(&mut self, hook: Hook, id: u64) -> Answer {
-        let chat = hook == Hook::TagMessages;
-        let note = if chat {
-            match self.notes.get(&id) {
-                Some(Some(note)) => Some(*note),
-                Some(None) => return Answer::Known(None),
-                None => {
-                    self.ask_notes.insert(id);
-                    self.ask();
-                    return Answer::Wait;
-                }
+    fn noted(&mut self, id: u64) -> Result<Note, Answer> {
+        match self.notes.get(&id) {
+            Some(Some(note)) => Ok(*note),
+            Some(None) => Err(Answer::NOTHING),
+            None => {
+                self.ask_notes.insert(id);
+                self.ask();
+                Err(Answer::Wait)
             }
-        } else {
-            None
+        }
+    }
+
+    fn answer(&mut self, hook: Hook, id: u64) -> Answer {
+        match hook {
+            Hook::ChatRoles => self.role_of(id),
+            Hook::ChatBadges => self.badges_of(id),
+            _ => self.tag_of(hook, id),
+        }
+        .unwrap_or_else(|answer| answer)
+    }
+
+    fn badges_of(&mut self, id: u64) -> Result<Answer, Answer> {
+        let note = self.noted(id)?;
+        if note.webhook {
+            return Ok(Answer::NOTHING);
+        }
+        let Some(flags) = note.flags.or_else(|| self.flags.get(&note.author).copied()) else {
+            self.ask_flags.insert(note.author);
+            self.ask();
+            return Ok(Answer::Wait);
         };
+        let known = chat_marks::known(flags);
+        Ok(Answer::Known((known != 0).then_some(Shown::Badges(known))))
+    }
+
+    fn role_of(&mut self, id: u64) -> Result<Answer, Answer> {
+        let note = self.noted(id)?;
+        let Some(look) = &self.roles else {
+            return Ok(Answer::NOTHING);
+        };
+        if note.webhook || note.author == CLYDE || note.bot && !look.bots {
+            return Ok(Answer::NOTHING);
+        }
+        let guild = match self.rooms.get(&note.channel) {
+            Some(Some(room)) => room.guild,
+            Some(None) => return Ok(Answer::NOTHING),
+            None => {
+                self.ask_rooms.insert(note.channel);
+                self.ask();
+                return Ok(Answer::Wait);
+            }
+        };
+        let Some(person) = self.people.get(&(guild, note.author)) else {
+            self.ask_people.insert((guild, note.author));
+            self.ask();
+            return Ok(Answer::Wait);
+        };
+        if person.bot && !look.bots {
+            return Ok(Answer::NOTHING);
+        }
+        let highest = person
+            .roles
+            .iter()
+            .filter(|&&role| role != guild && !look.hides(role))
+            .filter_map(|role| self.named.get(role))
+            .max_by_key(|role| role.rank());
+        Ok(Answer::Known(
+            highest.map(|role| Shown::Role(Rc::clone(role), look.colored)),
+        ))
+    }
+
+    fn tag_of(&mut self, hook: Hook, id: u64) -> Result<Answer, Answer> {
+        let chat = hook == Hook::TagMessages;
+        let note = if chat { Some(self.noted(id)?) } else { None };
         let Some(look) = &self.look else {
-            return Answer::Known(None);
+            return Ok(Answer::NOTHING);
         };
         let user = note.map_or(id, |note| note.author);
         if let Some(note) = note {
             if note.webhook {
                 let shown = (look.followed || !note.followed) && look.shows(Tag::Webhook, true);
-                return Answer::Known(shown.then_some(Tag::Webhook));
+                return Ok(Answer::Known(shown.then_some(Shown::Tag(Tag::Webhook))));
             }
             if user == CLYDE || look.skips(note.bot) {
-                return Answer::Known(None);
+                return Ok(Answer::NOTHING);
             }
         }
         let Some(channel) = note.map_or(self.open, |note| Some(note.channel)) else {
-            return Answer::Known(None);
+            return Ok(Answer::NOTHING);
         };
         let room = match self.rooms.get(&channel) {
             Some(Some(room)) => room,
-            Some(None) => return Answer::Known(None),
+            Some(None) => return Ok(Answer::NOTHING),
             None => {
                 self.ask_rooms.insert(channel);
                 self.ask();
-                return Answer::Wait;
+                return Ok(Answer::Wait);
             }
         };
         let Some(server) = self.servers.get(&room.guild) else {
-            return Answer::Known(None);
+            return Ok(Answer::NOTHING);
         };
         if server.owner == Some(user) {
-            return Answer::Known(look.shows(Tag::Owner, chat).then_some(Tag::Owner));
+            let shown = look.shows(Tag::Owner, chat);
+            return Ok(Answer::Known(shown.then_some(Shown::Tag(Tag::Owner))));
         }
         let Some(person) = self.people.get(&(room.guild, user)) else {
             self.ask_people.insert((room.guild, user));
             self.ask();
-            return Answer::Wait;
+            return Ok(Answer::Wait);
         };
         if look.skips(person.bot) {
-            return Answer::Known(None);
+            return Ok(Answer::NOTHING);
         }
         let permissions = server.permissions(room.guild, user, &person.roles, &room.overwrites);
-        Answer::Known(earned(permissions, |tag| look.shows(tag, chat)))
+        let tag = earned(permissions, |tag| look.shows(tag, chat));
+        Ok(Answer::Known(tag.map(Shown::Tag)))
     }
 
     fn redraw(&self, hook: Hook, id: u64) {
@@ -273,7 +360,7 @@ impl State {
             .drawn
             .iter()
             .filter(|&(&place, _)| touches(self, place))
-            .map(|(&place, &answer)| (place, answer))
+            .map(|(&place, answer)| (place, answer.clone()))
             .collect::<Vec<_>>();
         for ((hook, id), before) in drawn {
             let after = self.answer(hook, id);
@@ -293,7 +380,7 @@ impl State {
             return;
         }
         self.refresh(|state, (hook, id)| {
-            if hook == Hook::TagMessages {
+            if in_chat(hook) {
                 matches!(state.notes.get(&id), Some(Some(note)) if users.contains(&note.author))
             } else {
                 users.contains(&id)
@@ -344,8 +431,10 @@ impl State {
         };
         if let Some(role) = json.get("role") {
             server.roles.extend(role_of(&role));
+            self.named.extend(Named::read(&role));
         } else if let Some(gone) = unsigned(json, "role_id") {
             server.roles.remove(&gone);
+            self.named.remove(&gone);
         }
         self.refresh(|_, _| true);
     }
@@ -364,6 +453,7 @@ impl State {
         let roles = items(json, "roles");
         if !roles.is_empty() {
             server.roles = roles.iter().filter_map(role_of).collect();
+            self.named.extend(roles.iter().filter_map(Named::read));
         }
         self.refresh(|_, _| true);
     }
@@ -413,6 +503,10 @@ impl State {
     }
 }
 
+const fn in_chat(hook: Hook) -> bool {
+    matches!(hook, Hook::TagMessages | Hook::ChatRoles | Hook::ChatBadges)
+}
+
 fn ids(list: &Json) -> Vec<u64> {
     list.items().iter().filter_map(Json::unsigned).collect()
 }
@@ -450,6 +544,7 @@ fn note(message: &Json) -> Option<Note> {
         channel: unsigned(message, "channel_id")?,
         author: id,
         bot: flag(&author, "bot"),
+        flags: unsigned(&author, "public_flags"),
         webhook,
         followed: unsigned(message, "type") == Some(PLAIN_MESSAGE)
             && message
@@ -478,7 +573,7 @@ fn placed(key: &str) -> Option<(u64, u64)> {
     Some((guild.parse().ok()?, channel.parse().ok()?))
 }
 
-fn room(row: &[Cell]) -> Option<(Room, Server)> {
+fn room(row: &[Cell]) -> Option<(Room, Server, Vec<Json>)> {
     let (Cell::Text(own), Cell::Text(ruled)) = (row.first()?, row.get(2)?) else {
         return None;
     };
@@ -501,6 +596,7 @@ fn room(row: &[Cell]) -> Option<(Room, Server)> {
             owner: number(row, 3),
             roles: roles.iter().filter_map(role_of).collect(),
         },
+        roles,
     ))
 }
 
@@ -529,8 +625,11 @@ async fn load_rooms(asked: Vec<u64>) {
         let rows = read(ROOM, vec![format!("{channel:020}")]).await;
         let found = rows.first().and_then(|row| room(row));
         STATE.with_borrow_mut(|state| {
-            let room = found.map(|(room, server)| {
-                state.servers.entry(room.guild).or_insert(server);
+            let room = found.map(|(room, server, roles)| {
+                if let Entry::Vacant(free) = state.servers.entry(room.guild) {
+                    free.insert(server);
+                    state.named.extend(roles.iter().filter_map(Named::read));
+                }
                 room
             });
             state.rooms.insert(channel, room);
@@ -564,8 +663,31 @@ async fn load_people(asked: Vec<(u64, u64)>) {
     }
 }
 
+async fn load_flags(asked: Vec<u64>) {
+    let rows = read(FLAGS, vec![asked.to_json()]).await;
+    STATE.with_borrow_mut(|state| {
+        if state.flags.len() >= MOST_PEOPLE {
+            state.flags.clear();
+        }
+        for user in asked {
+            let row = rows.iter().find(|row| number(row, 0) == Some(user));
+            let flags = row.and_then(|row| number(row, 1)).unwrap_or_default();
+            state.flags.insert(user, flags);
+        }
+    });
+}
+
 pub async fn ask() {
     loop {
+        let flags = STATE.with_borrow_mut(|state| {
+            let asked: Vec<u64> = state.ask_flags.iter().copied().take(MOST_ASKED).collect();
+            state.ask_flags.retain(|user| !asked.contains(user));
+            asked
+        });
+        let more = !flags.is_empty();
+        if more {
+            load_flags(flags).await;
+        }
         let (notes, rooms, people) = STATE.with_borrow_mut(|state| {
             let notes = state.ask_notes.iter().copied().take(MOST_ASKED).collect();
             let people = state.ask_people.iter().copied().take(MOST_ASKED).collect();
@@ -573,10 +695,11 @@ pub async fn ask() {
                 (notes, state.ask_rooms.drain().collect(), people);
             state.ask_notes.retain(|id| !asked.0.contains(id));
             state.ask_people.retain(|person| !asked.2.contains(person));
-            state.asking = !(asked.0.is_empty() && asked.1.is_empty() && asked.2.is_empty());
+            state.asking =
+                more || !(asked.0.is_empty() && asked.1.is_empty() && asked.2.is_empty());
             asked
         });
-        if notes.is_empty() && rooms.is_empty() && people.is_empty() {
+        if !more && notes.is_empty() && rooms.is_empty() && people.is_empty() {
             return;
         }
         load_notes(notes).await;
@@ -625,6 +748,58 @@ pub fn settings() -> Vec<Spec> {
     specs
 }
 
+fn watch(places: &[(Hook, &str, i32)]) -> Result<(), String> {
+    let mut missing = "";
+    let decorators = places
+        .iter()
+        .filter_map(|&(hook, place, priority)| {
+            decorate(hook.into(), place, priority)
+                .inspect_err(|err| {
+                    write(
+                        Level::Warn,
+                        &format!("beside names: none at {place}: {err:?}"),
+                    );
+                    missing = err.name();
+                })
+                .ok()
+                .map(|decorator| (hook, decorator))
+        })
+        .collect::<Vec<_>>();
+    if decorators.is_empty() {
+        return Err(format!(
+            "the names in messages were not found in this Discord version ({missing})"
+        ));
+    }
+    let events = STATE
+        .with_borrow(|state| state.events.is_empty())
+        .then(|| follow(&EVENTS, "beside names"));
+    STATE.with_borrow_mut(|state| {
+        state.decorators.extend(decorators);
+        state.events.extend(events.into_iter().flatten());
+    });
+    Ok(())
+}
+
+pub fn enable_roles() -> Result<(), String> {
+    watch(&[(
+        Hook::ChatRoles,
+        Decoration::MessageHeader.name(),
+        ROLES_NEXT,
+    )])
+}
+
+pub fn enable_badges() -> Result<(), String> {
+    watch(&[(
+        Hook::ChatBadges,
+        Decoration::MessageHeader.name(),
+        BADGES_FIRST,
+    )])
+}
+
+pub fn hides(role: u64) -> Option<bool> {
+    STATE.with_borrow(|state| Some(state.roles.as_ref()?.hides(role)))
+}
+
 pub fn enable() -> Result<Switch, String> {
     let tags = take("user-tags").map_err(|err| {
         format!(
@@ -632,45 +807,43 @@ pub fn enable() -> Result<Switch, String> {
             err.name()
         )
     })?;
-    let events = follow(&EVENTS, "user tags");
-    let decorators = [
-        (Hook::TagMessages, Decoration::MessageHeader.name()),
-        (Hook::TagLists, Decoration::MemberName.name()),
-        (Hook::TagProfiles, PROFILE_NAME),
-    ]
-    .into_iter()
-    .filter_map(|(hook, place)| {
-        decorate(hook.into(), place, 0)
-            .inspect_err(|err| {
-                write(Level::Warn, &format!("user tags: none at {place}: {err:?}"));
-            })
-            .ok()
-            .map(|decorator| (hook, decorator))
-    })
-    .collect();
-    STATE.with_borrow_mut(|state| {
-        state.events = events;
-        state.decorators = decorators;
-    });
+    watch(&[
+        (Hook::TagMessages, Decoration::MessageHeader.name(), 0),
+        (Hook::TagLists, Decoration::MemberName.name(), 0),
+        (Hook::TagProfiles, PROFILE_NAME, 0),
+    ])?;
     Ok(tags)
 }
 
 pub fn sync() {
     let on = is_on(Toggle::MoreUserTags);
+    let roles = is_on(Toggle::ShowRolesInChat);
+    let badges = is_on(Toggle::ShowBadgesInChat);
     STATE.with_borrow_mut(|state| {
-        if !on {
-            if state.look.is_some() {
+        if !(on || roles || badges) {
+            if !state.decorators.is_empty() {
                 *state = State::default();
             }
             return;
         }
-        let look = Look::read();
-        if state.look.as_ref() != Some(&look) {
-            state.look = Some(look);
-            let drawn = std::mem::take(&mut state.drawn);
-            for (hook, id) in drawn.into_keys() {
-                state.redraw(hook, id);
-            }
+        let shows = |hook: Hook| match hook {
+            Hook::ChatRoles => roles,
+            Hook::ChatBadges => badges,
+            _ => on,
+        };
+        state.decorators.retain(|&(hook, _)| shows(hook));
+        state.drawn.retain(|&(hook, _), _| shows(hook));
+        let roles = roles.then(chat_marks::Look::read);
+        let look = on.then(Look::read);
+        if state.look != look || state.roles != roles {
+            state.look = look;
+            state.roles = roles;
+            state.refresh(|_, _| true);
+        }
+        if !on {
+            state.say_bot = None;
+            state.no_app = None;
+            return;
         }
         hold(&mut state.say_bot, fields::is_on(SAY_BOT), "bot-tag");
         hold(&mut state.no_app, fields::is_on(NO_APP), "no-app-tag");
@@ -711,12 +884,28 @@ pub fn render(tag: Hook, id: u64) -> Option<Rendered> {
             state.open = place.channel;
         }
         let answer = state.answer(tag, id);
+        let shown = match &answer {
+            Answer::Known(shown) => shown.clone(),
+            Answer::Wait => None,
+        };
         if state.drawn.len() >= MOST_DRAWN {
             state.drawn.clear();
         }
         state.drawn.insert((tag, id), answer);
-        let Answer::Known(Some(tag)) = answer else {
-            return None;
+        let tag = match shown? {
+            Shown::Tag(tag) => tag,
+            Shown::Role(role, colored) => {
+                return Some(Rendered {
+                    pieces: chat_marks::chip(&role, colored),
+                    tint: None,
+                });
+            }
+            Shown::Badges(flags) => {
+                return Some(Rendered {
+                    pieces: chat_marks::badges(flags),
+                    tint: None,
+                });
+            }
         };
         let piece = |text| Piece {
             text,

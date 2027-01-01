@@ -158,6 +158,24 @@ fn plain_line(value: Option<Node>) -> Option<Node> {
     Some(line)
 }
 
+fn fits(group: &str, sound: &str, label: &str, wanted: &str) -> bool {
+    (label.to_lowercase().contains(wanted) || group.to_lowercase().contains(wanted))
+        && sounds::has(sound)
+}
+
+fn only_hit(typed: &str) -> Option<&'static str> {
+    let wanted = typed.trim().to_lowercase();
+    let mut hits = GROUPS.iter().flat_map(|group| {
+        group
+            .sounds
+            .iter()
+            .filter(|(sound, label)| fits(group.title, sound, label, &wanted))
+            .map(|(sound, _)| *sound)
+    });
+    let hit = hits.next()?;
+    (!wanted.is_empty() && hits.next().is_none()).then_some(hit)
+}
+
 fn draw_rows(typed: &str) -> Option<Node> {
     let wanted = typed.trim().to_lowercase();
     let rows = column(Space::None)?;
@@ -168,9 +186,7 @@ fn draw_rows(typed: &str) -> Option<Node> {
         for &(sound, label) in group.sounds {
             let at = index;
             index += 1;
-            let fits = label.to_lowercase().contains(&wanted)
-                || group.title.to_lowercase().contains(&wanted);
-            if !fits || !sounds::has(sound) {
+            if !fits(group.title, sound, label, &wanted) {
                 continue;
             }
             if !titled {
@@ -190,7 +206,7 @@ fn draw_rows(typed: &str) -> Option<Node> {
 fn draw_list(typed: &str) -> Option<Drawing> {
     let search = parts::hint(
         create(Hook::Search, &parts::field(typed, "Search sounds"))?,
-        &["focus"],
+        &["focus", "submit"],
     );
     let area = column(Space::Md)?;
     area.insert(&search, None);
@@ -446,6 +462,11 @@ pub async fn event(tag: Hook, event: UiEvent) {
     match (tag, event) {
         (Hook::Editor, UiEvent::Dismissed) => close(),
         (Hook::Search, UiEvent::Input(typed)) => search(&typed),
+        (Hook::Search, UiEvent::Submit(typed)) => {
+            if let Some(sound) = only_hit(&typed) {
+                show(Some(sound));
+            }
+        }
         (Hook::Sound(index), UiEvent::Press) => {
             if let Some(sound) = sound_at(index) {
                 show(Some(sound));

@@ -253,6 +253,7 @@ fn build(folder: u64, title: String, user: Option<u64>) -> Option<Open> {
 
 fn typed_field() -> Option<Node> {
     create(Hook::IconTyped, &parts::field("", "Paste any emoji"))
+        .map(|field| parts::hint(field, &["focus"]))
 }
 
 fn empty_field() {

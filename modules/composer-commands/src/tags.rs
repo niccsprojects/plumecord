@@ -3,6 +3,7 @@ pub const EPHEMERAL: &str = "ephemeral";
 pub const LONGEST_NAME: usize = 32;
 pub const MOST_ARGUMENTS: usize = 24;
 const LISTED: usize = 72;
+const LONGEST_LINE: usize = 70;
 const DISCORDS_OWN: [&str; 17] = [
     "ban",
     "gif",
@@ -132,6 +133,29 @@ pub fn fill(message: &str, values: &[(String, String)]) -> String {
         })
         .collect::<String>()
         .replace("\\n", "\n")
+}
+
+#[must_use]
+pub fn about(message: &str) -> String {
+    let text = pieces(message)
+        .into_iter()
+        .map(|piece| match piece {
+            Piece::Text(text) => text.to_owned(),
+            Piece::Slot { name, default, .. } => default.map_or(name, str::to_owned),
+        })
+        .collect::<String>();
+    short(&text)
+}
+
+#[must_use]
+pub fn short(text: &str) -> String {
+    let text = text.replace("\\n", " ");
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= LONGEST_LINE {
+        return line;
+    }
+    let start = line.chars().take(LONGEST_LINE).collect::<String>();
+    format!("{}…", start.trim_end())
 }
 
 #[must_use]

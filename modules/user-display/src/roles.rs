@@ -50,6 +50,33 @@ pub fn settings() -> Vec<Spec> {
     )]
 }
 
+fn row(hook: Hook, label: &str, icon: &str, priority: i32) -> Result<(Held, Action), String> {
+    let tag: u32 = hook.into();
+    let place = take(&format!("role-action-{tag}"))
+        .map_err(|err| format!("the menus on a role were not found ({})", err.name()))?;
+    let row = MessageAction {
+        priority,
+        ..rows::row(label, Some(icon))
+    };
+    let action = add_menu_action(tag, MenuTarget::User, &row)
+        .map_err(|err| format!("{label} could not be added ({})", err.name()))?;
+    Ok((place, action))
+}
+
+pub fn hiding() -> Vec<(Held, Action)> {
+    [
+        (Hook::HideRole, "Hide Role in Chat", "EyeSlash"),
+        (Hook::ShowRole, "Show Role in Chat", "Eye"),
+    ]
+    .into_iter()
+    .filter_map(|(hook, label, icon)| {
+        row(hook, label, icon, 1)
+            .inspect_err(|err| write(Level::Warn, &format!("roles in chat: {err}")))
+            .ok()
+    })
+    .collect()
+}
+
 pub fn enable() -> Result<Menu, String> {
     let mut places = Vec::new();
     let mut rows = Vec::new();
@@ -58,19 +85,9 @@ pub fn enable() -> Result<Menu, String> {
         (Hook::ViewIcon, "View Role Icon", "Image", 0),
         (Hook::ViewMembers, "View Role Members", "Group", 0),
     ] {
-        let tag: u32 = hook.into();
-        places.push(
-            take(&format!("role-action-{tag}"))
-                .map_err(|err| format!("the menus on a role were not found ({})", err.name()))?,
-        );
-        let row = MessageAction {
-            priority,
-            ..rows::row(label, Some(icon))
-        };
-        rows.push(
-            add_menu_action(tag, MenuTarget::User, &row)
-                .map_err(|err| format!("{label} could not be added ({})", err.name()))?,
-        );
+        let (place, action) = row(hook, label, icon, priority)?;
+        places.push(place);
+        rows.push(action);
     }
     Ok(Menu {
         places,
